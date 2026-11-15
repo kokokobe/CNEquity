@@ -2,37 +2,27 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import os
-import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
+from cnequity.file_replace import (  # noqa: F401 - re-exported for callers
+    IS_WINDOWS,
+    LINK_UNSUPPORTED_ERRNOS,
+    FileInUseError,
+    fsync_dir,
+    publish_once,
+    replace_with_retry,
+)
 from cnequity.i18n import N_, Message
-
-# Windows refuses ``os.replace`` while another handle (DuckDB, Explorer preview,
-# AV) holds the destination. A short backoff covers the common "query just
-# closed" race; persistent locks surface as FileInUseError with a hint.
-_REPLACE_ATTEMPTS = 5
-_REPLACE_BACKOFF_SEC = 0.05
-IS_WINDOWS = sys.platform == "win32"
-
-
-class FileInUseError(PermissionError):
-    """Windows kept denying a replace because another program holds the path."""
 
 
 class RollbackIncompleteError(RuntimeError):
     """A swap failed and putting the original back failed too; data sits in a backup."""
-
-
-# Filesystems that cannot sync a directory say so with one of these.
-_DIR_SYNC_UNSUPPORTED = {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF}
 
 
 def fsync_file(path: Path | str) -> None:
@@ -50,59 +40,6 @@ def fsync_file(path: Path | str) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
-
-
-def fsync_dir(path: Path | str) -> None:
-    """Make the entries created or renamed in *path* durable.
-
-    Windows cannot open a directory for this and orders renames itself.
-    """
-    if IS_WINDOWS:
-        return
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    except OSError as exc:
-        if exc.errno not in _DIR_SYNC_UNSUPPORTED:
-            raise
-    finally:
-        os.close(fd)
-
-
-def replace_with_retry(tmp: Path | str, path: Path | str) -> None:
-    """``os.replace`` that rides out transient Windows sharing denials.
-
-    The parent directory is synced afterwards, so the rename survives a
-    crash rather than only the renamed file's contents.
-    """
-    for attempt in range(_REPLACE_ATTEMPTS):
-        try:
-            os.replace(tmp, path)
-        except PermissionError as exc:
-            if attempt + 1 < _REPLACE_ATTEMPTS:
-                time.sleep(_REPLACE_BACKOFF_SEC * (2**attempt))
-                continue
-            if not IS_WINDOWS:
-                raise
-            raise FileInUseError(
-                exc.errno,
-                Message(
-                    N_(
-                        "%s is in use by another program and still cannot be replaced after %d "
-                        "attempts. Common causes: Jupyter/DuckDB/polars is reading this data, "
-                        "File Explorer has the folder open, or antivirus/sync software is "
-                        "scanning it. Close the program holding it and run again"
-                    ),
-                    path,
-                    _REPLACE_ATTEMPTS,
-                ),
-                str(tmp),
-                None,
-                str(path),
-            ) from exc
-        else:
-            fsync_dir(Path(path).parent)
-            return
 
 
 def swap_with_backup(staged: Path, target: Path, backup: Path) -> None:
@@ -154,7 +91,7 @@ def write_parquet_atomic(path: Path, df: pl.DataFrame, **kwargs) -> Path:
         fsync_file(tmp)
         replace_with_retry(tmp, path)
         return path
-    except Exception:
+    except BaseException:
         if tmp.exists():
             try:
                 tmp.unlink(missing_ok=True)
@@ -179,7 +116,7 @@ def write_json_atomic(path: Path, payload: Any, **kwargs: Any) -> Path:
             os.fsync(handle.fileno())
         replace_with_retry(tmp, path)
         return path
-    except Exception:
+    except BaseException:
         try:
             tmp.unlink(missing_ok=True)
         except OSError:

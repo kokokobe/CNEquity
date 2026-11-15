@@ -13,6 +13,10 @@ from typing import Literal
 from cnequity.config.errors import ConfigError
 from cnequity.domain.rate_limit import RateLimitSpec
 from cnequity.domain.symbols import INGEST_UNIVERSES
+from cnequity.run_scope import (
+    BackfillWindow,
+    RunFlags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +108,7 @@ class Config:
     max_retries: int = 3
     retry_backoff_seconds: int = 5
     batch_stale_seconds: int = 3600
+    batch_stall_seconds: int = 600
     tdx_enabled: bool = True
     tdx_min_interval_ms: int = 100
     tdx_lock_timeout_sec: float = 15.0
@@ -146,11 +151,14 @@ class Config:
     # explicit `cne backfill trading_status` removes this bound and checkpoints
     # the full sweep while retaining the provider pacing above.
     st_history_symbols_per_run: int = 400
-    # Optional Tushare Pro token for historical BJ ST evidence: TUSHARE_TOKEN,
-    # then [sources.tushare].token_file, then .token (see `_credential`). Never
-    # written to manifests, checkpoints, or provenance.
+    # Optional Tushare Pro token: TUSHARE_TOKEN, then [sources.tushare].token_file,
+    # then .token (see `_credential`). Never written to manifests, checkpoints,
+    # or provenance. Every Tushare path stays off without it.
     tushare_token: str | None = field(default=None, repr=False)
     tushare_timeout_sec: float = 30.0
+    # [sources.tushare].api_url: any server speaking the Tushare Pro protocol;
+    # None means api.tushare.pro. Rows are stamped ``tushare`` either way.
+    tushare_api_url: str | None = None
     # Optional 同花顺 official API key: HITHINK_FINANCE_API_KEY, then
     # [sources.ths_official].api_key_file, then .api_key. Never written to
     # manifests, checkpoints, or provenance. The whole source is optional: with no key every path that
@@ -311,15 +319,6 @@ class Config:
     exchange_audit_turnover_tolerance_bps: float = 100.0
     exchange_audit_turnover_max_fraction: float = 0.15
     config_path: Path | None = None
-    _backfill: bool = False
-    _backfill_symbols: list[str] | None = None
-    _corporate_actions_baostock_repair: bool = False
-    _corporate_actions_ths_repair: bool = False
-    _bse_tip_repair: bool = False
-    _tdx_amount_repair: bool = False
-    _turnover_repair: bool = False
-    _turnover_peer_review: bool = False
-    _sector_bars_force: bool = False
     _rate_limiters: object | None = field(default=None, repr=False)
     # ``workers`` is the legacy/global scheduler budget.  Source-specific
     # pools below deliberately do not inherit platform-specific process
@@ -415,6 +414,20 @@ class Config:
     # Generations kept after ``cne backfill`` and ``cne run daily``. Matches
     # the existing retention count of 5. 0 keeps every generation.
     revision_keep_generations: int = 5
+    # Hosts that use ``eastmoney_proxy`` (a name also covers its subdomains);
+    # the others connect directly. Empty sends every EastMoney host through it.
+    eastmoney_proxy_hosts: tuple[str, ...] = ()
+    # ``[storage].publish``: "generation" publishes revision generations (and
+    # syncs the lake catalog); "catalog" has migrated writers publish into the
+    # lake catalog only, through ``storage.lake_write``.
+    storage_publish: str = "generation"
+    # The run's backfill window: one frozen value instead of loose
+    # ``_backfill*`` attributes. Read it with ``run_scope.backfill_of`` and
+    # change it with ``run_scope.set_backfill``. Last, so positional callers
+    # keep their argument order; hidden from repr like other runtime state.
+    backfill_window: BackfillWindow = field(default_factory=BackfillWindow, repr=False)
+    # One-off switches a command sets for this run; see ``run_scope.RunFlags``.
+    run_flags: RunFlags = field(default_factory=RunFlags, repr=False)
 
     def __post_init__(self) -> None:
         """Normalize path-like fields for programmatic configurations.
@@ -578,12 +591,6 @@ class Config:
     # Public aliases used by callers that describe this setting as a worker
     # cap rather than a concurrency cap.  Keep one implementation so both
     # spellings have identical precedence and fallback behaviour.
-    def source_worker_count(self, source: str, default: int | None = None) -> int:
-        return self.source_concurrency_for(source, default)
-
-    def http_worker_count(self, source: str, default: int | None = None) -> int:
-        return self.source_concurrency_for(source, default)
-
     def should_archive_raw(self, dataset: str) -> bool:
         """Whether source payloads for *dataset* should be retained."""
         if not self.raw_archive_enabled:
@@ -608,7 +615,11 @@ class Config:
             # Backfillable, but a day's consensus is only seen live: the
             # rolling capture is the point-in-time record of each forecast.
             "economic_calendar",
-        } or (dataset in DATASETS and history_mode_for(DATASETS[dataset]) == "snapshot_only")
+        } or (
+            # A snapshot this config can replay by date (a keyed history source
+            # with its credentials) has an honest historical source after all.
+            dataset in DATASETS and history_mode_for(DATASETS[dataset], self) == "snapshot_only"
+        )
 
     def adj_factor_worker_count(self) -> int:
         """Return the effective adjustment-factor worker budget."""
@@ -724,6 +735,17 @@ def _absolute(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
 
 
+def _parse_proxy_hosts(raw: object) -> tuple[str, ...]:
+    """``[sources.eastmoney].proxy_hosts``: a list of bare host names."""
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ConfigError("[sources.eastmoney].proxy_hosts must be a list of host names")
+    hosts = tuple(item.strip().lower().rstrip(".") for item in raw)
+    bad = [host for host in hosts if not host or "/" in host or ":" in host]
+    if bad:
+        raise ConfigError(f"[sources.eastmoney].proxy_hosts: {bad!r} — give host names, not URLs")
+    return hosts
+
+
 def _parse_tdx_host_pool(hosts_raw: object) -> list[str]:
     """Parse ``[tdx_protocol.hosts]``: a flat list, or {standard, extended}.
 
@@ -814,6 +836,88 @@ def configured_data_root(path: str | Path) -> Path:
         return _data_root(tomllib.load(f), config_path.parent)
 
 
+#: Old key spellings the loader still reads, as ``(table, old key, table, new
+#: key)``; ``sources.*`` stands for every ``[sources.<name>]`` table. Within a
+#: table the new key wins, so an old key next to it is ignored.
+#: ``cne config upgrade`` rewrites them; loading one logs a warning.
+RENAMED_KEYS: tuple[tuple[str, str, str, str], ...] = (
+    ("orchestrator", "tdx_daily_executor", "orchestrator", "tdx_daily_backend"),
+    ("derive", "workers", "orchestrator", "derive_workers"),
+    # A source's in-flight cap; the loader takes the first spelling present.
+    ("sources.*", "concurrency", "sources.*", "max_concurrency"),
+    ("sources.*", "max_in_flight", "sources.*", "max_concurrency"),
+    ("sources.*", "workers", "sources.*", "max_concurrency"),
+)
+
+
+@dataclass(frozen=True)
+class RenamedKey:
+    """An old key found in a config, and the key that replaces it."""
+
+    old_table: str
+    old_key: str
+    new_table: str
+    new_key: str
+    #: The new key, or an earlier old spelling, already sets the value: the
+    #: old key is ignored and only needs deleting.
+    shadowed: bool
+
+
+def renamed_keys(raw: Mapping) -> list[RenamedKey]:
+    """Each old key spelling *raw* uses, in ``RENAMED_KEYS`` order."""
+    found: list[RenamedKey] = []
+    claimed: set[tuple[str, str]] = set()
+    sources = raw.get("sources")
+    source_tables = (
+        [f"sources.{name}" for name, val in sources.items() if isinstance(val, Mapping)]
+        if isinstance(sources, Mapping)
+        else []
+    )
+    for old_table, old_key, new_table, new_key in RENAMED_KEYS:
+        tables = (
+            [(t, t) for t in source_tables]
+            if old_table == "sources.*"
+            else [(old_table, new_table)]
+        )
+        for old, new in tables:
+            table = _dotted_table(raw, old)
+            if not isinstance(table, Mapping) or old_key not in table:
+                continue
+            target = _dotted_table(raw, new)
+            shadowed = (new, new_key) in claimed or (
+                isinstance(target, Mapping) and new_key in target
+            )
+            claimed.add((new, new_key))
+            found.append(RenamedKey(old, old_key, new, new_key, shadowed))
+    return found
+
+
+def _dotted_table(raw: Mapping, dotted: str):
+    node = raw
+    for part in dotted.split("."):
+        node = node.get(part) if isinstance(node, Mapping) else None
+    return node
+
+
+_WARNED_RENAMES: set[tuple[str, str]] = set()
+
+
+def _warn_renamed_keys(raw: Mapping) -> None:
+    for item in renamed_keys(raw):
+        if (item.old_table, item.old_key) in _WARNED_RENAMES:
+            continue
+        # Once per process: `cne serve` re-reads the config on every poll.
+        _WARNED_RENAMES.add((item.old_table, item.old_key))
+        logger.warning(
+            "[%s] %s is an old name for [%s] %s%s; run `cne config upgrade` to rewrite it.",
+            item.old_table,
+            item.old_key,
+            item.new_table,
+            item.new_key,
+            " (ignored: the new name is already set)" if item.shadowed else "",
+        )
+
+
 def load_config(path: str | Path) -> Config:
     from cnequity.config.layers import BEST_EFFORT_KEY, OPTED_OUT_KEY, effective_raw
 
@@ -823,6 +927,7 @@ def load_config(path: str | Path) -> Config:
     opted_out_steps = frozenset(raw.pop(OPTED_OUT_KEY, ()))
     best_effort_enabled = frozenset(raw.pop(BEST_EFFORT_KEY, ()))
     raw.pop("datasets", None)
+    _warn_renamed_keys(raw)
 
     data_root = _data_root(raw, config_path.parent)
     lake_profile = raw.get("data", {}).get("profile") or None
@@ -871,6 +976,7 @@ def load_config(path: str | Path) -> Config:
     source_intervals: dict[str, float] = {}
     eastmoney_proxy: str | None = None
     eastmoney_direct_fallback = False
+    eastmoney_proxy_hosts: tuple[str, ...] = ()
     eastmoney_push2_paused = False
     eastmoney_push2_breaker = True
     eastmoney_push2_daily_budget = 150
@@ -897,6 +1003,7 @@ def load_config(path: str | Path) -> Config:
         sources_raw, "tushare", "token", "TUSHARE_TOKEN", config_path.parent
     )
     tushare_timeout_sec = 30.0
+    tushare_api_url: str | None = None
     ths_official_api_key, ths_official_inline = _credential(
         sources_raw, "ths_official", "api_key", "HITHINK_FINANCE_API_KEY", config_path.parent
     )
@@ -929,6 +1036,8 @@ def load_config(path: str | Path) -> Config:
                     break
             if name == "eastmoney" and val.get("proxy"):
                 eastmoney_proxy = str(val["proxy"]).strip() or None
+            if name == "eastmoney" and val.get("proxy_hosts") is not None:
+                eastmoney_proxy_hosts = _parse_proxy_hosts(val["proxy_hosts"])
             if name == "eastmoney" and val.get("direct_fallback") is not None:
                 eastmoney_direct_fallback = bool(val["direct_fallback"])
             if name == "eastmoney" and val.get("push2_paused") is not None:
@@ -975,6 +1084,8 @@ def load_config(path: str | Path) -> Config:
             if name == "tushare":
                 if val.get("timeout_sec") is not None:
                     tushare_timeout_sec = float(val["timeout_sec"])
+                if val.get("api_url"):
+                    tushare_api_url = str(val["api_url"]).strip().rstrip("/") or None
             if name == "ths_official":
                 if val.get("timeout_sec") is not None:
                     ths_official_timeout_sec = float(val["timeout_sec"])
@@ -1117,6 +1228,9 @@ def load_config(path: str | Path) -> Config:
         or revision_keep_generations < 0
     ):
         raise ValueError("[storage.retention].keep_generations must be an integer >= 0")
+    storage_publish = storage_raw.get("publish", "generation")
+    if storage_publish not in ("generation", "catalog"):
+        raise ValueError('[storage].publish must be "generation" or "catalog"')
 
     if "default" in raw.get("universe", {}):
         # Parsed into `universe_default` for a long time and read by nothing:
@@ -1125,7 +1239,7 @@ def load_config(path: str | Path) -> Config:
         # is not wrong about wanting it, only about it working.
         logger.warning(
             "[universe].default is not read by anything and has no effect; "
-            "pass universe= (or universe_profile=) to load() instead"
+            "pass profile= (or universe=) to load() instead"
         )
 
     ingest_eligible_etfs = raw.get("universe", {}).get("ingest_eligible_etfs", False)
@@ -1172,6 +1286,7 @@ def load_config(path: str | Path) -> Config:
         max_retries=int(orch.get("max_retries", 3)),
         retry_backoff_seconds=int(orch.get("retry_backoff_seconds", 5)),
         batch_stale_seconds=int(orch.get("batch_stale_seconds", 3600)),
+        batch_stall_seconds=int(orch.get("batch_stall_seconds", 600)),
         tdx_enabled=bool(tdx.get("enabled", True)),
         tdx_min_interval_ms=int(tdx.get("min_interval_ms", 100)),
         tdx_lock_timeout_sec=float(tdx.get("lock_timeout_sec", 15.0)),
@@ -1195,6 +1310,7 @@ def load_config(path: str | Path) -> Config:
         source_intervals=source_intervals,
         eastmoney_proxy=eastmoney_proxy,
         eastmoney_direct_fallback=eastmoney_direct_fallback,
+        eastmoney_proxy_hosts=eastmoney_proxy_hosts,
         eastmoney_push2_paused=eastmoney_push2_paused,
         eastmoney_push2_breaker=eastmoney_push2_breaker,
         eastmoney_push2_daily_budget=eastmoney_push2_daily_budget,
@@ -1207,11 +1323,13 @@ def load_config(path: str | Path) -> Config:
         eastmoney_daily_budget=eastmoney_daily_budget,
         ths_js_runtime=ths_js_runtime,
         revision_keep_generations=revision_keep_generations,
+        storage_publish=storage_publish,
         eastmoney_timeout_sec=eastmoney_timeout_sec,
         baostock_batch_size=baostock_batch_size,
         baostock_batch_rest_seconds=baostock_batch_rest_seconds,
         tushare_token=tushare_token,
         tushare_timeout_sec=tushare_timeout_sec,
+        tushare_api_url=tushare_api_url,
         ths_official_api_key=ths_official_api_key,
         inline_credentials=inline_credentials,
         ths_official_timeout_sec=ths_official_timeout_sec,
@@ -1442,6 +1560,8 @@ def validate_config(cfg: Config) -> list[str]:
         )
     if cfg.batch_size < 1:
         errors.append("orchestrator.batch_size must be >= 1")
+    if cfg.batch_stall_seconds < 0:
+        errors.append("orchestrator.batch_stall_seconds must be >= 0")
     if not 0 <= cfg.deep_reconciliation_dow <= 7:
         errors.append("[incremental].deep_reconciliation_dow must be 0-7 (0 disables tiering)")
     if cfg.negative_evidence_ttl_days < 0:
@@ -1465,6 +1585,15 @@ def validate_config(cfg: Config) -> list[str]:
         errors.append("[qmt_bridge].data_wait_seconds must be >= 0")
     if cfg.qmt_bridge_chunk_size < 0:
         errors.append("[qmt_bridge].chunk_size must be >= 0")
+    if cfg.storage_publish == "catalog":
+        # Both gates audit a full copy of the lake built from generations; a
+        # catalog write is gated inside its transaction instead (not yet built).
+        if cfg.publication_gate != "off":
+            errors.append(
+                '[storage].publish = "catalog" needs [quality].publication_gate = "off" for now'
+            )
+        if any(spec.revision_gate for spec in cfg.failover_datasets):
+            errors.append('[storage].publish = "catalog" does not support revision_gate yet')
     if cfg.raw_archive_compression not in {"gzip", "none"}:
         errors.append("[raw_archive].compression must be 'gzip' or 'none'")
     if cfg.raw_archive_max_payload_bytes is not None and cfg.raw_archive_max_payload_bytes < 1:

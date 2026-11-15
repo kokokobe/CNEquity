@@ -160,7 +160,8 @@ def test_compact_advances_watermark_when_all_batches_succeed(tmp_path):
     step_compact(cfg, trade_date, run_id, {})
     assert state.get_date("daily_bars") == trade_date
     assert (
-        cfg.curated_root / "daily_bars" / "trade_date=2024-06-28" / "part-merged.parquet"
+        # daily_bars is month-partitioned: the session merges into its month file.
+        cfg.curated_root / "daily_bars" / "trade_date=2024-06" / "part-merged.parquet"
     ).exists()
 
 
@@ -262,7 +263,7 @@ def test_source_diff_gate_rolls_back_mutable_candidate_before_next_partition(tmp
     assert skipped[0]["reason"] == "source_diff_gate"
     quarantine = Path(skipped[0]["quarantine"])
     assert quarantine.is_dir()
-    assert list(quarantine.rglob("trade_date=2024-07-01/*.parquet"))
+    assert list(quarantine.rglob("trade_date=2024-07/*.parquet"))
 
     revisions = RevisionStore(cfg.meta_root, cfg.curated_root)
     pointer = revisions.current_pointer("daily_bars")
@@ -368,7 +369,7 @@ def test_compact_allowed_without_liveness_refresh(tmp_path):
     assert count_ok == 0
 
 
-def test_mark_stale_running_batches_failed(tmp_path):
+def test_batch_timeouts_promote_a_stuck_batch_to_failed(tmp_path):
     cfg = Config(data_root=tmp_path / "data", batch_stale_seconds=60)
     manifest = Manifest(cfg.manifest_path)
     run_id = "run-stale"
@@ -384,8 +385,8 @@ def test_mark_stale_running_batches_failed(tmp_path):
             (old_start, old_start, run_id, "batch-stuck"),
         )
 
-    marked = manifest.mark_stale_running_batches_failed(run_id, stale_after_seconds=60)
-    assert marked == 2
+    result = manifest.advance_batch_timeouts(run_id, stale_after_seconds=60)
+    assert result["running_to_stale"] + result["stale_to_failed"] == 2
     batches = manifest.get_batches_for_run(run_id)
     assert batches[0]["status"] == "failed"
     assert "heartbeat" in (batches[0]["error_message"] or "").lower()

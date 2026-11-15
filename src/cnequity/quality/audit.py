@@ -12,10 +12,11 @@ from cnequity.adapters.calendar.exchange_calendar import (
     calendar_forward_coverage_days,
     calendar_seed_end,
 )
-from cnequity.adapters.calendar.holidays_cn import CLOSED_DATES
 from cnequity.config import Config
+from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.datasets import PARTITION_COLS, curated_dataset_names, is_dataset_enabled
-from cnequity.domain.market_time import is_session_final
+from cnequity.domain.findings import checked_findings
+from cnequity.domain.holidays_cn import session_expr
 from cnequity.quality.authority_checks import run_authority_checks
 from cnequity.quality.bar_finality import daily_bar_finality_findings
 from cnequity.quality.cross_checks import (
@@ -63,7 +64,7 @@ from cnequity.quality.unit_checks import (
     daily_bars_volume_unit_findings,
     valuation_ratio_unit_findings,
 )
-from cnequity.query.canonical import dedupe_lazy_by_primary_key
+from cnequity.query.calendar import last_trading_day
 from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 from cnequity.query.universe import (
     coverage_end_date,
@@ -122,11 +123,7 @@ def _index_bars_coverage_findings(config: Config, trade_date: date) -> list[dict
             scan_parquet_root(cal_root, partition_col="trade_date", end=trade_date),
             "trading_calendar",
         )
-        .filter(
-            pl.col("is_trading")
-            & (pl.col("trade_date").dt.weekday() <= 5)
-            & ~pl.col("trade_date").dt.strftime("%Y-%m-%d").is_in(CLOSED_DATES)
-        )
+        .filter(session_expr())
         .select("trade_date")
         .unique()
         .collect(engine="streaming")
@@ -233,19 +230,15 @@ def _stale_dataset_names(config: Config, trade_date: date) -> set[str]:
     audit, so an unreadable inventory means "nothing known to be stale" rather
     than an exception.
     """
-    from cnequity.domain.datasets import (
-        DATASETS,
-        is_dataset_enabled,
-        is_stale,
-        removed_from_schedule,
-    )
+    from cnequity.domain.datasets import DATASETS, is_dataset_enabled, removed_from_schedule
+    from cnequity.quality.freshness import is_stale
     from cnequity.query.reader import list_datasets
 
     try:
         rows = list_datasets(config=config).iter_rows(named=True)
     except Exception:  # noqa: BLE001 — freshness is an input here, not the subject
         return set()
-    anchor = _last_trading_day(config, trade_date)
+    anchor = last_trading_day(config, trade_date)
     out: set[str] = set()
     for row in rows:
         name = row["dataset"]
@@ -410,7 +403,7 @@ def _collect_lake_findings(
     ts_start = trading_status_coverage_start(config)
     if ts_start is not None:
         bars_start = coverage_start_date(config, "daily_bars")
-        bars_end = coverage_end_date(config, "daily_bars") or _last_trading_day(config, trade_date)
+        bars_end = coverage_end_date(config, "daily_bars") or last_trading_day(config, trade_date)
         observed_st_start = st_coverage_start(config)
         # The audit may run on a weekend or holiday. Evidence must cover the
         # actual bar window, not the wall-clock date when the audit runs;
@@ -529,7 +522,7 @@ def _collect_lake_findings(
     # lake without it (and every unit test) stays offline.
     if not offline:
         findings.extend(
-            daily_bars_close_crosscheck_findings(config, _last_trading_day(config, trade_date))
+            daily_bars_close_crosscheck_findings(config, last_trading_day(config, trade_date))
         )
     if feeds("valuation_metrics", "daily_bars"):
         findings.extend(valuation_bars_coverage_findings(config, trade_date))
@@ -601,6 +594,10 @@ def _collect_lake_findings(
     # the network.
     if not offline:
         findings.extend(run_authority_checks(config, trade_date))
+        # Optional peer: runs only with [sources.tushare] enabled and a token.
+        from cnequity.quality.tushare_peer import run_tushare_peer_checks
+
+        findings.extend(run_tushare_peer_checks(config, trade_date))
     return findings
 
 
@@ -732,7 +729,9 @@ def run_audit(config: Config, run_id: str, trade_date: date, context: dict | Non
     # not the second directory) can mistake "audit completed" for "sources
     # agreed".
     findings.extend(run_source_diffs(config, run_id, trade_date))
-    findings = _unique_findings(findings + _profile_adjusted_findings(config, steps + related))
+    findings = checked_findings(
+        _unique_findings(findings + _profile_adjusted_findings(config, steps + related))
+    )
 
     out_dir = config.meta_root / "quality" / "findings"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -830,14 +829,20 @@ def lake_health(
     *,
     research_start: date | None = None,
     research_end: date | None = None,
-    research_universe: str = "all_a",
+    research_profile: str = "legacy_all_a",
 ) -> dict:
-    """Lake health: findings + freshness → ``meta/quality/health-latest.json``."""
-    from cnequity.domain.datasets import DATASETS, is_dataset_enabled, is_stale
+    """Lake health: findings + freshness → ``meta/quality/health-latest.json``.
+
+    ``research_profile`` names the universe profile whose historical validity
+    is judged; the default reproduces the pre-profile ``all_a`` checks.
+    """
+    from cnequity.domain.datasets import DATASETS, is_dataset_enabled
+    from cnequity.quality.freshness import is_stale
+    from cnequity.quality.gate import audit_verdict
     from cnequity.quality.historical_validity import historical_universe_validity
     from cnequity.query.reader import list_datasets
 
-    anchor = _last_trading_day(config, trade_date)
+    anchor = last_trading_day(config, trade_date)
     # Health can be requested on a weekend/holiday. All data observations
     # (including source snapshots) must use the last actual session; the raw
     # calendar date is retained below for reporting only.
@@ -849,6 +854,7 @@ def lake_health(
     # already-captured backup snapshot. Running it here makes an explicit
     # health check authoritative even when no ingestion run happened today.
     findings.extend(run_source_diffs(config, f"health-{anchor.isoformat()}", anchor))
+    findings = checked_findings(findings)
     by_severity: dict[str, int] = {}
     for f in findings:
         sev = f.get("severity", "info")
@@ -880,7 +886,7 @@ def lake_health(
         config,
         start=research_start,
         end=research_end,
-        universe=research_universe,
+        profile=research_profile,
     )
     all_a_st_evidence = _all_a_st_evidence_summary(findings)
     health = {
@@ -901,9 +907,11 @@ def lake_health(
         # health. A fresh lake can still be unsafe for a long backtest, while a
         # stale optional dataset need not invalidate a closed historical study.
         "historical_universe_validity": historical_validity,
-        "historical_universe": historical_validity.get("universe", research_universe),
+        "historical_universe": historical_validity.get("universe"),
+        "historical_universe_profile": historical_validity.get("profile_name", research_profile),
         "historical_all_a_st_evidence": all_a_st_evidence,
-        "healthy": by_severity.get("error", 0) == 0 and not stale,
+        # The same verdict `cne audit` and `cne check` give (see `quality.gate`).
+        "healthy": audit_verdict(findings).passed and not stale,
     }
 
     out_dir = config.meta_root / "quality"
@@ -923,16 +931,3 @@ def lake_health(
         default=str,
     )
     return health
-
-
-def _last_trading_day(config: Config, trade_date: date) -> date:
-    from datetime import timedelta
-
-    from cnequity.query.calendar import is_trading_day
-
-    d = trade_date if is_session_final(trade_date) else trade_date - timedelta(days=1)
-    for _ in range(15):
-        if is_trading_day(config, d):
-            return d
-        d -= timedelta(days=1)
-    return trade_date

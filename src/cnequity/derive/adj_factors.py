@@ -18,6 +18,7 @@ from cnequity.adapters.sina.adj_factors import (
 from cnequity.config import Config
 from cnequity.domain.action_sessions import effective_session
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
+from cnequity.domain.findings import finding
 from cnequity.domain.rate_limit import source_request
 from cnequity.domain.schemas import with_provenance
 from cnequity.domain.symbols import is_cdr_symbol, parse_symbol
@@ -28,6 +29,11 @@ from cnequity.storage.parquet import CuratedWriter
 from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
+
+# Every dataset compute_adj_factors reads (share_structure through the
+# share-reform step in stock_factors). Publication pins these, so one missing
+# here escapes the changed-during-calculation and partial-input guards.
+INPUTS = ("daily_bars", "corporate_actions", "instruments", "share_structure")
 
 # Only hfq is persisted; qfq is derived at query time (ADR-0004).
 STORED_ADJUST_TYPE = "hfq"
@@ -114,12 +120,29 @@ def _is_cdr(symbol: str) -> bool:
 
 
 def _adj_factors_watermark(config: Config) -> date | None:
-    """Latest trade_date partition already present under derived/adj_factors."""
-    # Lazy import: query.reader imports STORED_ADJUST_TYPE from this module.
-    from cnequity.query.parquet_scan import list_hive_partition_dates
+    """Latest trade_date already derived under derived/adj_factors.
 
-    dates = list_hive_partition_dates(config.derived_root / "adj_factors", "trade_date")
-    return dates[-1] if dates else None
+    A day partition's name is its date. A month (or coarser) partition's name
+    is only its first day, which would read every session after the 1st as not
+    yet derived; then the date comes from the rows of the newest period.
+    """
+    # Lazy import: query.reader imports STORED_ADJUST_TYPE from this module.
+    from cnequity.query.parquet_scan import list_partitions, scan_parquet_root
+
+    root = config.derived_root / "adj_factors"
+    parts = list_partitions(root, "trade_date")
+    if not parts:
+        return None
+    newest = parts[-1]
+    if newest.start == newest.end:
+        return newest.start
+    latest = (
+        scan_parquet_root(root, partition_col="trade_date", start=newest.start, end=newest.end)
+        .select(pl.col("trade_date").max())
+        .collect()
+        .item()
+    )
+    return latest if latest is not None else newest.start
 
 
 def _retry_symbols(config: Config) -> set[str]:
@@ -205,7 +228,7 @@ def _load_daily_bar_dates(
         # The same canonicalisation and print filter ``traded_only`` applies
         # to a scan, applied to the rows already in hand: reading the bar
         # history a second time cost ~6s per call, three calls per derive.
-        from cnequity.query.canonical import dedupe_lazy_by_primary_key
+        from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 
         traded = (
             dedupe_lazy_by_primary_key(bars.lazy(), "daily_bars")
@@ -290,7 +313,6 @@ def _bars_for_derive(
 
 def _bars_missing_factor_partition(config: Config, watermark: date) -> pl.DataFrame:
     """Bars on the watermark date missing from its factor partition."""
-    from cnequity.query.parquet_scan import dataset_has_parquet
 
     bars = _load_daily_bar_dates(config, start=watermark).filter(pl.col("trade_date") == watermark)
     if bars.is_empty():
@@ -302,28 +324,38 @@ def _bars_missing_factor_partition(config: Config, watermark: date) -> pl.DataFr
         if bars.is_empty():
             return bars
 
-    part = config.derived_root / "adj_factors" / f"trade_date={watermark.isoformat()}"
-    if not dataset_has_parquet(part):
+    stored = _factor_partition_symbols(config, watermark)
+    if not stored:
         return bars
 
-    factors = pl.DataFrame(
-        {"symbol": sorted(_factor_partition_symbols(config, watermark))}, schema={"symbol": pl.Utf8}
-    )
+    factors = pl.DataFrame({"symbol": sorted(stored)}, schema={"symbol": pl.Utf8})
     return bars.join(factors, on="symbol", how="anti")
 
 
 def _factor_partition_symbols(config: Config, day: date) -> set[str]:
-    """Symbols with a row in the ``adj_factors`` partition for *day*."""
-    from cnequity.query.parquet_scan import dataset_has_parquet
+    """Symbols with an ``adj_factors`` row on *day*, in any partition layout."""
+    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    part = config.derived_root / "adj_factors" / f"trade_date={day.isoformat()}"
-    if not dataset_has_parquet(part):
+    root = config.derived_root / "adj_factors"
+    part = root / f"trade_date={day.isoformat()}"
+    if dataset_has_parquet(part):
+        return {
+            symbol
+            for path in sorted(part.rglob("*.parquet"))
+            for symbol in pl.read_parquet(path, columns=["symbol"])["symbol"].to_list()
+        }
+    if not dataset_has_parquet(root, committed=False):
         return set()
-    return {
-        symbol
-        for path in sorted(part.rglob("*.parquet"))
-        for symbol in pl.read_parquet(path, columns=["symbol"])["symbol"].to_list()
-    }
+    # Not a day directory: the day lives inside a coarser period. Read the same
+    # mutable tree the day path reads, filtered to the day.
+    return set(
+        scan_parquet_root(root, partition_col="trade_date", start=day, end=day, committed=False)
+        .filter(pl.col("trade_date") == day)
+        .select("symbol")
+        .unique()
+        .collect()["symbol"]
+        .to_list()
+    )
 
 
 def _align_factors_to_bars(
@@ -600,13 +632,33 @@ def _stale_cache_symbols(config: Config, through: date) -> set[str]:
     if not dataset_has_parquet(root) or not cache_dir.is_dir():
         return set()
     written: dict[str, date] = {}
+    backup_written: dict[str, date] = {}
+    backup_suffix = f"_{STORED_ADJUST_TYPE}_{BACKUP_SOURCE}"
     for entry in cache_dir.iterdir():
-        stem, _, adjust_type = entry.stem.rpartition("_")
-        # Only the stored type is refreshed; leftover qfq caches are not read.
-        if entry.suffix != ".parquet" or adjust_type != STORED_ADJUST_TYPE or "_" not in stem:
+        if entry.suffix != ".parquet":
+            continue
+        if entry.stem.endswith(backup_suffix):
+            target, stem = backup_written, entry.stem[: -len(backup_suffix)]
+        else:
+            stem, _, adjust_type = entry.stem.rpartition("_")
+            # Only the stored type is refreshed; leftover qfq caches are not read.
+            if adjust_type != STORED_ADJUST_TYPE:
+                continue
+            target = written
+        if "_" not in stem:
             continue
         code, _, exchange = stem.rpartition("_")
-        written[f"{code}.{exchange}"] = datetime.fromtimestamp(entry.stat().st_mtime).date()
+        target[f"{code}.{exchange}"] = datetime.fromtimestamp(entry.stat().st_mtime).date()
+    # A security arbitration moved to baostock is read from its own cache;
+    # its Sina cache is never rewritten. Judging it by the Sina file called it
+    # stale on every run, and each daily job and backfill refetched all of
+    # them from baostock one login at a time — 14 symbols, 2.5 minutes, every
+    # time. Judge it by the cache it is actually served from; with none yet,
+    # the override path fetches it anyway.
+    for symbol in _overridden_symbols(config):
+        written.pop(symbol, None)
+        if symbol in backup_written:
+            written[symbol] = backup_written[symbol]
     if not written:
         return set()
     latest = (
@@ -669,7 +721,7 @@ def _resolve_factors(
         cached = _load_cache(config, symbol, f"{adjust_type}_{BACKUP_SOURCE}")
         if not _needs_refresh(cached, force):
             return cached, BACKUP_SOURCE
-        backup = _resolve_factors_via_backup(config, symbol, adjust_type, sym_bars)
+        backup = _resolve_factors_via_backup(config, symbol, adjust_type, sym_bars, overridden=True)
         if backup is not None:
             _save_cache(config, symbol, f"{adjust_type}_{BACKUP_SOURCE}", backup)
             return backup, BACKUP_SOURCE
@@ -838,7 +890,7 @@ def init_prefetch_symbols(config: Config, trade_date: date) -> list[str]:
 
     symbols = filter_ingest_universe(load_symbols(config), config.ingest_universe)
     if config.ingest_listed_funds or config.ingest_eligible_etfs:
-        from cnequity.steps.bars import _daily_fund_bar_symbols
+        from cnequity.steps.bars.bar_scope import _daily_fund_bar_symbols
 
         symbols += _daily_fund_bar_symbols(config, trade_date) or []
     return symbols
@@ -891,6 +943,8 @@ def _resolve_factors_via_backup(
     symbol: str,
     adjust_type: str,
     sym_bars: pl.DataFrame,
+    *,
+    overridden: bool = False,
 ) -> pl.DataFrame | None:
     """Reconstruct factors from Baostock when Sina cannot be reached.
 
@@ -936,7 +990,11 @@ def _resolve_factors_via_backup(
         return None
     if factors.is_empty():
         return None
-    logger.info("adj_factors: %s resolved from baostock after sina was unavailable", symbol)
+    if overridden:
+        # Sina was never asked: arbitration chose baostock for this security.
+        logger.info("adj_factors: %s fetched from baostock (arbitration override)", symbol)
+    else:
+        logger.info("adj_factors: %s resolved from baostock after sina was unavailable", symbol)
     return factors
 
 
@@ -1968,13 +2026,25 @@ def _write_adj_partitions(
     """Persist aligned factors. Append-only merges into existing partitions unless *replace*."""
     # query.__init__ imports this module for STORED_ADJUST_TYPE, so keep this
     # helper import lazy to avoid a derive↔query import cycle at module load.
-    from cnequity.query.canonical import dedupe_by_primary_key
+    from cnequity.domain.canonical import dedupe_by_primary_key
+    from cnequity.domain.datasets import DATASETS
+    from cnequity.domain.partitions import partition_value
+    from cnequity.storage.parquet import write_partition_rows
 
     writer = CuratedWriter(config.derived_root)
     total = 0
-    for key, group in out.partition_by("trade_date", as_dict=True).items():
-        td = key[0] if isinstance(key, tuple) else key
-        td_str = td.isoformat() if isinstance(td, date) else str(td)
+    # One group per partition in the registry's period: a day directory per
+    # session, or a month file holding every session of the month. Replace
+    # mode only runs for a full derive, whose frame covers whole periods.
+    granularity = DATASETS["adj_factors"].partition_granularity
+    periods = out.with_columns(
+        pl.col("trade_date")
+        .map_elements(lambda d: partition_value(d, granularity), return_dtype=pl.Utf8)
+        .alias("_period")
+    )
+    for key, group in periods.partition_by("_period", as_dict=True).items():
+        td_str = str(key[0] if isinstance(key, tuple) else key)
+        group = group.drop("_period")
         out_dir = config.derived_root / "adj_factors" / f"trade_date={td_str}"
         out_dir.mkdir(parents=True, exist_ok=True)
         if replace:
@@ -1994,10 +2064,17 @@ def _write_adj_partitions(
                     # made each daily derive republish all ~6,250 partitions
                     # and keep a new copy of the whole table per revision.
                     continue
-                merged = pl.concat([existing, fresh], how="diagonal_relaxed")
-                merged = dedupe_by_primary_key(merged, "adj_factors")
-                writer.write_partition(
-                    "adj_factors", "trade_date", td_str, merged, "part-0.parquet"
+                # Rows for symbols the partition lacks go into a file of their
+                # own; only a file holding a changed symbol is rewritten.
+                write_partition_rows(
+                    fresh,
+                    "adj_factors",
+                    read_dir=out_dir,
+                    out_dir=out_dir,
+                    load=pl.read_parquet,
+                    dedupe=lambda frame: dedupe_by_primary_key(frame, "adj_factors"),
+                    incoming_first=False,
+                    merged_name="part-0.parquet",
                 )
                 continue
             merged = group
@@ -2326,27 +2403,11 @@ def _compute_adj_factors_locked(
     from cnequity.derive.fund_factors import apply_fund_share_factors
 
     out, fund_findings = apply_fund_share_factors(config, out)
-    findings.extend(
-        {
-            "dataset": "adj_factors",
-            "check": "fund_share_factor",
-            "severity": "warning" if "reason" in item else "info",
-            **item,
-        }
-        for item in fund_findings
-    )
+    findings.extend(_factor_finding("fund_share_factor", item) for item in fund_findings)
     from cnequity.derive.stock_factors import apply_stock_event_factors
 
     out, stock_findings = apply_stock_event_factors(config, out)
-    findings.extend(
-        {
-            "dataset": "adj_factors",
-            "check": "stock_event_factor",
-            "severity": "warning" if "reason" in item else "info",
-            **item,
-        }
-        for item in stock_findings
-    )
+    findings.extend(_factor_finding("stock_event_factor", item) for item in stock_findings)
     findings.extend(_factor_continuity_findings(out))
     findings.extend(_corporate_action_crosscheck_findings(config, out))
     findings.extend(_pre_close_step_findings(config, out))
@@ -2372,3 +2433,25 @@ def _compute_adj_factors_locked(
         newly_unavailable=newly_unavailable,
     )
     return AdjFactorsResult(total, len(tasks), failed, findings)
+
+
+def _factor_finding(check: str, item: dict) -> dict:
+    """A fund-share or stock-event factor result as a finding a person can read.
+
+    The item says one of three things: the vendor step was left as is (and
+    why), it was corrected by a ratio, or it was confirmed.
+    """
+    where = " ".join(str(item[key]) for key in ("symbol", "trade_date") if item.get(key))
+    where = f"{where}: " if where else ""
+    if "reason" in item:
+        message = f"{where}{item['reason']}; vendor factor left as is"
+    elif "correction" in item:
+        message = f"{where}vendor step corrected by x{float(item['correction']):.6g}"
+    else:
+        message = f"{where}{item.get('confirmed') or 'vendor step confirmed'}"
+    return finding(
+        dataset="adj_factors",
+        check=check,
+        severity="warning" if "reason" in item else "info",
+        **{"message": message, **item},
+    )

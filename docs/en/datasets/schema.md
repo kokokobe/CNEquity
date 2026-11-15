@@ -54,14 +54,14 @@ and each revision copies the whole dataset.
 
 | Dataset | Partition |
 |---------|-----------|
-| daily_bars | `trade_date` (daily) |
+| daily_bars | `trade_date` (monthly) |
 | index_bars | `trade_date` (yearly) |
 | minute_bars / minute_bars_5m | `trade_date` (daily) |
 | minute_bars_15m / minute_bars_30m / minute_bars_60m | `trade_date` (daily) |
 | trade_ticks | `trade_date` (daily) |
 | trading_status | `trade_date` (monthly) |
 | corporate_actions | `ex_date` (yearly) |
-| adj_factors | `trade_date` (daily) |
+| adj_factors | `trade_date` (monthly) |
 | financial_statement_items | `report_period` |
 | industry_members | `as_of_date` |
 | northbound_flows | `trade_date` |
@@ -592,14 +592,14 @@ Daily update: `macro_risk` group. History: `cne backfill commodity_bars [--start
 | payment_source | string | Nullable; evidence for the payment date: `issuer_notice:…` (issuer announcement) or `baostock:dividPayDate`; when merging, evidence grade takes precedence over fetch recency |
 | symbol | string |  |
 | ex_date | date |  |
-| action_type | string | cash_dividend/bonus/transfer/allotment/unit_split/reorg_transfer |
+| action_type | string | cash_dividend/bonus/transfer/allotment/unit_split/reorg_transfer/exchange_reference |
 | cash_dividend | float64 | **Per share** (CNY, pre-tax) |
 | bonus_ratio | float64 | **Per share** (bonus shares: shares issued per 1 share held) |
 | transfer_ratio | float64 | **Per share** (capitalization shares: shares issued per 1 share held) |
 | split_factor | float64 | Unit split/consolidation: new units ÷ original units; neutral value 1 |
 | allotment_ratio | float64 | **Per share** (rights issue: shares offered per 1 share held); nullable |
 | allotment_price | float64 | Rights issue price (CNY/share), **not** a ratio; nullable |
-| reference_price | float64 | `reorg_transfer` only: the ex-rights (ex-dividend) reference price published by the issuer (CNY/share); must be null for other types |
+| reference_price | float64 | `reorg_transfer` and `exchange_reference` only: the ex-rights (ex-dividend) reference price (CNY/share); must be null for other types |
 | source | string |  |
 | data_version | string |  |
 | fetched_at | timestamp |  |
@@ -627,6 +627,8 @@ and holdings are computed with the formula above; but most converted shares go t
 it is determined by the ex-rights (ex-dividend) reference price the issuer publishes under exchange rules. For such records, adjustment verification uses
 `previous close ÷ reference_price` as the day's step instead of the bonus/capitalization formula. A missing or non-positive `reference_price`,
 or one present on another type, is rejected at write time.
+
+`exchange_reference` carries no dividend or share terms; it records the previous close the exchange published for the ex-date (the ex-rights reference price). Where the terms recorded for an ex-date give a step that disagrees with the exchange's previous close, it sets the step to `previous session's close ÷ reference_price`. Evidence currently comes from Tushare daily `pre_close` (`source=tushare`).
 
 #### adj_factors
 
@@ -1241,6 +1243,609 @@ THS industry and concept sector fund flow, written only when push2 cannot provid
 | data_version | string |  |
 | fetched_at | timestamp |  |
 
+#### broker_forecasts
+
+Tushare `report_rc` broker forecasts; needs your own Tushare token in `[sources.tushare]`. One row per report × forecast fiscal year; `report_date` rebuilds the consensus known on any past date.
+
+| Column | Type | Description |
+|--------|------|-------|
+| forecast_id | string | Primary key; hash of the whole source row (reports carry no ID) |
+| symbol | string |  |
+| report_date | date | Day the report was published; availability date |
+| fiscal_year | int16 | Forecast fiscal year, taken from quarter |
+| name | string | Stock short name |
+| report_title | string | Report title |
+| report_type | string | Report type |
+| classify | string | Report class |
+| org_name | string | Broker |
+| author_name | string | Analysts |
+| quarter | string | Forecast period, e.g. 2024Q4 |
+| rating | string | Rating, e.g. 买入/增持 |
+| op_rt | float64 | Revenue, 10k CNY |
+| op_pr | float64 | Operating profit, 10k CNY |
+| tp | float64 | Total profit, 10k CNY |
+| np | float64 | Net profit, 10k CNY |
+| eps | float64 | EPS, CNY |
+| pe | float64 | P/E |
+| rd | float64 | Dividend yield, % |
+| roe | float64 | ROE, % |
+| ev_ebitda | float64 | EV/EBITDA |
+| max_price | float64 | Target price high, CNY |
+| min_price | float64 | Target price low, CNY |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### name_history
+
+Tushare `namechange` security name history; needs your own Tushare token in `[sources.tushare]`. One row per short name. The ST label is the exchange's own name prefix, so it also covers halted sessions, and derived suspension rows take their `risk_warning` from here first.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | A security whose code changed is listed under its new code |
+| name | string | Short name |
+| start_date | date | First day the name was in force; availability date |
+| end_date | date | Last day of the name; null while still in use |
+| announce_date | date | Announcement date of the change; mostly null in early years |
+| change_reason | string | The source's reason (such as `*ST`, `撤销ST`, `其他`), stored as given |
+| risk_warning | bool | The name carries an ST/*ST prefix (including the S and G forms of 2005–2007); PT does not count |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### limit_prices
+
+Tushare `stk_limit` limit-up and limit-down prices; needs your own Tushare token in `[sources.tushare]`. One row per stock and session, from 2007-01-04.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Legacy Beijing codes are stored under the 920 code |
+| trade_date | date | Session |
+| up_limit | float64 | Limit-up price (yuan) |
+| down_limit | float64 | Limit-down price (yuan) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### fund_flow_tushare
+
+Tushare's own `moneyflow` measure; needs your own Tushare token in `[sources.tushare]`. Not the same measure as `fund_flow` (EastMoney's) and never mixed with it. Volumes in shares, amounts in yuan.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Legacy Beijing codes are stored under the 920 code |
+| trade_date | date | Session |
+| buy_small_volume | float64 | Small-order buy volume (shares) |
+| buy_small_amount | float64 | Small-order buy amount (yuan) |
+| sell_small_volume | float64 | Small-order sell volume (shares) |
+| sell_small_amount | float64 | Small-order sell amount (yuan) |
+| buy_medium_volume | float64 | Medium-order buy volume (shares) |
+| buy_medium_amount | float64 | Medium-order buy amount (yuan) |
+| sell_medium_volume | float64 | Medium-order sell volume (shares) |
+| sell_medium_amount | float64 | Medium-order sell amount (yuan) |
+| buy_large_volume | float64 | Large-order buy volume (shares) |
+| buy_large_amount | float64 | Large-order buy amount (yuan) |
+| sell_large_volume | float64 | Large-order sell volume (shares) |
+| sell_large_amount | float64 | Large-order sell amount (yuan) |
+| buy_xlarge_volume | float64 | Extra-large-order buy volume (shares) |
+| buy_xlarge_amount | float64 | Extra-large-order buy amount (yuan) |
+| sell_xlarge_volume | float64 | Extra-large-order sell volume (shares) |
+| sell_xlarge_amount | float64 | Extra-large-order sell amount (yuan) |
+| net_volume | float64 | Net inflow volume (shares) |
+| net_amount | float64 | Net inflow amount (yuan) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### convertible_bonds
+
+Tushare `cb_basic` + `cb_issue` convertible and exchangeable bond terms, one row per bond. Needs your own Tushare token in `[sources.tushare]`. Privately placed bonds have no public offering and no listing date.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Bond code, such as `113001.SH` |
+| name | string | Short name |
+| full_name | string | Full name |
+| bond_type | string | `convertible` or `exchangeable` |
+| stock_symbol | string | Underlying stock |
+| exchange | string | `SH` / `SZ` |
+| par_value | float64 | Par value (yuan) |
+| issue_price | float64 | Issue price (yuan) |
+| issue_size | float64 | Issue size (yuan) |
+| remaining_size | float64 | Remaining size (yuan) |
+| term_years | float64 | Term (years) |
+| coupon_rate | float64 | Current coupon rate (%) |
+| coupon_schedule | string | Coupon schedule by year, as given |
+| value_date | date | Value date |
+| maturity_date | date | Maturity date |
+| list_date | date | Listing date |
+| delist_date | date | Delisting date |
+| conversion_start_date | date | First conversion day |
+| conversion_end_date | date | Last conversion day |
+| conversion_stop_date | date | Conversion suspended from |
+| first_conversion_price | float64 | Conversion price at issue (yuan/share) |
+| conversion_price | float64 | Conversion price when read (yuan/share); not a history |
+| issue_announce_date | date | Offering announcement date |
+| issue_method | string | Offering method, as given |
+| subscription_date | date | Online subscription date |
+| holder_allotment_record_date | date | Record date for the shareholder allotment |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### convertible_bond_bars
+
+Tushare `cb_daily` convertible bond bars, from 2004-01-02. Needs your own Tushare token in `[sources.tushare]`. A session without a trade (`volume` 0) keeps its row with `open`, `high`, `low` and `close` null; Tushare sends 0 where there is no price, and those zeros are stored as nulls, never as prices.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Bond code |
+| trade_date | date | Session |
+| open | float64 | Open (yuan per 100 face) |
+| high | float64 | High |
+| low | float64 | Low |
+| close | float64 | Close |
+| pre_close | float64 | Previous close |
+| volume | int64 | Volume (bonds) |
+| amount | float64 | Amount (yuan) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### holder_trades
+
+Tushare `stk_holdertrade` announced trades by major holders and executives, from 2006. Needs your own Tushare token in `[sources.tushare]`. Rows repeated verbatim are kept once.
+
+| Column | Type | Description |
+|--------|------|-------|
+| event_id | string | Hash of every field |
+| symbol | string | Legacy Beijing codes are stored under the 920 code |
+| ann_date | date | Announcement date; availability date |
+| holder_name | string | Holder |
+| holder_type | string | `company`, `individual` or `executive` |
+| direction | string | `increase` / `decrease` |
+| change_shares | float64 | Shares traded |
+| change_ratio | float64 | Shares traded as % of total shares |
+| after_shares | float64 | Shares held afterwards |
+| after_ratio | float64 | Holding afterwards (%) |
+| avg_price | float64 | Average price (yuan/share) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### share_repurchases
+
+Tushare `repurchase` buyback progress announcements, from 2005. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| event_id | string | Hash of every field |
+| symbol | string | Legacy Beijing codes are stored under the 920 code |
+| ann_date | date | Announcement date; availability date |
+| progress_date | date | Progress as of |
+| stage | string | `plan`, `approved`, `in_progress`, `completed` or `stopped` |
+| expiry_date | date | Buyback deadline |
+| shares | float64 | Shares bought back (or planned) |
+| amount | float64 | Amount bought back (or planned, yuan) |
+| price_high | float64 | Price cap (yuan/share) |
+| price_low | float64 | Price floor (yuan/share) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### pledge_stats
+
+Tushare `pledge_stat` weekly share-pledge totals, from 2014-03-07. Needs your own Tushare token in `[sources.tushare]`. The source lists a few dozen stocks twice each week; one row is kept.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Legacy Beijing codes are stored under the 920 code |
+| end_date | date | Week end (Friday) |
+| pledge_count | int64 | Number of pledges |
+| unrestricted_pledged_shares | float64 | Pledged unrestricted shares |
+| restricted_pledged_shares | float64 | Pledged restricted shares |
+| total_shares | float64 | Total shares |
+| pledge_ratio | float64 | Pledge ratio (%) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### chip_distribution
+
+Tushare `cyq_perf` holding-cost distribution estimate, from 2018-01-02. Needs your own Tushare token in `[sources.tushare]`. A Tushare model output, not exchange data.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Legacy Beijing codes are stored under the 920 code |
+| trade_date | date | Session |
+| history_low | float64 | All-time low (yuan) |
+| history_high | float64 | All-time high (yuan) |
+| cost_5pct | float64 | 5th percentile cost (yuan) |
+| cost_15pct | float64 | 15th percentile cost (yuan) |
+| cost_50pct | float64 | Median cost (yuan) |
+| cost_85pct | float64 | 85th percentile cost (yuan) |
+| cost_95pct | float64 | 95th percentile cost (yuan) |
+| cost_mean | float64 | Weighted mean cost (yuan) |
+| winner_rate | float64 | Winner rate: share of holdings with cost below the close (%) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### northbound_top10
+
+Tushare `hsgt_top10` ten most traded Connect stocks per session, from 2014-11-17. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| trade_date | date | Session |
+| channel | string | `sh_connect` / `sz_connect` |
+| symbol | string | Stock code |
+| rank | int64 | Rank |
+| close | float64 | Close (yuan) |
+| change | float64 | Change (%) |
+| amount | float64 | Turnover (yuan) |
+| net_amount | float64 | Net buy (yuan); null after 2024-08-16 |
+| buy_amount | float64 | Buy amount (yuan); null after 2024-08-16 |
+| sell_amount | float64 | Sell amount (yuan); null after 2024-08-16 |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### limit_events
+
+Tushare `limit_list_d` limit-up, limit-down and broken limit-up stocks, from 2020-01-02. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Beijing legacy codes stored under the 920 code |
+| trade_date | date | Session |
+| limit_type | string | `up` / `down` / `up_broken` (touched the up limit, then opened) |
+| close | float64 | Close (yuan) |
+| pct_change | float64 | Change (%) |
+| amount | float64 | Turnover (yuan) |
+| amount_at_limit | float64 | Turnover at the limit price (yuan) |
+| seal_amount | float64 | Seal order amount (yuan) |
+| float_market_cap | float64 | Float market cap (yuan) |
+| total_market_cap | float64 | Total market cap (yuan) |
+| turnover_rate | float64 | Turnover rate (%) |
+| first_limit_time | string | First seal time `HH:MM:SS` |
+| last_limit_time | string | Last seal time `HH:MM:SS` |
+| open_count | int64 | Times the limit opened |
+| consecutive_limits | int64 | Consecutive limit-ups |
+| recent_limit_ups | int64 | Recent limit-ups (N of the source's `up_stat`) |
+| recent_window_days | int64 | Days counted (T of the source's `up_stat`) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### futures_member_positions
+
+Tushare `fut_holding` futures member volume and long/short open-interest rankings, from 2010-01-04. Needs your own Tushare token in `[sources.tushare]`. A member missing from one list has nulls in that list's columns.
+
+| Column | Type | Description |
+|--------|------|-------|
+| trade_date | date | Session |
+| exchange | string | SHF / INE / DCE / CZC / CFE / GFE |
+| product | string | Product code |
+| symbol | string | Contract (`AG2606.SHF`) or product (`AG.SHF`) |
+| level | string | `contract` / `product` |
+| member | string | Member name; full-width brackets made half-width |
+| volume | int64 | Volume (contracts) |
+| volume_change | int64 | Volume change (contracts) |
+| long_open_interest | int64 | Long open interest (contracts) |
+| long_change | int64 | Long change (contracts) |
+| short_open_interest | int64 | Short open interest (contracts) |
+| short_change | int64 | Short change (contracts) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### earnings_forecasts
+
+Tushare `forecast` company earnings forecasts (业绩预告), from 2004. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Beijing legacy codes stored under the 920 code |
+| ann_date | date | Announcement date |
+| period_end | date | Report period end |
+| forecast_type | string | `increase` / `slight_increase` / `continued_profit` / `turnaround` / `decrease` / `slight_decrease` / `first_loss` / `continued_loss` / `loss_narrowed` / `loss_widened` / `uncertain` / `other` |
+| change_min_pct | float64 | Lower bound of the profit change (%) |
+| change_max_pct | float64 | Upper bound of the profit change (%) |
+| net_profit_min | float64 | Forecast net profit, lower bound (yuan) |
+| net_profit_max | float64 | Forecast net profit, upper bound (yuan) |
+| prior_net_profit | float64 | Prior-year net profit attributable to the parent (yuan) |
+| first_ann_date | date | First announcement date |
+| summary | string | Forecast summary |
+| change_reason | string | Reason for the change |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### business_segments
+
+Tushare `fina_mainbz_vip` revenue breakdown, from 2004. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Beijing legacy codes stored under the 920 code |
+| period_end | date | Report period end |
+| segment_type | string | `product` / `region` / `industry` |
+| segment | string | Segment name |
+| revenue | float64 | Revenue (in `currency` units) |
+| cost | float64 | Cost |
+| gross_profit | float64 | Gross profit (revenue minus cost) |
+| currency | string | Currency, almost all CNY |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### investor_visits
+
+Tushare `stk_surv` institutional investor visits, from 2021-08. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| event_id | string | Hash of every field |
+| symbol | string | Stock code |
+| visit_date | date | Visit date |
+| visitor_org | string | Visiting organisation |
+| org_type | string | Organisation type (source text) |
+| visitors | string | Visitors |
+| place | string | Place |
+| method | string | Method |
+| company_hosts | string | Company hosts |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### hot_money_traders
+
+Tushare `hm_list` hot-money roster. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| trader | string | Trader name |
+| description | string | Description |
+| seats | string | Broker branches (source text) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### hot_money_trades
+
+Tushare `hm_detail` hot-money daily trades, from 2022-08. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| trade_date | date | Session |
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| trader | string | Trader name |
+| seats | string | Broker branches (source text) |
+| buy_amount | float64 | Buy amount (yuan) |
+| sell_amount | float64 | Sell amount (yuan) |
+| net_amount | float64 | Net amount (yuan) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### convertible_bond_calls
+
+Tushare `cb_call` convertible bond redemption announcements. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| ann_date | date | Announcement date |
+| call_type | string | `forced` / `maturity` |
+| stage | string | `condition_met` / `reminder` / `not_calling` / `calling` / `maturity_redemption` |
+| call_date | date | Redemption date |
+| call_price | float64 | Call price incl. interest (yuan per 100 face) |
+| call_price_after_tax | float64 | Call price after tax |
+| call_volume | float64 | Bonds redeemed |
+| call_amount | float64 | Amount redeemed (yuan) |
+| record_date | date | Record date |
+| payment_date | date | Payment date |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### convertible_bond_conversions
+
+Tushare `cb_share` convertible bond conversion reports. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| end_date | date | End date |
+| publish_date | date | Publication date |
+| issue_size | float64 | Issue size (yuan) |
+| first_conversion_price | float64 | Initial conversion price (yuan) |
+| conversion_price | float64 | Conversion price (yuan) |
+| converted_amount | float64 | Amount converted in the period (yuan) |
+| converted_shares | float64 | Shares from conversion in the period |
+| converted_pct | float64 | Converted in the period (% of issue) |
+| total_converted_amount | float64 | Total amount converted (yuan) |
+| total_converted_shares | float64 | Total shares from conversion |
+| total_converted_pct | float64 | Total converted (% of issue) |
+| remaining_size | float64 | Remaining size (yuan) |
+| total_shares | float64 | Total shares |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### convertible_bond_coupons
+
+Tushare `cb_rate` convertible bond coupon rates. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| start_date | date | Start date |
+| end_date | date | End date |
+| coupon_rate | float64 | Coupon rate (%) |
+| payments_per_year | int64 | Payments per year |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### popularity_ranks
+
+Tushare `ths_hot` / `dc_hot` popularity lists, from 2023-11. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| trade_date | date | Session |
+| provider | string | `ths` / `eastmoney` |
+| list | string | List; see the catalog |
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| name | string | Name |
+| rank | int64 | Rank |
+| pct_change | float64 | Change (%) |
+| price | float64 | Price (local currency) |
+| heat | float64 | Heat (source measure) |
+| concepts | string | Concepts |
+| reason | string | Reason |
+| rank_time | string | Snapshot time |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### limit_ladder
+
+Tushare `limit_step` limit-up ladder, from 2023-11. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| trade_date | date | Session |
+| consecutive_limits | int64 | Consecutive limit-ups |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### strongest_sectors
+
+Tushare `limit_cpt_list` strongest boards, from 2023-11. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| trade_date | date | Session |
+| sector_code | string | THS board code |
+| sector_name | string | Board name |
+| rank | int64 | Rank |
+| days_listed | int64 | Days on the list |
+| limit_stat | string | Limit-up summary (source text, e.g. 7天4板) |
+| consecutive_limit_stocks | int64 | Stocks on a streak |
+| limit_up_stocks | int64 | Limit-up stocks |
+| pct_change | float64 | Change (%) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### kpl_limit_ups
+
+Tushare `kpl_list` 开盘啦 limit-up list, from 2018-01. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| trade_date | date | Session |
+| status | string | Streak status (source text) |
+| first_limit_time | string | First seal time |
+| last_limit_time | string | Last seal time |
+| reason | string | Reason |
+| theme | string | Theme |
+| amount | float64 | Turnover (yuan) |
+| turnover_rate | float64 | Turnover rate (%) |
+| free_float_cap | float64 | Free-float market cap (yuan) |
+| main_net_amount | float64 | Main-force net flow (yuan) |
+| limit_order_amount | float64 | Seal order amount (yuan) |
+| max_limit_order_amount | float64 | Largest seal order (yuan) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### fund_flow_ths_tushare
+
+Tushare `moneyflow_ths` THS stock money flow, from 2024-12. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| trade_date | date | Session |
+| close | float64 | Close (yuan) |
+| change_pct | float64 | Change (%) |
+| net_amount | float64 | Net amount (yuan) |
+| net_amount_5d | float64 | 5-day net amount (yuan) |
+| large_net_amount | float64 | Large-order net (yuan) |
+| large_net_rate | float64 | Large-order net rate (%) |
+| medium_net_amount | float64 | Medium-order net (yuan) |
+| medium_net_rate | float64 | Medium-order net rate (%) |
+| small_net_amount | float64 | Small-order net (yuan) |
+| small_net_rate | float64 | Small-order net rate (%) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### investor_qa
+
+Tushare `irm_qa_sh` / `irm_qa_sz` investor Q&A. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| qa_id | string | Hash of stock, time, question and answer |
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| exchange | string | `SH` / `SZ` |
+| trade_date | date | Session |
+| published_at | string | Publication time |
+| question | string | Question |
+| answer | string | Answer |
+| industry | string | Industry (SZSE only) |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### executives
+
+Tushare `stk_managers` directors, supervisors and executives. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| record_id | string | Hash of the identifying fields |
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| ann_date | date | Announcement date |
+| name | string | Name |
+| gender | string | Gender M/F |
+| role_group | string | Group (source text) |
+| title | string | Title |
+| education | string | Education |
+| nationality | string | Nationality |
+| birth_year | string | Birth year |
+| start_date | date | Start date |
+| end_date | date | End date |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
+#### executive_compensation
+
+Tushare `stk_rewards` executive pay and holdings. Needs your own Tushare token in `[sources.tushare]`.
+
+| Column | Type | Description |
+|--------|------|-------|
+| record_id | string | Hash of the identifying fields |
+| symbol | string | Code; Beijing legacy codes stored under the 920 code |
+| period_end | date | Report period end |
+| name | string | Name |
+| title | string | Title |
+| ann_date | date | Announcement date |
+| pay | float64 | Pay (yuan) |
+| shares_held | float64 | Shares held |
+| source | string | Provenance (tushare) |
+| data_version | string | Provenance |
+| fetched_at | timestamp | Provenance |
+
 ### Compact deduplication
 
 During compact, rows are grouped by primary key and the row with the largest `fetched_at` is kept.
@@ -1253,14 +1858,14 @@ over hand-written globs over a whole layer. `hive_partitioning=true` applies **o
 See [lake-layout](../architecture/lake-layout.md).
 
 ```sql
--- daily_bars / adj_factors are partitioned by day, so hive=true is safe
+-- daily_bars / adj_factors are partitioned by month (directories trade_date=YYYY-MM), so hive must be off
 CREATE VIEW daily_bars_view AS
-SELECT * FROM read_parquet('{root}/curated/daily_bars/**/*.parquet', hive_partitioning=true);
+SELECT * FROM read_parquet('{root}/curated/daily_bars/**/*.parquet', hive_partitioning=false);
 
 CREATE VIEW daily_bars_adj AS
 SELECT b.*, b.close * a.factor AS adj_close
 FROM daily_bars_view b
-LEFT JOIN read_parquet('{root}/derived/adj_factors/**/*.parquet', hive_partitioning=true) a
+LEFT JOIN read_parquet('{root}/derived/adj_factors/**/*.parquet', hive_partitioning=false) a
   ON b.symbol = a.symbol AND b.trade_date = a.trade_date AND a.adjust_type = 'qfq';
 
 -- Counterexample: for yearly-partitioned datasets such as index_bars, hive must be off, or the directory "1993" pollutes the DATE column

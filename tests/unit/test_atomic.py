@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
@@ -9,6 +10,7 @@ from datetime import date
 import polars as pl
 import pytest
 
+from cnequity import file_replace
 from cnequity.storage import atomic as atomic_mod
 from cnequity.storage.atomic import write_json_atomic, write_parquet_atomic
 
@@ -48,7 +50,7 @@ def test_write_parquet_atomic_retries_permission_error(tmp_path, monkeypatch):
         return real_replace(src, dst)
 
     monkeypatch.setattr(atomic_mod.os, "replace", flaky_replace)
-    monkeypatch.setattr(atomic_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(file_replace.time, "sleep", lambda _: None)
 
     write_parquet_atomic(out, _tiny_df())
     assert calls["n"] == 3
@@ -62,7 +64,7 @@ def test_write_parquet_atomic_raises_after_exhausted_retries(tmp_path, monkeypat
         "replace",
         lambda *_a, **_k: (_ for _ in ()).throw(PermissionError(32, "file in use")),
     )
-    monkeypatch.setattr(atomic_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(file_replace.time, "sleep", lambda _: None)
 
     with pytest.raises(PermissionError):
         write_parquet_atomic(out, _tiny_df())
@@ -93,7 +95,7 @@ def test_write_json_atomic_retries_permission_error(tmp_path, monkeypatch):
         return real_replace(src, dst)
 
     monkeypatch.setattr(atomic_mod.os, "replace", flaky_replace)
-    monkeypatch.setattr(atomic_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(file_replace.time, "sleep", lambda _: None)
 
     write_json_atomic(out, {"ok": True})
 
@@ -110,9 +112,9 @@ def test_replace_with_retry_explains_a_persistent_windows_lock(tmp_path, monkeyp
     out.write_text("old", encoding="utf-8")
     tmp = tmp_path / ".part.parquet.tmp"
     tmp.write_text("new", encoding="utf-8")
-    monkeypatch.setattr(atomic_mod, "IS_WINDOWS", True)
+    monkeypatch.setattr(file_replace, "IS_WINDOWS", True)
     monkeypatch.setattr(atomic_mod.os, "replace", _always_denied)
-    monkeypatch.setattr(atomic_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(file_replace.time, "sleep", lambda _: None)
 
     with pytest.raises(atomic_mod.FileInUseError, match="in use by another program") as caught:
         atomic_mod.replace_with_retry(tmp, out)
@@ -122,9 +124,9 @@ def test_replace_with_retry_explains_a_persistent_windows_lock(tmp_path, monkeyp
 
 
 def test_replace_with_retry_keeps_the_raw_error_off_windows(tmp_path, monkeypatch):
-    monkeypatch.setattr(atomic_mod, "IS_WINDOWS", False)
+    monkeypatch.setattr(file_replace, "IS_WINDOWS", False)
     monkeypatch.setattr(atomic_mod.os, "replace", _always_denied)
-    monkeypatch.setattr(atomic_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(file_replace.time, "sleep", lambda _: None)
 
     with pytest.raises(PermissionError) as caught:
         atomic_mod.replace_with_retry(tmp_path / "a", tmp_path / "b")
@@ -159,7 +161,7 @@ def test_swap_with_backup_puts_the_original_back_when_promotion_fails(tmp_path, 
         real_replace(src, dst)
 
     monkeypatch.setattr(atomic_mod.os, "replace", deny_promotion)
-    monkeypatch.setattr(atomic_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(file_replace.time, "sleep", lambda _: None)
 
     with pytest.raises(PermissionError):
         atomic_mod.swap_with_backup(staged, target, backup)
@@ -179,8 +181,74 @@ def test_swap_with_backup_names_the_backup_when_restore_also_fails(tmp_path, mon
         raise PermissionError(13, "Access is denied")
 
     monkeypatch.setattr(atomic_mod.os, "replace", deny_after_move_aside)
-    monkeypatch.setattr(atomic_mod.time, "sleep", lambda _: None)
+    monkeypatch.setattr(file_replace.time, "sleep", lambda _: None)
 
     with pytest.raises(atomic_mod.RollbackIncompleteError, match=re.escape(str(backup))):
         atomic_mod.swap_with_backup(staged, target, backup)
     assert (backup / "part.parquet").read_text(encoding="utf-8") == "old"
+
+
+def _no_hard_links(monkeypatch, err=errno.ENOTSUP):
+    def refuse(src, dst):
+        raise OSError(err, "Operation not supported", str(src), None, str(dst))
+
+    monkeypatch.setattr(atomic_mod.os, "link", refuse)
+
+
+def test_raw_archive_writes_payloads_where_hard_links_are_unsupported(tmp_path, monkeypatch):
+    """exFAT/FAT and some network shares refuse ``link()`` with ENOTSUP."""
+    from cnequity.storage.raw_archive import RawPayloadArchive
+
+    _no_hard_links(monkeypatch)
+    archive = RawPayloadArchive(tmp_path / "meta")
+    first = archive.archive("daily_bars", {"k": 1}, source="tdx_protocol")
+    again = archive.archive("daily_bars", {"k": 1}, source="tdx_protocol")
+
+    assert again.payload_path == first.payload_path
+    payload = tmp_path / "meta" / first.payload_path
+    assert payload.is_file()
+    assert [p.name for p in payload.parent.iterdir() if p.name.startswith(".")] == []
+
+
+def test_publish_once_keeps_an_existing_target_without_hard_links(tmp_path, monkeypatch):
+    _no_hard_links(monkeypatch)
+    target = tmp_path / "payload"
+    target.write_bytes(b"first")
+    temporary = tmp_path / ".payload.tmp"
+    temporary.write_bytes(b"second")
+
+    assert atomic_mod.publish_once(temporary, target) is False
+    assert target.read_bytes() == b"first"
+    assert not temporary.exists()
+
+
+def test_publish_once_raises_link_errors_that_are_not_unsupported(tmp_path, monkeypatch):
+    _no_hard_links(monkeypatch, errno.EACCES)
+    temporary = tmp_path / ".payload.tmp"
+    temporary.write_bytes(b"x")
+
+    with pytest.raises(PermissionError):
+        atomic_mod.publish_once(temporary, tmp_path / "payload")
+
+
+def test_immutable_evidence_writers_work_where_hard_links_are_unsupported(tmp_path, monkeypatch):
+    from cnequity.adapters.cninfo.reviewed_holder_notices import save_holder_evidence
+    from cnequity.quality.decision_gaps import save_immutable
+
+    _no_hard_links(monkeypatch)
+    gaps = save_immutable({"events": [1]}, tmp_path / "gaps")
+    assert save_immutable({"events": [1]}, tmp_path / "gaps") == gaps
+    entries = [{"ex_date": "2020-06-19"}]
+    holder = save_holder_evidence(tmp_path / "meta", "run-1", "600025.SH", entries)
+    assert save_holder_evidence(tmp_path / "meta", "run-1", "600025.SH", entries) == holder
+    for path in (gaps, holder):
+        assert [p.name for p in path.parent.iterdir()] == [path.name]
+
+    # An existing file is still never replaced, and a mismatch still fails.
+    gaps.write_text("corrupt")
+    holder.write_text("corrupt")
+    with pytest.raises(ValueError, match="different content"):
+        save_immutable({"events": [1]}, tmp_path / "gaps")
+    with pytest.raises(ValueError, match="hash collision"):
+        save_holder_evidence(tmp_path / "meta", "run-1", "600025.SH", entries)
+    assert gaps.read_text() == holder.read_text() == "corrupt"

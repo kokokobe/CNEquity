@@ -15,6 +15,7 @@ import polars as pl
 import pytest
 
 from cnequity.orchestrator.worker_pool import _hms
+from cnequity.run_scope import set_backfill
 
 
 def _one_bar() -> pl.DataFrame:
@@ -171,6 +172,101 @@ def test_heartbeat_names_the_step_the_silence_belongs_to(caplog):
         with progress.step_scope("daily_bars"):
             progress._beat_once(interval_seconds=0.0)
     assert any("still working: daily_bars" in r.message for r in caplog.records)
+
+
+def test_heartbeat_adds_what_a_step_says_it_is_waiting_on(caplog):
+    """#56 showed only "still working: daily_bars" for 23 minutes."""
+    from cnequity import progress
+
+    def broken():
+        raise RuntimeError("manifest locked")
+
+    with caplog.at_level(logging.INFO, logger="cnequity.progress"):
+        with progress.step_scope("daily_bars"):
+            with progress.detail_scope(lambda: "batch-17 quiet for 9m"):
+                with progress.detail_scope(broken), progress.detail_scope(lambda: None):
+                    progress._beat_once(interval_seconds=0.0)
+            progress._beat_once(interval_seconds=0.0)
+    messages = [r.message for r in caplog.records]
+    assert messages.count("batch-17 quiet for 9m") == 1  # gone once its scope ends
+    assert sum("still working" in m for m in messages) == 2
+
+
+def test_daily_bars_heartbeat_names_the_quietest_batch(config):
+    from cnequity.orchestrator.manifest import Manifest
+    from cnequity.orchestrator.worker_pool import _describe_in_flight
+    from cnequity.storage.layout import init_data_layout
+
+    init_data_layout(config)
+    manifest = Manifest(config.manifest_path)
+    run_id = manifest.start_run("test")
+    describe = _describe_in_flight(manifest, run_id, "daily_bars")
+    assert describe() is None  # nothing in flight yet
+    for batch_id, symbols in [
+        ("batch-0", ["600519.SH"]),
+        ("batch-1", ["000001.SZ", "000002.SZ", "000004.SZ", "000005.SZ"]),
+    ]:
+        manifest.start_batch(
+            run_id,
+            batch_id,
+            task_id="daily_bars",
+            dataset="daily_bars",
+            symbols=symbols,
+            window_start="2024-06-27",
+            window_end="2024-06-28",
+        )
+    with manifest._connect() as conn:
+        conn.execute(
+            "UPDATE ingestion_batches SET heartbeat_at = ? WHERE batch_id = 'batch-1'",
+            ("2000-01-01T00:00:00+00:00",),
+        )
+    line = str(describe())
+    assert "2 batch(es) in flight" in line
+    assert "batch-1" in line and "batch-0" not in line
+    assert "000001.SZ, 000002.SZ, 000004.SZ …" in line
+
+
+@pytest.mark.skipif(not hasattr(__import__("signal"), "SIGUSR1"), reason="no SIGUSR1")
+def test_sigusr1_dumps_the_stack_of_a_blocked_run():
+    """Where a stuck run is stuck, without installing py-spy first (#56)."""
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    code = (
+        "import sys, threading\n"
+        "from cnequity.progress import enable_stack_dumps\n"
+        "assert enable_stack_dumps()\n"
+        "def stuck_in_this_frame():\n"
+        "    print('ready', flush=True)\n"
+        "    threading.Event().wait(30)\n"
+        "stuck_in_this_frame()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert proc.stdout.readline().strip() == "ready"
+        time.sleep(0.2)
+        proc.send_signal(signal.SIGUSR1)
+        time.sleep(0.5)
+    finally:
+        proc.kill()
+    _, stderr = proc.communicate(timeout=10)
+    assert "stuck_in_this_frame" in stderr
+
+
+def test_heartbeat_says_how_to_dump_stacks_once(caplog, monkeypatch):
+    from cnequity import progress
+
+    monkeypatch.setattr(progress, "_stack_dumps", True)
+    monkeypatch.setattr(progress, "_hinted", False)
+    with caplog.at_level(logging.INFO, logger="cnequity.progress"):
+        with progress.step_scope("daily_bars"):
+            progress._beat_once(interval_seconds=0.0)
+            progress._beat_once(interval_seconds=0.0)
+    assert sum("kill -USR1" in r.message for r in caplog.records) == 1
 
 
 def test_heartbeat_stays_quiet_when_nothing_is_running(caplog):
@@ -402,7 +498,7 @@ def test_an_unresolved_key_failure_says_what_to_do(tmp_path):
     """A count is not an action. The findings file, the source probe, the retry
     and a scoped repair are all known at the point of the raise."""
     from cnequity.config import Config
-    from cnequity.steps.bars import _unresolved_key_remedy
+    from cnequity.steps.bars.admission import _unresolved_key_remedy
 
     cfg = Config(data_root=tmp_path / "data")
     text = _unresolved_key_remedy(
@@ -431,7 +527,7 @@ def test_a_one_session_backfill_is_told_the_window_is_free(caplog, config, monke
     monkeypatch.setattr(worker_pool.StagingWriter, "write_batch", lambda *a, **k: None)
 
     config.batch_size = 2
-    config._backfill = True
+    set_backfill(config, active=True)
     with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
         worker_pool.fetch_daily_bars_parallel(
             config, ["600519.SH", "000001.SZ"], date(2026, 7, 31), date(2026, 7, 31), "run-8"
@@ -448,7 +544,7 @@ def test_the_daily_job_is_not_nagged_about_its_one_session(caplog, config, monke
     monkeypatch.setattr(worker_pool.StagingWriter, "write_batch", lambda *a, **k: None)
 
     config.batch_size = 2
-    config._backfill = False
+    set_backfill(config, active=False)
     with caplog.at_level(logging.INFO, logger="cnequity.orchestrator.worker_pool"):
         worker_pool.fetch_daily_bars_parallel(
             config, ["600519.SH", "000001.SZ"], date(2026, 7, 31), date(2026, 7, 31), "run-9"
@@ -495,7 +591,7 @@ def test_fetching_commands_persist_job_logs(tmp_path, monkeypatch, command):
         "run events": ([], "cnequity.orchestrator.engine.JobEngine.run_job"),
         "run retry": (["--run-id", "offline"], "cnequity.cli.run_cmds._retry_single_run"),
         "run compact": (["--run-id", "offline"], "cnequity.orchestrator.engine.JobEngine.run_step"),
-        "run clean": (["--dry-run"], "cnequity.cli.maintain_cmds.clean_staging"),
+        "run clean": (["--dry-run"], "cnequity.cli.maintain_cmds.preview_staging_cleanup"),
         "run maintain": ([], "cnequity.cli.schedule_cmds.subprocess.run"),
         "ths-official capture": (
             ["--what", "corporate-actions"],
@@ -505,7 +601,10 @@ def test_fetching_commands_persist_job_logs(tmp_path, monkeypatch, command):
             [],
             "cnequity.steps.fundamentals.backfill_statement_gap_ths_official",
         ),
-        "ths-official repair-bars": ([], "cnequity.steps.bars.repair_deep_history_ths_official"),
+        "ths-official repair-bars": (
+            [],
+            "cnequity.steps.bars.ths_official.repair_deep_history_ths_official",
+        ),
         "ths-official resource-sectors": (
             [],
             "cnequity.steps.rotation.resource_sector_bars_ths_official",
@@ -851,7 +950,7 @@ def test_the_interior_gap_message_says_what_to_do(tmp_path):
     the call moved into a local, which says nothing about what a user reads.
     """
     from cnequity.config import Config
-    from cnequity.steps.bars import _unresolved_key_remedy
+    from cnequity.steps.bars.admission import _unresolved_key_remedy
 
     cfg = Config(data_root=tmp_path / "lake")
     remedy = _unresolved_key_remedy(

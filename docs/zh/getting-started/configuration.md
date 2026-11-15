@@ -71,6 +71,7 @@ enabled = false
 | `max_retries` | 3 | batch 级重试次数 |
 | `retry_backoff_seconds` | 5 | 重试退避 |
 | `batch_stale_seconds` | 3600 | running batch 无心跳超时 → stale → failed；compact 门禁会跳过未完成数据集。**崩溃的 run 不受这个窗口约束**：run 全程持锁，进程一死 60 秒内即被回收 |
+| `batch_stall_seconds` | 600 | 仅用于 Linux 上 `daily_bars` 的进程池：这么久既没有批次完成、也没有 worker 心跳，就结束 worker，在当前进程内重跑未完成的批次，并在日志里写出卡住的批次号。worker 每个代码前都会心跳，单个代码的请求最长 30 秒，正常运行远到不了这个时长。设为 `0` 关闭 |
 
 ## `[tdx_protocol]`
 
@@ -110,7 +111,7 @@ enabled = false
 | `ths_official` | **同花顺官方 API（keyed）**，见 [`cne ths-official`](../reference/cli.md#cne-ths-official) |
 | `sw` / `cni` | 申万历史行业、国证历史成分文件，默认间隔 1 秒、单请求在途 |
 | `futures_exchange` | 期货交易所文件，逐主机限速与缓存 |
-| `tushare` | 可选 Tushare Pro——BJ 历史 ST 证据（`stock_st`）。需 token：环境变量 `TUSHARE_TOKEN` 或 `token_file`，别把凭证写进配置 |
+| `tushare` | 可选 Tushare Pro——BJ 历史 ST 证据（`stock_st`）与 `broker_forecasts`（`report_rc`）。需你自己的 token：环境变量 `TUSHARE_TOKEN` 或 `token_file`，别把凭证写进配置；没有 token 时不发任何请求。`api_url` 默认 `https://api.tushare.pro`，只在使用其他兼容服务器时设置。只由 `cne backfill` 采集、没有排进日更的 Tushare 数据集默认不算落后，`cne serve` 不提示它们 |
 
 
 | 键 | 说明 |
@@ -120,6 +121,7 @@ enabled = false
 | `js_runtime`（ths） | 可选。生成同花顺 `hexin-v` 令牌用的 Deno 路径；不填就在 `PATH` 和常见安装位置里找。令牌脚本在 Deno 里**不给任何权限**运行（不能读写文件、联网、读环境变量）。没有 Deno 时同花顺资金流兜底会失败并记日志，不影响其他数据 |
 | `ths_data`（限速通道） | 同花顺数据中心页面（资金流兜底）默认 3 秒一页，与同花顺其他页面共用 1 个并发；可用 `[sources.ths_data] min_interval_seconds` 调整 |
 | `proxy`（eastmoney） | 可选 HTTP(S) 代理 URL，对所有东财主机生效。按自身网络条件设置；未设时仍可用 `HTTPS_PROXY`。不能用轮换代理代替冷却 |
+| `proxy_hosts`（eastmoney） | 可选，只让这些主机走 `proxy`（一个主机名也包括它的子域名），其余东财主机直连，且不读 `HTTPS_PROXY`。例如 `["push2.eastmoney.com", "push2his.eastmoney.com", "push2delay.eastmoney.com"]`：数据中心、公告等直连可达时，代理停了也不影响它们。未设时所有东财主机都走代理 |
 | `push2_paused`（eastmoney） | 默认关，即允许请求。开启后 push2 / push2his / push2delay 请求在本地直接失败、不发出，用于出口 IP 被封时停请求冷却；datacenter 等其他东财主机不受影响。环境变量 `CNE_PUSH2_PAUSED=1` 效果相同；日更和晚间补跑均遵循本机配置及该环境变量，补跑不会自行关闭 push2 |
 | `push2_breaker`（eastmoney） | 默认开。push2 系第一次拒绝（403 / 429 / 5xx、连接被断、超时）后，所有 push2 主机当天（本地时间，到午夜）一律不再请求，也不切备用主机 |
 | `push2_daily_budget`（eastmoney） | 默认 150。push2 系每天（本地时间）请求上限，跨进程累计，用完即停；0 表示不限。上限按本机账本调整，不借用别的湖的次数 |
@@ -135,7 +137,7 @@ enabled = false
 | `backfill`（ths_official） | 默认 **关**。它会改变湖里的内容，所以必须显式打开。持有凭证、启用源、允许它改数据是三个决定 |
 | `api_key` / `api_key_file`（ths_official） | 建议用环境变量 `HITHINK_FINANCE_API_KEY` 或 `api_key_file`，而非写进配置 |
 
-`cne serve` 的取数设置只改通达信、QMT 本地桥、东财、新浪日线、Baostock、北交所官网、同花顺页面和巨潮的 `enabled`，以及东财的 `push2_paused`。分钟线、分笔、期货开关和 `[universe] ingest` / `ingest_listed_funds` / `ingest_eligible_etfs` 也在那一页。确认前先列出差异，写入前备份；间隔、预算、熔断和凭据不动。环境变量 `CNE_PUSH2_PAUSED=1` 仍优先于配置里的暂停开关。
+`cne serve` 的取数设置改通达信、QMT 本地桥、东财、新浪日线、Baostock、北交所官网、同花顺页面和巨潮的 `enabled`，以及东财的 `push2_paused`。Tushare 和同花顺官方接口在「付费数据源」里，默认关闭，只改各自的 `enabled`。每个付费源标出是否配置了密钥和上次检测的结果；检测只发一次小请求，`meta/sources/key-checks.json` 里只记密钥的短摘要。Tushare 令牌上次检测被拒绝时，它的数据集不算落后。分钟线、分笔、期货开关和 `[universe] ingest` / `ingest_listed_funds` / `ingest_eligible_etfs` 也在那一页。确认前先列出差异，写入前备份；间隔、预算、熔断和凭据不动。环境变量 `CNE_PUSH2_PAUSED=1` 仍优先于配置里的暂停开关。
 
 `cne serve` 启动后一直使用启动时的数据湖。直接编辑配置文件改了 `data.root`，要重启 serve 才会切换；在那之前，控制台每页顶部会对照显示配置文件里的新目录和当前仍在使用的目录，并给出重启命令。配置文件读不出来时会指出出错的行和列。这两种情况下页面照常浏览原来的湖，但不能从控制台启动任务、修改取数设置或定时任务，因为任务会按配置文件读到另一个湖。
 
@@ -344,8 +346,8 @@ weekday = 5          # 每周组在哪天之前的最后一个交易日跑，ISO
 | `news_wire` | 21:00 | `news_headlines`、`flash_news_wire` | 单张实时页，想要日内新鲜度就单独高频跑这一组 |
 
 `cne run events` 按配置文件里的先后顺序依次跑每个组（各自 `compact` 发布），
-`--group <name>` 只跑一个。不带参数的 `cne run daily` 在日更组之后也会跑一遍全部事件流组。定时器见
-[`scripts/scheduler/events_pipeline.sh`](../operations/scripts.md) 与 `com.cnequity.events` agent。
+`--group <name>` 只跑一个。不带参数的 `cne run daily` 在日更组之后也会跑一遍全部事件流组。定时运行见
+[`[[job.events.schedules]]`](#event-schedules) 与 `cne schedule install --events`。
 
 `validate_config` 在这里守两条：组里只能放**自然日**数据集
 （`DatasetSpec.session_scope = "calendar"`），且同一个 step 不能同时出现在 `[job.daily]`
@@ -463,6 +465,12 @@ cne storage raw-external --dataset financial_statement_items --source cninfo \
 默认仅把新 PDF 原文写到外置目录，其他响应继续留在本地。登记保存在该湖的 `meta/raw_storage.json`，所有归档读者自动识别；不使用软链接，不改写历史 `payload_path`。命令只登记，不自动迁移旧文件。迁移时按原 `payload_path` 在目标根下复制、核对字节和哈希；确认副本完整及云端上传完成后才移除本地原文，保留本地 `.json` 来源记录。
 
 原文重放需要外置目录可用；云端文件可能需要先下载。目录不可用时会明确报错，不会重建一个空目录或重新请求供应商。可移植快照会包含外置原文且不携带本机路径，生成快照可能触发云文件下载。iCloud 同步和“移除下载”由 macOS 管理，登记命令不代表已经上传成功。
+
+## `[storage]` {#storage}
+
+| 键 | 默认 | 说明 |
+|----|------|------|
+| `publish` | `"generation"` | 实验性。`"catalog"` 时，压缩步骤只从湖目录（`lake/`）取出本次要改的分区，合并后在一个目录事务里替换这些分区并写修订记录，同一次运行的数据集在同一个快照里发布，不再写代目录。湖目录落后于某个数据集的已发布修订时，这个数据集照旧发布成代目录。暂时要求 `[quality].publication_gate = "off"`，且不能配置 `revision_gate`；第一次以此运行时，湖在 `meta/storage.json` 里记下改为目录发布，此后派生和修复也发布进目录：它们仍在工作目录里写，但只有工作目录在当前修订上核对过（不对就先从目录重建）才发布，且只发布本次声明的分区。改回 `"generation"` 不会把已在目录里的数据集退回代目录 |
 
 ## `[storage.retention]` {#storage-retention}
 

@@ -1,4 +1,3 @@
-#encoding:utf-8
 """TDX minute fallback must fill per-date holes, not only whole symbols.
 
 2026-11-04 全窗 5m 回补暴露：QMT 对某码只要返回过任何数据（哪怕只有近期
@@ -81,7 +80,7 @@ def test_partial_symbol_gets_tdx_date_fill(tmp_path, monkeypatch):
     assert calls, "部分覆盖的码必须触发 TDX 日期级回填"
     assert (D_OLD, D_OLD) in calls[0][:1] or calls[0][1] == D_OLD
     have = set(
-        zip(frame.get_column("symbol").to_list(), frame.get_column("trade_date").to_list())
+        zip(frame.get_column("symbol").to_list(), frame.get_column("trade_date").to_list(), strict=False)
     )
     assert ("000001.SZ", D_OLD) in have, "TDX 补的老日期行必须进结果"
     assert ("000001.SZ", D_NEW) in have, "QMT 已有行不动"

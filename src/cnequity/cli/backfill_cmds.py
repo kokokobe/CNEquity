@@ -8,7 +8,6 @@ recovering staging an interrupted terminal run left behind).
 from __future__ import annotations
 
 import difflib
-import json
 import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -20,17 +19,31 @@ from cnequity.cli._root import cli
 from cnequity.cli._shared import (
     _cfg,
     _run_status_exit_code,
+    apply_option,
     attach_log_file,
     attach_revision_retention,
     comma_option,
     comma_values,
     config_option,
+    emit_json,
     parse_date_option,
 )
 from cnequity.domain.datasets import get_dataset
 from cnequity.domain.market_time import shanghai_today
 from cnequity.i18n import N_, _
+from cnequity.orchestrator.backfill_request import (
+    DERIVATIVE_DATASETS,
+    BackfillRequest,
+    BackfillRequestError,
+    plan_modes,
+    run_flags,
+    validate,
+)
+from cnequity.orchestrator.backfill_request import (
+    window as request_window,
+)
 from cnequity.orchestrator.engine import JobEngine
+from cnequity.run_scope import backfill_of, run_flags_of, set_backfill, set_run_flags
 
 
 @cli.command()
@@ -66,8 +79,9 @@ from cnequity.orchestrator.engine import JobEngine
     default=None,
     help=N_(
         "Source to use for this backfill instead of the configured one, without editing the config. "
-        "Supported for margin_trading (exchange or eastmoney) and financial_statement_items "
-        "(tdx_fin: fill only the items the lake lacks)."
+        "Supported for margin_trading (exchange or eastmoney), financial_statement_items "
+        "(tdx_fin: fill only the items the lake lacks) and option_bars (tushare: SSE/SZSE ETF "
+        "options)."
     ),
 )
 @click.option(
@@ -75,7 +89,9 @@ from cnequity.orchestrator.engine import JobEngine
     is_flag=True,
     help=N_(
         "Ignore completion receipts and checkpoints and fetch the range again (sector_bars, "
-        "futures_bars, option_bars); circuit breakers still apply. Without it a backfill resumes."
+        "futures_bars, option_bars, fund_flow, financial_statement_items, share_structure, "
+        "shareholder_counts, top_holders); circuit breakers still apply. Without it a "
+        "backfill resumes."
     ),
 )
 @click.option(
@@ -107,24 +123,6 @@ from cnequity.orchestrator.engine import JobEngine
         )
     ),
 )
-@click.option(
-    "--max-attempts",
-    default=10,
-    show_default=True,
-    help=(
-        N_(
-            "With --outstanding only: after a key has missed this many attempts it is parked. "
-            "Later --outstanding runs skip it by default, but it stays in the ledger."
-        )
-    ),
-)
-@click.option(
-    "--retry-parked",
-    is_flag=True,
-    help=N_(
-        "With --outstanding only: ignore the attempt cap and include parked keys in this repair."
-    ),
-)
 @comma_option(
     "--symbols",
     "symbols_str",
@@ -143,153 +141,6 @@ from cnequity.orchestrator.engine import JobEngine
         "margin_trading only: concurrency for date advancement. Each request still goes through the shared source rate limiter from the config; must be 1 for other datasets."
     ),
 )
-@click.option(
-    "--margin-source",
-    type=click.Choice(["exchange", "eastmoney"]),
-    default=None,
-    help=N_(
-        "margin_trading only: source to use for this backfill, without changing the config file or source rate limits."
-    ),
-)
-@click.option(
-    "--payment-date-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "corporate_actions only: apply reviewed issuer announcements first, then match actual payment dates with Baostock; payment dates earlier than the ex-date are treated as unknown."
-        )
-    ),
-)
-@click.option(
-    "--issuer-notice-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "corporate_actions only: repair payment dates and reviewed bonus/transfer share terms using issuer implementation announcements only (reviewed list, CNINFO, BSE); unmatched events stay as gaps and Baostock is not queried."
-        )
-    ),
-)
-@click.option(
-    "--baostock-repair",
-    is_flag=True,
-    help=N_(
-        "corporate_actions only: explicitly repair delisted Shanghai and Shenzhen symbols with Baostock."
-    ),
-)
-@click.option(
-    "--ths-repair",
-    is_flag=True,
-    help=N_(
-        "corporate_actions only, for historical migration: fill historical dividends and ex-rights of delisted BSE symbols from THS."
-    ),
-)
-@click.option(
-    "--eastmoney-bj-repair",
-    is_flag=True,
-    help=N_(
-        "corporate_actions only, for historical migration: fill historical dividends and ex-rights of old BSE codes via the current 920xxx EastMoney codes."
-    ),
-)
-@click.option(
-    "--eastmoney-date-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "corporate_actions only: request historical ex-rights rows from EastMoney day by day for the ex-dates given in --ex-dates. The primary source for the backfill path is TDX; only EastMoney's daily-update equality filter can reach rows before 2015-09-29."
-        )
-    ),
-)
-@click.option(
-    "--ex-dates",
-    "ex_dates_str",
-    default=None,
-    help=N_("With --eastmoney-date-repair: comma-separated ex-dates, YYYY-MM-DD."),
-)
-@click.option(
-    "--bse-tip-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "daily_bars only, for historical migration: fill BJ turnover for existing current-period trading days from the BSE website without refetching Sina. Daily updates already use the BSE quote board as the primary current-period source for BJ."
-        )
-    ),
-)
-@click.option(
-    "--bj-amount-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "daily_bars only, superseded by --tdx-amount-repair: fill BSE turnover that Sina never published from TDX; stored prices and volumes are never touched. Requires --start/--end."
-        )
-    ),
-)
-@click.option(
-    "--tdx-amount-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "daily_bars only: cross-check historical Shanghai, Shenzhen and Beijing rows filled from Sina against TDX, filling turnover only when OHLC match and the volume difference is under one lot; codes TDX lacks keep the Sina rows. Stored prices and volumes are never touched. Requires --start/--end."
-        )
-    ),
-)
-@click.option(
-    "--qmt-amount-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "daily_bars only: fill the turnover of Sina rows (BSE names and SH/SZ rows the other "
-            "repairs cannot reach, e.g. funds) from the BigQMT bridge; fills only when "
-            "open/high/low/close agree and the volume difference is under one lot; stored prices "
-            "and volumes are never touched. Requires --symbols "
-            "and --start/--end."
-        )
-    ),
-)
-@click.option(
-    "--qmt-bars-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "daily_bars only: fill missing BSE daily bars from the BigQMT bridge; writes only "
-            "keys missing from the curated lake; rows outside the listing window or with zero "
-            "volume do not count as coverage. Requires --symbols and --start/--end."
-        )
-    ),
-)
-@click.option(
-    "--tdx-volume-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "daily_bars only: re-read TDX and rewrite only the volume of stored TDX rows (fixes the decoding bug before 2026-09-17); prices must match, and turnover values under 64.5 yuan, which the same bug inflated, are rewritten too; adds no rows. Requires --symbols and --start/--end."
-        )
-    ),
-)
-@click.option(
-    "--turnover-repair",
-    is_flag=True,
-    help=(
-        N_(
-            "daily_bars only: replace Shanghai/Shenzhen stock rows whose turnover is missing, zero or has misaligned volume/amount units with the whole same-day Baostock row; OHLC must agree within half a cent, otherwise or if unavailable the original values are kept. Requires --start/--end."
-        )
-    ),
-)
-@click.option(
-    "--turnover-peer-review",
-    is_flag=True,
-    help=N_(
-        "With --turnover-repair: review price conflicts using historical exchange prices, TDX and EastMoney; replace whole bars only with agreeing evidence, never splice exchange-wide turnover."
-    ),
-)
-@click.option(
-    "--fill-em-outage",
-    is_flag=True,
-    help=(
-        N_(
-            "valuation_metrics only: when the EastMoney snapshot is interrupted, fill the --start/--end window after EastMoney's last complete day and before today from the EastMoney datacenter valuation report; writes only when the whole market is retrieved."
-        )
-    ),
-)
 def backfill(
     dataset: str,
     config_path: str,
@@ -303,35 +154,6 @@ def backfill(
     workers: int,
     source: str | None = None,
     refetch: bool = False,
-    *,
-    # Modes of the `cne repair` / `cne import` commands below, which run on this
-    # machinery; they are not options of `cne backfill` itself.
-    shfe_annual_archive: Path | None = None,
-    archive_year: int | None = None,
-    accept_partial_fields: bool = False,
-    archive_url: str | None = None,
-    archive_downloaded_at: str | None = None,
-    refresh: bool = False,
-    force: bool = False,
-    margin_source: str | None = None,
-    baostock_repair: bool = False,
-    payment_date_repair: bool = False,
-    issuer_notice_repair: bool = False,
-    ths_repair: bool = False,
-    eastmoney_bj_repair: bool = False,
-    eastmoney_date_repair: bool = False,
-    ex_dates_str: str | None = None,
-    bse_tip_repair: bool = False,
-    bj_amount_repair: bool = False,
-    tdx_amount_repair: bool = False,
-    qmt_amount_repair: bool = False,
-    qmt_bars_repair: bool = False,
-    tdx_volume_repair: bool = False,
-    turnover_repair: bool = False,
-    turnover_peer_review: bool = False,
-    fill_em_outage: bool = False,
-    max_attempts: int = 10,
-    retry_parked: bool = False,
 ):
     """Backfill a dataset.
 
@@ -341,388 +163,65 @@ def backfill(
     To verify quickly rather than run the whole market, narrow the scope with `--symbols`.
 
     """
-    dataset = _require_known_dataset(dataset)
-    if source == "tdx_fin" and dataset == "financial_statement_items":
-        _backfill_financials_tdx_fin(config_path, start_str, end_str)
-        return
-    if source is not None:
-        if dataset != "margin_trading":
-            raise click.ClickException(
-                _(
-                    "--source is supported for margin_trading and financial_statement_items (tdx_fin)"
-                )
-            )
-        if source not in {"exchange", "eastmoney"}:
-            raise click.BadParameter(
-                _("margin_trading sources are exchange and eastmoney"), param_hint="--source"
-            )
-        margin_source = source
-    if refetch:
-        if dataset == "sector_bars":
-            force = True
-        elif dataset in {"futures_bars", "option_bars"}:
-            refresh = True
-        else:
-            raise click.ClickException(
-                _("--refetch applies to sector_bars, futures_bars and option_bars")
-            )
-    if turnover_peer_review and not turnover_repair:
-        raise click.ClickException(_("--turnover-peer-review needs --turnover-repair"))
-    if profile == "delisted":
-        if dataset != "daily_bars":
-            raise click.ClickException(_("--profile delisted only applies to daily_bars"))
-        if (
-            end_str
-            or symbols_str
-            or outstanding
-            or exchanges
-            or refresh
-            or force
-            or workers != 1
-            or margin_source
-            or baostock_repair
-            or payment_date_repair
-            or issuer_notice_repair
-            or ths_repair
-            or eastmoney_date_repair
-            or ex_dates_str
-            or bse_tip_repair
-            or tdx_amount_repair
-            or qmt_amount_repair
-            or qmt_bars_repair
-            or tdx_volume_repair
-            or turnover_repair
-            or fill_em_outage
-            or shfe_annual_archive
-            or archive_year
-            or accept_partial_fields
-            or archive_url
-            or archive_downloaded_at
-        ):
-            raise click.ClickException(
-                _("--profile delisted only accepts --start, --plan and --config")
-            )
-        since = parse_date_option(start_str or "2016-01-01", "--start")
-        if plan:
-            click.echo(
-                json.dumps(
-                    {
-                        "dataset": dataset,
-                        "profile": profile,
-                        "since": since.isoformat(),
-                        "source": "sina",
-                        "mode": "confirmed_delisted_catalog",
-                        "note": "When run, resumes over the pending symbols of the delisted directory; the request count depends on the directory and completed receipts",
-                    },
-                    indent=2,
-                )
-            )
-            return
-        cfg = _cfg(config_path)
-        attach_log_file(cfg, "delisted-backfill")
-        window = _bar_lineage_window(since, None)
-        bars_before = _bar_fingerprint(cfg, window)
-        result = _run_delisted_profile(cfg, since)
-        if result.get("status") != "failed":
-            _follow_lineage(result, lambda: _after_daily_bars(cfg, bars_before, window, result))
-        click.echo(json.dumps(result, indent=2, default=str))
-        if _run_status_exit_code(result["status"]):
-            raise click.ClickException("delisted recovery execution or publication failed")
-        return
-    if shfe_annual_archive is not None:
-        if dataset not in {"futures_bars", "option_bars"}:
-            raise click.ClickException(
-                _("--shfe-annual-archive only applies to futures_bars/option_bars")
-            )
-        if archive_year is None or not accept_partial_fields:
-            raise click.ClickException(
-                _(
-                    "The annual package lacks daily-file fields; --archive-year and --accept-partial-fields are required"
-                )
-            )
-        if archive_url:
-            parsed_url = urlsplit(archive_url)
-            host = parsed_url.hostname or ""
-            if parsed_url.scheme != "https" or not (
-                host == "shfe.com.cn" or host.endswith(".shfe.com.cn")
-            ):
-                raise click.ClickException(
-                    _("--archive-url must be an HTTPS link on the SHFE website")
-                )
-        if archive_downloaded_at:
-            try:
-                downloaded = datetime.fromisoformat(archive_downloaded_at.replace("Z", "+00:00"))
-            except ValueError as exc:
-                raise click.ClickException(
-                    _("--archive-downloaded-at needs an ISO 8601 time")
-                ) from exc
-            if downloaded.tzinfo is None:
-                raise click.ClickException(_("--archive-downloaded-at must include a time zone"))
-            archive_downloaded_at = downloaded.isoformat()
-        if (
-            profile != "default"
-            or symbols_str
-            or outstanding
-            or exchanges
-            or refresh
-            or force
-            or workers != 1
-            or margin_source
-            or baostock_repair
-            or payment_date_repair
-            or issuer_notice_repair
-            or ths_repair
-            or eastmoney_date_repair
-            or ex_dates_str
-            or bse_tip_repair
-            or tdx_amount_repair
-            or qmt_amount_repair
-            or qmt_bars_repair
-            or tdx_volume_repair
-            or turnover_repair
-            or fill_em_outage
-        ):
-            raise click.ClickException(
-                _("Annual package import only accepts --start/--end/--plan and the archive options")
-            )
-        start = parse_date_option(start_str, "--start") if start_str else None
-        end = parse_date_option(end_str, "--end") if end_str else None
-        first, last = date(archive_year, 1, 1), date(archive_year, 12, 31)
-        if (start and not first <= start <= last) or (end and not first <= end <= last):
-            raise click.ClickException(_("--start/--end must fall inside --archive-year"))
-        if start and end and start > end:
-            raise click.ClickException(_("--start must not be after --end"))
-        if plan:
-            click.echo(
-                json.dumps(
-                    {
-                        "dataset": dataset,
-                        "archive": str(shfe_annual_archive),
-                        "year": archive_year,
-                        "start": str(start or first),
-                        "end": str(end or last),
-                        "mode": "offline_partial_fields",
-                        "existing_daily_rows": "protected",
-                        "network_requests": 0,
-                    },
-                    indent=2,
-                )
-            )
-            return
-        cfg = _cfg(config_path)
-        attach_log_file(cfg, "shfe-annual-import")
-        result = _run_shfe_annual_archive(
-            cfg,
-            dataset,
-            shfe_annual_archive,
-            archive_year,
-            start=start,
-            end=end,
-            source_url=archive_url,
-            downloaded_at=archive_downloaded_at,
-        )
-        click.echo(json.dumps(result, indent=2, default=str))
-        if result["status"] != "success":
-            raise click.ClickException(
-                _(
-                    "The annual package has unverified members or rows; the valid slices and the gaps were saved"
-                )
-            )
-        return
-    if archive_year is not None or accept_partial_fields or archive_url or archive_downloaded_at:
-        raise click.ClickException(_("The annual archive options need --shfe-annual-archive ZIP"))
+    request = BackfillRequest(
+        dataset=_require_known_dataset(dataset),
+        start=parse_date_option(start_str, "--start"),
+        end=parse_date_option(end_str, "--end"),
+        symbols=_symbol_tuple(symbols_str),
+        outstanding=outstanding,
+        workers=workers,
+        source=source,
+        refetch=refetch,
+        exchanges=tuple(e.upper() for e in exchanges),
+        profile=profile,
+        plan=plan,
+    )
+    run_backfill(config_path, request)
+
+
+def _symbol_tuple(symbols_str: str | None) -> tuple[str, ...] | None:
     symbols = comma_values(symbols_str, "--symbols")
-    if symbols is not None:
-        symbols = list(dict.fromkeys(s.upper() for s in symbols))
-        symbols_str = ",".join(symbols)
+    return None if symbols is None else tuple(dict.fromkeys(s.upper() for s in symbols))
+
+
+def run_backfill(config_path: str, request: BackfillRequest) -> None:
+    """Check *request*, then plan or run it; `cne backfill` and `cne repair` share this."""
+    try:
+        validate(request)
+    except BackfillRequestError as exc:
+        if exc.param_hint:
+            raise click.BadParameter(str(exc), param_hint=exc.param_hint) from None
+        raise click.ClickException(str(exc)) from None
+    dataset, plan = request.dataset, request.plan
+    if request.profile == "delisted":
+        _run_delisted_backfill(config_path, request)
+        return
+    if request.source == "tdx_fin":
+        _backfill_financials_tdx_fin(config_path, request)
+        return
+    symbols = None if request.symbols is None else list(request.symbols)
+    spec = get_dataset(dataset)
+    derivatives = dataset in DERIVATIVE_DATASETS
     cfg = _cfg(config_path)
-    derivatives = {
-        "futures_bars",
-        "option_bars",
-        "futures_contracts",
-        "option_contracts",
-        "futures_minute_bars",
-    }
-    if (exchanges or refresh) and dataset not in derivatives:
-        raise click.ClickException(_("--exchange / --refresh only apply to derivatives datasets"))
-    if force and dataset != "sector_bars":
-        raise click.ClickException(
-            _(
-                "--force / --retry-failed only apply to sector_bars; to refetch derivatives use --refresh"
-            )
-        )
-    if dataset in derivatives:
+    scope = request_window(request)
+    set_backfill(cfg, refetch=scope.pop("refetch"))
+    flags = run_flags(request)
+    if derivatives:
+        import uuid
+
         cfg.futures_enabled = True
         if dataset.startswith("option_"):
             cfg.futures_options = True
-        if exchanges:
-            cfg.futures_exchanges = [e.upper() for e in exchanges]
-        if refresh and dataset not in {"futures_bars", "option_bars"}:
-            raise click.ClickException(_("--refresh only applies to futures_bars / option_bars"))
-        if outstanding:
-            raise click.ClickException(
-                _(
-                    "Derivatives debts are retried persistently by the daily update; give --start / --end to repair a historical range"
-                )
-            )
-        if dataset == "futures_minute_bars" and (start_str or end_str):
-            raise click.ClickException(
-                _(
-                    "futures_minute_bars can only collect a recent window and cannot request history by --start / --end"
-                )
-            )
-        if symbols_str and dataset != "futures_minute_bars":
-            raise click.ClickException(
-                _(
-                    "Derivatives daily bars are fetched from exchange files; use --exchange, --symbols is not supported"
-                )
-            )
-        import uuid
-
-        cfg._derivative_batch = uuid.uuid4().hex
-        cfg._derivatives_refresh = refresh
-    if margin_source:
-        if dataset != "margin_trading":
-            raise click.ClickException(_("--margin-source only applies to margin_trading"))
-        cfg.margin_trading_source = margin_source
-    if payment_date_repair or issuer_notice_repair:
-        if dataset != "corporate_actions" or not symbols_str or not start_str or not end_str:
-            raise click.ClickException(
-                _("Payment-date repair needs corporate_actions, --symbols, --start and --end")
-            )
-        if payment_date_repair and issuer_notice_repair:
-            raise click.ClickException(
-                _("The two payment-date repair modes cannot be used together")
-            )
-        if any((baostock_repair, ths_repair, eastmoney_date_repair, outstanding)):
-            raise click.ClickException(_("Payment-date repair must run on its own"))
-        cfg._corporate_actions_payment_repair = True
-        cfg._corporate_actions_issuer_notice_only = issuer_notice_repair
-    if workers < 1:
-        raise click.ClickException(_("--workers must be at least 1"))
-    if workers > 1 and dataset != "margin_trading":
-        raise click.ClickException(
-            _(
-                "--workers > 1 is only supported for margin_trading for now; other backfills use a single date-advancing lane"
-            )
-        )
-    if baostock_repair and dataset != "corporate_actions":
-        raise click.ClickException(_("--baostock-repair only applies to corporate_actions"))
-    if ths_repair and dataset != "corporate_actions":
-        raise click.ClickException(_("--ths-repair only applies to corporate_actions"))
-    if eastmoney_date_repair and dataset != "corporate_actions":
-        raise click.ClickException(_("--eastmoney-date-repair only applies to corporate_actions"))
-    if ex_dates_str and not eastmoney_date_repair:
-        raise click.ClickException(_("--ex-dates needs --eastmoney-date-repair"))
-    if bse_tip_repair and dataset != "daily_bars":
-        raise click.ClickException(_("--bse-tip-repair only applies to daily_bars"))
-    if tdx_amount_repair and dataset != "daily_bars":
-        raise click.ClickException(_("--tdx-amount-repair only applies to daily_bars"))
-    if qmt_amount_repair and dataset != "daily_bars":
-        raise click.ClickException(_("--qmt-amount-repair only applies to daily_bars"))
-    if qmt_bars_repair and dataset != "daily_bars":
-        raise click.ClickException(_("--qmt-bars-repair only applies to daily_bars"))
-    if bj_amount_repair and tdx_amount_repair:
-        raise click.ClickException(_("Use only one of --bj-amount-repair and --tdx-amount-repair"))
-    if qmt_amount_repair and (bj_amount_repair or tdx_amount_repair):
-        raise click.ClickException(
-            _("--qmt-amount-repair cannot be combined with other amount repairs")
-        )
-    if qmt_bars_repair and qmt_amount_repair:
-        raise click.ClickException(_("Use only one of --qmt-bars-repair and --qmt-amount-repair"))
-    if bj_amount_repair:
-        click.echo(
-            _(
-                "Note: --bj-amount-repair has been replaced by --tdx-amount-repair, which fills turnover only after checking open/high/low/close and volume, and covers Shanghai, Shenzhen and Beijing."
-            ),
-            err=True,
-        )
-    if baostock_repair:
-        cfg._corporate_actions_baostock_repair = True
-    if ths_repair:
-        cfg._corporate_actions_ths_repair = True
-    if eastmoney_date_repair:
-        raw_dates = [d.strip() for d in (ex_dates_str or "").split(",") if d.strip()]
-        if not raw_dates:
-            raise click.ClickException(_("--eastmoney-date-repair needs --ex-dates"))
-        seen = {parse_date_option(value, "--ex-dates") for value in raw_dates}
-        cfg._corporate_actions_eastmoney_date_repair = sorted(seen)
-    if dataset == "sector_bars":
-        cfg._sector_bars_force = force
-    start_d = parse_date_option(start_str, "--start")
-    end_d = parse_date_option(end_str, "--end")
-    if start_d and end_d and start_d > end_d:
-        # Transposing the two used to cost a full network sweep: the walk had no
-        # days in it, the step raised, the engine logged the traceback, and the
-        # command still printed status=success with rows_written=0. `derive`,
-        # `verify --bars` and `audit` all refuse this up front; so does this now.
-        raise click.ClickException(_("--start must be on or before --end"))
-    _guard_history_horizon(dataset, start_d)
-    if bj_amount_repair:
-        if start_d is None or end_d is None:
-            raise click.ClickException(_("--bj-amount-repair needs both --start and --end"))
-        cfg._bj_amount_repair = True
-    if tdx_amount_repair:
-        if start_d is None or end_d is None:
-            raise click.ClickException(_("--tdx-amount-repair needs both --start and --end"))
-        cfg._tdx_amount_repair = True
-    if qmt_amount_repair:
-        if not symbols_str or start_d is None or end_d is None:
-            raise click.ClickException(_("--qmt-amount-repair needs --symbols and --start/--end"))
-        cfg._qmt_amount_repair = True
-    if qmt_bars_repair:
-        if not symbols_str or start_d is None or end_d is None:
-            raise click.ClickException(_("--qmt-bars-repair needs --symbols and --start/--end"))
-        cfg._qmt_bars_repair = True
-    if tdx_volume_repair:
-        if dataset != "daily_bars":
-            raise click.ClickException(_("--tdx-volume-repair only applies to daily_bars"))
-        if not symbols_str or start_d is None or end_d is None:
-            raise click.ClickException(_("--tdx-volume-repair needs --symbols and --start/--end"))
-        cfg._tdx_volume_repair = True
-    if turnover_repair:
-        if dataset != "daily_bars":
-            raise click.ClickException(_("--turnover-repair only applies to daily_bars"))
-        if start_d is None or end_d is None:
-            raise click.ClickException(_("--turnover-repair needs both --start and --end"))
-        cfg._turnover_repair = True
-        cfg._turnover_peer_review = turnover_peer_review
-    if fill_em_outage:
-        if dataset != "valuation_metrics":
-            raise click.ClickException(_("--fill-em-outage only applies to valuation_metrics"))
-        if start_d is None or end_d is None:
-            raise click.ClickException(_("--fill-em-outage needs both --start and --end"))
-        cfg._valuation_fill_em_outage = True
-    if bse_tip_repair:
-        if not symbols_str:
-            raise click.ClickException(_("--bse-tip-repair needs --symbols"))
-        if start_d is None or end_d is None or start_d != end_d:
-            raise click.ClickException(
-                _("--bse-tip-repair needs an explicit --start and --end on the same day")
-            )
-        cfg._bse_tip_repair = True
-    if outstanding:
-        if plan:
-            raise click.ClickException(
-                _("--plan needs a dataset scope; --outstanding repairs from the debt ledger")
-            )
-        if symbols_str or start_d or end_d:
-            raise click.ClickException(
-                _(
-                    "--outstanding takes its scope from the debt ledger; drop --symbols/--start/--end"
-                )
-            )
+        if request.exchanges:
+            cfg.futures_exchanges = list(request.exchanges)
+        flags["derivative_batch"] = uuid.uuid4().hex
+    set_run_flags(cfg, **flags)
+    if request.source and dataset == "margin_trading":
+        cfg.margin_trading_source = request.source
+    if request.outstanding:
         attach_log_file(cfg, f"backfill-{dataset}")
-        if max_attempts < 1:
-            raise click.ClickException(_("--max-attempts must be at least 1"))
-        result = _repair_outstanding(
-            cfg,
-            dataset,
-            workers,
-            max_attempts=max_attempts,
-            retry_parked=retry_parked,
-        )
-        click.echo(json.dumps(result, indent=2, default=str))
+        result = _repair_outstanding(cfg, dataset, request.workers)
+        emit_json(result, indent=2, default=str)
         if _fetched_nothing(result):
             _explain_fetched_nothing()
             raise SystemExit(1)
@@ -730,15 +229,7 @@ def backfill(
             raise SystemExit(code)
         return
     if symbols is not None:
-        if dataset in (
-            "daily_bars",
-            "trading_status",
-            "corporate_actions",
-            "financial_statement_items",
-            "share_structure",
-        ):
-            cfg._backfill_symbols = symbols
-        else:
+        if not spec.backfill_symbols_in_window:
             _override_scope(cfg, dataset, symbols)
         if not plan:
             click.echo(
@@ -747,37 +238,23 @@ def backfill(
                 ),
                 err=True,
             )
-    if start_d:
-        cfg._backfill_start = start_d
-    if end_d:
-        cfg._backfill_end = end_d
-    cfg._backfill_workers = workers
+    set_backfill(cfg, **scope)
+    start_d, end_d = request.start, request.end
     if plan:
-        repair_modes = [
-            flag
-            for enabled, flag in (
-                (payment_date_repair, "payment-date-repair"),
-                (issuer_notice_repair, "issuer-notice-repair"),
-                (baostock_repair, "baostock-repair"),
-                (ths_repair, "ths-repair"),
-                (eastmoney_date_repair, "eastmoney-date-repair"),
-                (bse_tip_repair, "bse-tip-repair"),
-                (tdx_amount_repair, "tdx-amount-repair"),
-                (qmt_amount_repair, "qmt-amount-repair"),
-                (qmt_bars_repair, "qmt-bars-repair"),
-                (tdx_volume_repair, "tdx-volume-repair"),
-                (turnover_repair, "turnover-repair"),
-                (fill_em_outage, "fill-em-outage"),
-                (force, "force"),
-            )
-            if enabled
-        ]
         payload = (
-            _derivatives_plan(cfg, dataset, start_str, end_str, symbols_str)
-            if dataset in derivatives
-            else _backfill_plan(cfg, dataset, start_d, end_d, symbols, workers, repair_modes)
+            _derivatives_plan(
+                cfg,
+                dataset,
+                start_d and start_d.isoformat(),
+                end_d and end_d.isoformat(),
+                None if symbols is None else ",".join(symbols),
+            )
+            if derivatives
+            else _backfill_plan(
+                cfg, dataset, start_d, end_d, symbols, request.workers, plan_modes(request)
+            )
         )
-        click.echo(json.dumps(payload, indent=2, default=str, ensure_ascii=False))
+        emit_json(payload, indent=2, default=str, ensure_ascii=False)
         return
     attach_log_file(cfg, f"backfill-{dataset}")
     if dataset == "trading_status":
@@ -787,7 +264,6 @@ def backfill(
         # the command had finished the job.
         cfg.st_history_symbols_per_run = 0
 
-    spec = get_dataset(dataset)
     watermark_before = _watermark(cfg, dataset)
     # Explicit lineage: fingerprint the inputs a derive reads before fetching,
     # so the follow-up below derives exactly what this backfill changed.
@@ -823,16 +299,42 @@ def backfill(
         )
     if bars_before is not None and result.get("status") != "failed" and not fetched_nothing:
         _follow_lineage(result, lambda: _after_daily_bars(cfg, bars_before, bar_window, result))
-    if outstanding:
-        result["outstanding"] = _settle_outstanding(cfg, dataset)
     _explain_watermark_pullback(cfg, dataset, watermark_before, result)
-    click.echo(json.dumps(result, indent=2, default=str))
+    emit_json(result, indent=2, default=str)
     if fetched_nothing:
         _explain_fetched_nothing()
         raise SystemExit(1)
     code = _run_status_exit_code(result["status"])
     if code:
         raise SystemExit(code)
+
+
+def _run_delisted_backfill(config_path: str, request: BackfillRequest) -> None:
+    """`--profile delisted`: the confirmed delisting list, from independent evidence."""
+    since = request.start or date(2016, 1, 1)
+    if request.plan:
+        emit_json(
+            {
+                "dataset": request.dataset,
+                "profile": request.profile,
+                "since": since.isoformat(),
+                "source": "sina",
+                "mode": "confirmed_delisted_catalog",
+                "note": "When run, resumes over the pending symbols of the delisted directory; the request count depends on the directory and completed receipts",
+            },
+            indent=2,
+        )
+        return
+    cfg = _cfg(config_path)
+    attach_log_file(cfg, "delisted-backfill")
+    window_ = _bar_lineage_window(since, None)
+    bars_before = _bar_fingerprint(cfg, window_)
+    result = _run_delisted_profile(cfg, since)
+    if result.get("status") != "failed":
+        _follow_lineage(result, lambda: _after_daily_bars(cfg, bars_before, window_, result))
+    emit_json(result, indent=2, default=str)
+    if _run_status_exit_code(result["status"]):
+        raise click.ClickException("delisted recovery execution or publication failed")
 
 
 def _fetched_nothing(result: dict) -> bool:
@@ -1191,10 +693,10 @@ def _backfill_plan(cfg, dataset, start, end, symbols, workers, repair_modes) -> 
         if symbols
         else "dataset default scope, possibly the whole market",
         "fetch_semantics": spec.fetch_semantics,
-        "history_mode": history_mode_for(spec),
+        "history_mode": history_mode_for(spec, cfg),
         "history_note": (
             "The source only has a current snapshot; history requests report the capability limit normally, keep existing data and give a daily collection plan"
-            if history_mode_for(spec) == "snapshot_only"
+            if history_mode_for(spec, cfg) == "snapshot_only"
             else "Ranges beyond the source's capability are recorded as coverage gaps; running fetches whatever range the source can still provide"
         ),
         "registered_sources": registered,
@@ -1308,7 +810,7 @@ def _derivatives_plan(cfg, dataset, start_str, end_str, symbols_str) -> dict:
         "dataset": dataset,
         "routes": routes,
         "source_capabilities": capabilities(),
-        "refresh": bool(getattr(cfg, "_derivatives_refresh", False)),
+        "refresh": bool(run_flags_of(cfg).derivatives_refresh),
         "cache": "Persistent response cache; skipped only when the receipt matches. The quote budget excludes retries; reference files list an upper bound separately (read only on dates with quotes). Actual cache hits must be checked against the full request key",
         "pacing_seconds": {"futures_exchange": 1.0, "sina": 0.3, **cfg.source_intervals},
         "followup_steps": _derivatives_followup(dataset),
@@ -1325,27 +827,22 @@ def _repair_outstanding(
     max_attempts: int = 10,
     retry_parked: bool = False,
 ) -> dict:
-    """Refetch exactly what the ledger says is owed, a month at a time.
+    """Repair monthly key scopes and close with truthful remaining coverage.
 
-    Owed keys are scatter, not a range: measured on a real init, 5,037 keys sat
-    across 833 symbols and 692 sessions, a median of 5 keys and 11 days per
-    symbol. Asking for one window spanning all of them would fetch ~624,750
-    keys to repair 5,037 — the same disproportion the tolerance exists to
-    avoid, in the command meant to undo it. Bucketing by month costs ~32,476 in
-    37 calls; per-session would be exact but 692 engine runs to save 27k
-    fetches, which is the wrong trade.
+    Keys that have missed ``max_attempts`` repairs stay parked in the ledger
+    unless ``retry_parked`` forces them back into the active scope.
     """
     from collections import defaultdict
 
     from cnequity.orchestrator.manifest import Manifest
-    from cnequity.steps.bars import _last_final_session
-    from cnequity.storage import state as state_module
+    from cnequity.steps.bars.bar_scope import _last_final_session
+    from cnequity.storage.state import StateStore
 
     # A later ordinary run may already have published many owed keys. Reconcile
     # against committed rows before grouping months, or those keys would drive
     # unnecessary source requests. This is not a repair attempt for missing keys.
     _settle_outstanding(cfg, dataset, note_missing_attempt=False)
-    owed = state_module.StateStore(cfg.meta_root).get_outstanding_keys(dataset)
+    owed = StateStore(cfg.meta_root).get_outstanding_keys(dataset)
     if not owed:
         return {"dataset": dataset, "status": "success", "outstanding": 0, "note": "nothing owed"}
     limit = max(1, int(max_attempts))
@@ -1375,7 +872,8 @@ def _repair_outstanding(
 
     # A key for a session that has not closed yet would make its whole monthly
     # pass fail the finality guard, and every other key in that month with it:
-    # defer those to their own later repair instead.
+    # one 2026-09-18 key held back 242 owed sessions at 03:36 Shanghai. It stays
+    # on the ledger for a later run rather than blocking today's repair.
     final = _last_final_session().isoformat() if dataset == "daily_bars" else None
     buckets: dict[str, set[str]] = defaultdict(set)
     days_in: dict[str, list[str]] = defaultdict(list)
@@ -1401,6 +899,8 @@ def _repair_outstanding(
             "dataset": dataset,
             "status": "success",
             "outstanding": len(owed),
+            "parked": len(parked),
+            "parked_after_attempts": limit,
             "note": "every owed key is for a session that is not final yet",
         }
 
@@ -1436,11 +936,14 @@ def _repair_outstanding(
             ),
             err=True,
         )
-        cfg._backfill_symbols = symbols
-        cfg._backfill_start = date.fromisoformat(lo)
-        cfg._backfill_end = date.fromisoformat(hi)
-        cfg._backfill_workers = workers
-        window = (cfg._backfill_start, cfg._backfill_end)
+        set_backfill(
+            cfg,
+            symbols=symbols,
+            start=date.fromisoformat(lo),
+            end=date.fromisoformat(hi),
+            workers=workers,
+        )
+        window = (backfill_of(cfg).start, backfill_of(cfg).end)
         before = _bar_fingerprint(cfg, window) if dataset == "daily_bars" else None
         out = _backfill_once(cfg, dataset)
         if before is not None and out.get("status") != "failed":
@@ -1591,9 +1094,6 @@ def _override_scope(cfg, dataset: str, symbols: list[str]) -> None:
         from cnequity.domain.derivatives import parse_future_code
 
         for symbol in symbols:
-            # Not `_`: this module's gettext alias is `_`, and assigning to it
-            # here would make every later `_()` call in this function raise
-            # UnboundLocalError.
             code, _sep, exchange = symbol.partition(".")
             try:
                 contract = parse_future_code(code, exchange, shanghai_today())
@@ -1629,40 +1129,6 @@ def _override_scope(cfg, dataset: str, symbols: list[str]) -> None:
     frequency = get_dataset(dataset).intraday_frequency
     if frequency and frequency not in cfg.minute_bars_frequencies:
         cfg.minute_bars_frequencies = [*cfg.minute_bars_frequencies, frequency]
-
-
-def _guard_history_horizon(dataset: str, start: date | None) -> None:
-    """Refuse a window the source cannot serve, instead of sweeping into nothing.
-
-    A horizon-limited source does not return *less* data for an older window,
-    it returns none — so without this an ``cne backfill minute_bars --start
-    2016-01-01`` spends hours producing an empty lake and reads as a bug in the
-    lake rather than a limit of the vendor.
-    """
-    spec = get_dataset(dataset)
-    earliest = spec.earliest_available(shanghai_today())
-    if earliest is None or start is None or start >= earliest:
-        return
-    if spec.history_floor_date is not None:
-        # A fixed floor, not a per-symbol budget: no symbol reaches further
-        # back, so there is no narrower scope that would help.
-        raise click.ClickException(
-            _(
-                "{dataset}: --start {start} is before the source's history floor. For every symbol, upstream provides nothing earlier than {earliest}, and no backfill source extends it. Use --start {earliest} or later."
-            ).format(dataset=dataset, start=start, earliest=earliest)
-        )
-    block = SCOPED_DATASETS.get(dataset, "minute_bars")
-    raise click.ClickException(
-        _(
-            "{dataset}: --start {start} is beyond the history depth the source can provide. For symbols quoted every session, upstream keeps only about {history_horizon_days} sessions per symbol (back to roughly {earliest}), and no backfill source extends it. Use --start {earliest} or later. (Thinly traded symbols have bars on fewer days, so they reach further back. To get those, narrow [{block}].scope to a watchlist first: sweeping the whole market from that start burns hours on symbols with no data at all.)"
-        ).format(
-            dataset=dataset,
-            start=start,
-            history_horizon_days=spec.history_horizon_days,
-            earliest=earliest,
-            block=block,
-        )
-    )
 
 
 def _finish_backfill_run(engine, result: dict) -> dict:
@@ -1967,9 +1433,9 @@ def _run_backfill(cfg, dataset: str, start: date | None, end: date | None) -> di
     (see `_backfill_symbol_chunked`).
     """
     if start is not None:
-        cfg._backfill_start = start
+        set_backfill(cfg, start=start)
     if end is not None:
-        cfg._backfill_end = end
+        set_backfill(cfg, end=end)
     spec = get_dataset(dataset)
     if spec.backfill_chunk_symbols and start and end:
         return _backfill_symbol_chunked(cfg, dataset, start, end, spec.backfill_chunk_symbols)
@@ -1988,8 +1454,8 @@ def _backfill_once(cfg, dataset: str) -> dict:
     # indexed and clamps each slice to their range, so a floor that predates
     # the lake's own history costs a skipped slice, not a failed sweep.
     if dataset in {"announcement_index", "regulatory_events"}:
-        start = getattr(cfg, "_backfill_start", None) or date(2010, 1, 1)
-        end = getattr(cfg, "_backfill_end", None) or shanghai_today()
+        start = backfill_of(cfg).start or date(2010, 1, 1)
+        end = backfill_of(cfg).end or shanghai_today()
         return _backfill_chunked(cfg, dataset, start, end, get_dataset(dataset).backfill_chunk_days)
     engine = JobEngine(cfg)
     _recover_compactable_backfill_staging(engine, dataset)
@@ -2031,7 +1497,7 @@ def _backfill_symbol_chunked(cfg, dataset: str, start: date, end: date, chunk_sy
     rows_read = rows_written = 0
     original_scope = cfg.minute_bars_scope
     original_symbols = list(cfg.minute_bars_symbols)
-    cfg._backfill_start, cfg._backfill_end = start, end
+    set_backfill(cfg, start=start, end=end)
     try:
         for index in range(0, len(symbols), chunk_symbols):
             chunk = symbols[index : index + chunk_symbols]
@@ -2135,7 +1601,7 @@ def _backfill_chunked(cfg, dataset: str, start: date, end: date, chunk_days: int
     cursor = start
     while cursor <= end:
         slice_end = min(cursor + timedelta(days=chunk_days - 1), end)
-        cfg._backfill_start, cfg._backfill_end = cursor, slice_end
+        set_backfill(cfg, start=cursor, end=slice_end)
         click.echo(
             _("[{dataset}] slice {cursor}..{slice_end}").format(
                 dataset=dataset, cursor=cursor, slice_end=slice_end
@@ -2199,220 +1665,6 @@ def _backfill_chunked(cfg, dataset: str, start: date, end: date, chunk_days: int
 
 # --- Repairs and imports that run on the backfill machinery -------------------
 #
-# Each of these used to be a mode flag on `cne backfill`, valid for one dataset,
-# which made its help a list of exceptions. They keep the same machinery — the
-# window, scope, lineage follow-up and `--plan` output — but follow the repair
-# convention: a preview by default, `--apply` to run.
-
-
-def _repair_group():
-    from cnequity.cli.repair_cmds import repair
-
-    return repair
-
-
-def _run_on_backfill(dataset: str, config_path: str, apply: bool, **flags) -> None:
-    ctx = click.get_current_context()
-    ctx.invoke(backfill, dataset=dataset, config_path=config_path, plan=not apply, **flags)
-    if not apply:
-        click.echo(_("Preview only; add --apply to run it."), err=True)
-
-
-_apply_option = click.option(
-    "--apply", is_flag=True, help=N_("Run it; without this only the plan is printed.")
-)
-_window_options = (
-    click.option("--start", "start_str", required=True, help=N_("Window start (YYYY-MM-DD).")),
-    click.option("--end", "end_str", required=True, help=N_("Window end (YYYY-MM-DD).")),
-)
-
-
-def _with(*decorators):
-    def wrap(func):
-        for decorator in reversed(decorators):
-            func = decorator(func)
-        return func
-
-    return wrap
-
-
-@_repair_group().command("payment-dates")
-@config_option
-@comma_option("--symbols", "symbols_str", required=True, help=N_("Comma-separated symbols."))
-@_with(*_window_options)
-@click.option(
-    "--issuer-notices-only",
-    is_flag=True,
-    help=N_(
-        "Use issuer implementation announcements only (reviewed list, CNINFO, BSE); unmatched "
-        "events stay gaps and Baostock is not queried."
-    ),
-)
-@_apply_option
-def repair_payment_dates(config_path, symbols_str, start_str, end_str, issuer_notices_only, apply):
-    """Repair corporate_actions payment dates: reviewed issuer announcements first, then Baostock.
-
-    A payment date earlier than the ex-date is treated as unknown. With --issuer-notices-only,
-    reviewed bonus/transfer share terms are repaired too and Baostock is not queried.
-    """
-    _run_on_backfill(
-        "corporate_actions",
-        config_path,
-        apply,
-        symbols_str=symbols_str,
-        start_str=start_str,
-        end_str=end_str,
-        payment_date_repair=not issuer_notices_only,
-        issuer_notice_repair=issuer_notices_only,
-    )
-
-
-@_repair_group().command("delisted-actions")
-@config_option
-@click.option(
-    "--source",
-    type=click.Choice(["baostock", "ths"]),
-    required=True,
-    help=N_("baostock for delisted Shanghai/Shenzhen symbols; ths for delisted Beijing symbols."),
-)
-@comma_option("--symbols", "symbols_str", help=N_("Comma-separated symbols."))
-@click.option("--start", "start_str", default=None, help=N_("Window start (YYYY-MM-DD)."))
-@click.option("--end", "end_str", default=None, help=N_("Window end (YYYY-MM-DD)."))
-@_apply_option
-def repair_delisted_actions(config_path, source, symbols_str, start_str, end_str, apply):
-    """Fill historical dividends and ex-rights of delisted symbols from Baostock or THS."""
-    _run_on_backfill(
-        "corporate_actions",
-        config_path,
-        apply,
-        symbols_str=symbols_str,
-        start_str=start_str,
-        end_str=end_str,
-        baostock_repair=source == "baostock",
-        ths_repair=source == "ths",
-    )
-
-
-@_repair_group().command("ex-dates")
-@config_option
-@click.option(
-    "--ex-dates", "ex_dates_str", required=True, help=N_("Comma-separated ex-dates, YYYY-MM-DD.")
-)
-@comma_option("--symbols", "symbols_str", help=N_("Comma-separated symbols."))
-@_apply_option
-def repair_ex_dates(config_path, ex_dates_str, symbols_str, apply):
-    """Request historical ex-rights rows from EastMoney for the given ex-dates, day by day.
-
-    The backfill path's primary source is TDX; only EastMoney's per-day filter reaches rows
-    before 2015-09-29.
-    """
-    _run_on_backfill(
-        "corporate_actions",
-        config_path,
-        apply,
-        symbols_str=symbols_str,
-        eastmoney_date_repair=True,
-        ex_dates_str=ex_dates_str,
-    )
-
-
-@_repair_group().command("bar-amounts")
-@config_option
-@_with(*_window_options)
-@comma_option("--symbols", "symbols_str", help=N_("Comma-separated symbols."))
-@_apply_option
-def repair_bar_amounts(config_path, start_str, end_str, symbols_str, apply):
-    """Fill daily_bars turnover of Sina-filled rows from TDX, after checking OHLC and volume.
-
-    Turnover is filled only when open/high/low/close match and volume differs by under one lot.
-    Delisted Shanghai/Shenzhen stocks TDX cannot serve fall back to Baostock under the same
-    gate; Beijing codes and funds have no fallback and keep their Sina rows. Stored prices
-    and volumes are never touched.
-    """
-    _run_on_backfill(
-        "daily_bars",
-        config_path,
-        apply,
-        start_str=start_str,
-        end_str=end_str,
-        symbols_str=symbols_str,
-        tdx_amount_repair=True,
-    )
-
-
-@_repair_group().command("bar-turnover")
-@config_option
-@_with(*_window_options)
-@comma_option("--symbols", "symbols_str", help=N_("Comma-separated symbols."))
-@click.option(
-    "--peer-review",
-    is_flag=True,
-    help=N_(
-        "Review price conflicts against historical exchange prices, TDX and EastMoney; replace "
-        "whole bars only with agreeing evidence."
-    ),
-)
-@_apply_option
-def repair_bar_turnover(config_path, start_str, end_str, symbols_str, peer_review, apply):
-    """Replace Shanghai/Shenzhen daily_bars rows whose turnover is missing, zero or misaligned.
-
-    The whole same-day Baostock row replaces it when OHLC agree within half a cent; otherwise,
-    or when Baostock has no row, the original values stay.
-    """
-    _run_on_backfill(
-        "daily_bars",
-        config_path,
-        apply,
-        start_str=start_str,
-        end_str=end_str,
-        symbols_str=symbols_str,
-        turnover_repair=True,
-        turnover_peer_review=peer_review,
-    )
-
-
-@_repair_group().command("bse-tip-turnover")
-@config_option
-@comma_option("--symbols", "symbols_str", required=True, help=N_("Comma-separated symbols."))
-@click.option("--date", "day", required=True, help=N_("The session (YYYY-MM-DD)."))
-@_apply_option
-def repair_bse_tip_turnover(config_path, symbols_str, day, apply):
-    """Fill Beijing daily_bars turnover for the latest session from the BSE quote board.
-
-    For when the board was unavailable during the daily update. The board is a current
-    snapshot, so only the latest session qualifies; Sina is not refetched.
-    """
-    _run_on_backfill(
-        "daily_bars",
-        config_path,
-        apply,
-        symbols_str=symbols_str,
-        start_str=day,
-        end_str=day,
-        bse_tip_repair=True,
-    )
-
-
-@_repair_group().command("valuation-outage")
-@config_option
-@_with(*_window_options)
-@_apply_option
-def repair_valuation_outage(config_path, start_str, end_str, apply):
-    """Fill valuation_metrics for an EastMoney snapshot outage from the datacenter report.
-
-    Covers the window after EastMoney's last complete day and before today; writes only when the
-    whole market is retrieved.
-    """
-    _run_on_backfill(
-        "valuation_metrics",
-        config_path,
-        apply,
-        start_str=start_str,
-        end_str=end_str,
-        fill_em_outage=True,
-    )
-
-
 @cli.group("import")
 def import_group():
     """Import data from local files into the lake (offline)."""
@@ -2446,7 +1698,7 @@ def import_group():
 )
 @click.option("--start", "start_str", default=None, help=N_("Within --year: first day to import."))
 @click.option("--end", "end_str", default=None, help=N_("Within --year: last day to import."))
-@_apply_option
+@apply_option
 def import_shfe_archive(
     archive,
     config_path,
@@ -2460,34 +1712,99 @@ def import_shfe_archive(
     apply,
 ):
     """Import a Shanghai Futures Exchange annual ZIP of daily bars, offline and verified."""
-    _run_on_backfill(
+    if not accept_partial_fields:
+        raise click.ClickException(
+            _(
+                "The annual package lacks daily-file fields; --archive-year and --accept-partial-fields are required"
+            )
+        )
+    if url:
+        parsed_url = urlsplit(url)
+        host = parsed_url.hostname or ""
+        if parsed_url.scheme != "https" or not (
+            host == "shfe.com.cn" or host.endswith(".shfe.com.cn")
+        ):
+            raise click.ClickException(_("--archive-url must be an HTTPS link on the SHFE website"))
+    if downloaded_at:
+        try:
+            downloaded = datetime.fromisoformat(downloaded_at.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise click.ClickException(_("--archive-downloaded-at needs an ISO 8601 time")) from exc
+        if downloaded.tzinfo is None:
+            raise click.ClickException(_("--archive-downloaded-at must include a time zone"))
+        downloaded_at = downloaded.isoformat()
+    start = parse_date_option(start_str, "--start") if start_str else None
+    end = parse_date_option(end_str, "--end") if end_str else None
+    first, last = date(year, 1, 1), date(year, 12, 31)
+    if (start and not first <= start <= last) or (end and not first <= end <= last):
+        raise click.ClickException(_("--start/--end must fall inside --archive-year"))
+    if start and end and start > end:
+        raise click.ClickException(_("--start must not be after --end"))
+    if not apply:
+        emit_json(
+            {
+                "dataset": dataset,
+                "archive": str(archive),
+                "year": year,
+                "start": str(start or first),
+                "end": str(end or last),
+                "mode": "offline_partial_fields",
+                "existing_daily_rows": "protected",
+                "network_requests": 0,
+            },
+            indent=2,
+        )
+        click.echo(_("Preview only; add --apply to run it."), err=True)
+        return
+    cfg = _cfg(config_path)
+    attach_log_file(cfg, "shfe-annual-import")
+    result = _run_shfe_annual_archive(
+        cfg,
         dataset,
-        config_path,
-        apply,
-        shfe_annual_archive=archive,
-        archive_year=year,
-        accept_partial_fields=accept_partial_fields,
-        archive_url=url,
-        archive_downloaded_at=downloaded_at,
-        start_str=start_str,
-        end_str=end_str,
+        archive,
+        year,
+        start=start,
+        end=end,
+        source_url=url,
+        downloaded_at=downloaded_at,
     )
+    emit_json(result, indent=2, default=str)
+    if result["status"] != "success":
+        raise click.ClickException(
+            _(
+                "The annual package has unverified members or rows; the valid slices and the gaps were saved"
+            )
+        )
 
 
-def _backfill_financials_tdx_fin(config_path: str, start_str: str | None, end_str: str | None):
+def _backfill_financials_tdx_fin(config_path: str, request: BackfillRequest):
     """Fill the statement items the lake lacks from 通达信's quarterly packages."""
     from cnequity.adapters.tdx_fin.packages import latest_periods
     from cnequity.cli.ths_official_cmds import _publish_staged, _staged_run
     from cnequity.steps.fundamentals import stage_financials_tdx_fin
 
-    cfg = _cfg(config_path)
     today = shanghai_today()
-    end = parse_date_option(end_str, "--end") if end_str else today
-    start = parse_date_option(start_str, "--start") if start_str else date(2001, 1, 1)
+    end = request.end or today
+    start = request.start or date(2001, 1, 1)
     if start > end:
         raise click.BadParameter(_("--start is after --end"), param_hint="--start")
     periods = latest_periods(end, count=4 * (end.year - start.year + 1))
     periods = sorted(p for p in periods if p >= f"{start.year}Q{(start.month - 1) // 3 + 1}")
+    if request.plan:
+        # It used to run here: `--source tdx_fin` was read before `--plan`.
+        emit_json(
+            {
+                "dataset": request.dataset,
+                "source": "tdx_fin",
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "periods": periods,
+                "mode": "fill_missing_items",
+            },
+            indent=2,
+        )
+        return
+    cfg = _cfg(config_path)
     attach_log_file(cfg, "backfill-financial_statement_items-tdx_fin")
     with _staged_run(
         cfg,
@@ -2498,4 +1815,4 @@ def _backfill_financials_tdx_fin(config_path: str, start_str: str | None, end_st
         result = stage_financials_tdx_fin(cfg, run_id, today, periods=periods, gap_only=True)
         outcome["result"] = result
     compact = _publish_staged(cfg, run_id, result)
-    click.echo(json.dumps({"run_id": run_id, **result, "compact": compact}, indent=2, default=str))
+    emit_json({"run_id": run_id, **result, "compact": compact}, indent=2, default=str)

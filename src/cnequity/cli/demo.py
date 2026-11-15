@@ -31,6 +31,7 @@ from cnequity.domain.market_time import shanghai_today
 from cnequity.domain.schemas import validate_dataframe, with_provenance
 from cnequity.i18n import _
 from cnequity.orchestrator.engine import JobEngine
+from cnequity.run_scope import set_backfill
 from cnequity.storage.atomic import replace_with_retry, write_parquet_atomic
 from cnequity.storage.layout import init_data_layout
 
@@ -261,7 +262,7 @@ def _last_trading_day(cfg: Config, as_of: date) -> date:
     command in the README, and run during market hours it died on the finality
     guard while reporting a TDX connectivity problem that did not exist.
     """
-    from cnequity.steps.bars import _last_final_session
+    from cnequity.steps.bars.bar_scope import _last_final_session
     from cnequity.steps.common import list_trading_dates
 
     as_of = min(as_of, _last_final_session())
@@ -452,9 +453,7 @@ def _run_intraday_demo(cfg: Config, engine, symbols: list[str], end: date, days:
     cfg.minute_bars_scope = "watchlist"
     cfg.minute_bars_symbols = list(symbols)
     cfg.minute_bars_frequencies = ["1m"]
-    cfg._backfill = True
-    cfg._backfill_start = start
-    cfg._backfill_end = end
+    set_backfill(cfg, active=True, start=start, end=end)
 
     result = engine.run_job(
         "demo:intraday",
@@ -668,9 +667,17 @@ def run_sample_demo(
         instruments,
         compression="zstd",
     )
-    for (session,), frame in bars.partition_by("trade_date", as_dict=True).items():
-        out = cfg.curated_root / "daily_bars" / f"trade_date={session.isoformat()}"
-        write_parquet_atomic(out / "part-sample.parquet", frame, compression="zstd")
+    # Same period as every other writer (month for daily_bars), so a fresh
+    # sample lake does not start out with a layout the audit calls mixed.
+    from cnequity.domain.datasets import DATASETS
+
+    spec = DATASETS["daily_bars"]
+    periods = bars.with_columns(
+        pl.col("trade_date").map_elements(spec.partition_for, return_dtype=pl.Utf8).alias("_p")
+    )
+    for (period,), frame in periods.partition_by("_p", as_dict=True).items():
+        out = cfg.curated_root / "daily_bars" / f"{spec.partition_col}={period}"
+        write_parquet_atomic(out / "part-sample.parquet", frame.drop("_p"), compression="zstd")
     ensure_duckdb_views(cfg)
     _rebuild_demo_stats(cfg)
 
@@ -758,9 +765,7 @@ def run_demo(
     engine = JobEngine(cfg)
     as_of = trade_date or shanghai_today()
     # Seed calendar covers a wide range; backfill window is cheap (CSV/seed).
-    cfg._backfill = True
-    cfg._backfill_start = date(2020, 1, 1)
-    cfg._backfill_end = as_of
+    set_backfill(cfg, active=True, start=date(2020, 1, 1), end=as_of)
     cal = engine.run_job(
         "demo:calendar",
         trade_date=as_of,
@@ -789,15 +794,13 @@ def run_demo(
         )
 
     _banner(f"5/{steps}", _("daily_bars ({value} symbols)").format(value=len(kept)))
-    cfg._backfill = True
-    cfg._backfill_start = start
-    cfg._backfill_end = end
+    set_backfill(cfg, active=True, start=start, end=end)
     # Name the symbols rather than leaving the step to infer them from
     # `instruments`. TDX publishes no list_date, so an undated demo symbol with
     # no bar yet in the lake is classified as a pre-listing placeholder and
     # skipped — which made a second `--profile demo` run on an existing demo
     # lake fetch nothing and then blame TDX for the empty result.
-    cfg._backfill_symbols = list(kept)
+    set_backfill(cfg, symbols=list(kept))
     bars = engine.run_job(
         "demo:bars",
         trade_date=end,

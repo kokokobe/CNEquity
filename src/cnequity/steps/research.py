@@ -1,18 +1,25 @@
-"""L3/L4/L7 research steps: institutional holdings, analyst consensus, sentiment."""
+"""L3/L4/L7 research steps: institutional holdings, broker forecasts, analyst consensus, sentiment."""
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import polars as pl
 
 from cnequity.adapters.eastmoney.consensus import fetch_analyst_consensus
 from cnequity.adapters.eastmoney.institutional import fetch_institutional_holdings
+from cnequity.adapters.tushare.broker_forecasts import (
+    BROKER_FORECASTS_FLOOR,
+    fetch_broker_forecasts,
+)
+from cnequity.adapters.tushare.client import SOURCE as TUSHARE_SOURCE
+from cnequity.adapters.tushare.client import tushare_enabled
 from cnequity.config import Config
 from cnequity.derive.sentiment_scores import compute_sentiment_scores
 from cnequity.orchestrator.outcomes import SourcePayloadError, SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
 from cnequity.orchestrator.source_gaps import record_source_gap
+from cnequity.run_scope import backfill_of
 from cnequity.steps.http_common import (
     call_with_run_id,
     empty_ok,
@@ -29,8 +36,8 @@ def _quarter_labels(config: Config, trade_date: date) -> set[str]:
 
     periods = _quarter_end_dates(
         trade_date,
-        start=getattr(config, "_backfill_start", None),
-        end=getattr(config, "_backfill_end", None),
+        start=backfill_of(config).start,
+        end=backfill_of(config).end,
     )
     return {f"{period[:4]}Q{(int(period[5:7]) - 1) // 3 + 1}" for period in periods}
 
@@ -75,7 +82,7 @@ def step_institutional_holdings(
         raise SourceUnavailableError("institutional_holdings: eastmoney source disabled in config")
     # Quarterly by REPORT_DATE: daily refreshes the latest quarter, backfill
     # walks all quarters from 2016.
-    backfill = getattr(config, "_backfill", False)
+    backfill = backfill_of(config).active
     df = _validate_institutional_holdings_snapshot(
         fetch_institutional_holdings(trade_date, backfill=backfill, config=config)
     )
@@ -115,6 +122,39 @@ def step_institutional_holdings(
         return result
     empty_ok(df, "institutional_holdings", trade_date)
     return write_fetched(config, run_id, "institutional_holdings", df, source="eastmoney")
+
+
+# A daily run re-reads this many calendar days: reports land on weekends and
+# the provider adds late rows; forecast_id makes the overlap idempotent.
+_BROKER_FORECAST_LOOKBACK_DAYS = 7
+
+
+@register_step("broker_forecasts", group="research", depends_on=["instruments"])
+def step_broker_forecasts(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
+    if not tushare_enabled(config):
+        raise SourceUnavailableError(
+            "broker_forecasts: needs [sources.tushare] enabled with a token"
+        )
+    if backfill_of(config).active:
+        from cnequity.steps.common import walk_day_backfill
+
+        # Calendar days, not sessions: brokers publish on weekends too.
+        return walk_day_backfill(
+            config,
+            trade_date,
+            run_id,
+            "broker_forecasts",
+            lambda d: fetch_broker_forecasts(d, d, config=config),
+            source=TUSHARE_SOURCE,
+            date_col="report_date",
+            floor=BROKER_FORECASTS_FLOOR,
+            calendar_days=True,
+            allow_empty_days=True,
+        )
+    start = trade_date - timedelta(days=_BROKER_FORECAST_LOOKBACK_DAYS - 1)
+    df = fetch_broker_forecasts(start, trade_date, config=config)
+    empty_ok(df, "broker_forecasts", trade_date)
+    return write_fetched(config, run_id, "broker_forecasts", df, source=TUSHARE_SOURCE)
 
 
 @register_step("analyst_consensus", group="research", depends_on=["instruments"])

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -11,14 +13,14 @@ import duckdb
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.action_evidence import evidence_level_sql
-from cnequity.domain.canonical import OFFICIAL_INDEX_SOURCES
+from cnequity.domain.canonical import OFFICIAL_INDEX_SOURCES, source_rank_sql
+from cnequity.domain.canonical import evidence_rank_sql as canonical_evidence_sql
 from cnequity.domain.datasets import DATASETS, DatasetSpec
 from cnequity.domain.market_profile import OTC_SCOPED_DATASETS, otc_quote_sql
 from cnequity.domain.partitions import uses_hive
 from cnequity.domain.schemas import DATASET_SCHEMAS, OPTIONAL_COLUMNS, PRIMARY_KEYS
-from cnequity.domain.trading_status import evidence_rank_sql
 from cnequity.storage.atomic import replace_with_retry
+from cnequity.storage.locator import layer_name, logical_root
 from cnequity.storage.revisions import resolve_committed_root
 
 logger = logging.getLogger(__name__)
@@ -55,8 +57,7 @@ def _view_glob(data_root: str, spec: DatasetSpec) -> tuple[str, bool]:
     # *data_root* is always POSIX-form (see ensure_duckdb_views): DuckDB's
     # read_parquet glob accepts `/` on every platform, and backslashes would
     # either escape the SQL string or fail to match files on Windows.
-    layer_dir = "derived" if spec.layer == "derived" else "curated"
-    logical = Path(data_root) / layer_dir / spec.name
+    logical = Path(data_root) / layer_name(spec) / spec.name
     # DuckDB views are another public read path. Resolve the pointer before
     # constructing the glob so a refresh that rewrites several partitions
     # never leaves a view over a mixed mutable layout.
@@ -85,6 +86,48 @@ def _view_glob(data_root: str, spec: DatasetSpec) -> tuple[str, bool]:
     )
 
 
+def _committed_revision_id(config: Config, dataset: str) -> str | None:
+    pointer = config.data_root / "meta" / "revisions" / dataset / "current.json"
+    try:
+        return str(json.loads(pointer.read_text("utf-8")).get("revision_id") or "") or None
+    except (OSError, ValueError):
+        return None
+
+
+def _catalog_table(config: Config, dataset: str):
+    """The lake catalog's files for the committed revision, when the catalog holds it."""
+    revision_id = _committed_revision_id(config, dataset)
+    if revision_id is None:
+        return None
+    from cnequity.query.catalog_read import published_table
+
+    return published_table(config, dataset, revision_id)
+
+
+def view_read_roots(config: Config) -> list[Path]:
+    """Every directory a lake view can read, and nothing broader.
+
+    Mirrors ``_view_glob``: a dataset with a ``current.json`` is read from its
+    committed generation under ``meta/revisions/data``; only a pointer-less
+    (legacy) dataset is read from its logical ``curated/`` or ``derived/``
+    directory. Once a dataset has a pointer, that logical directory is the
+    mutable compatibility tree compact writes its *candidate* into, so a
+    sandbox that allowed the whole ``curated/`` root would let a raw
+    ``read_parquet`` see rows a publication gate has not passed, or has
+    quarantined.
+    """
+    root = config.data_root.resolve()
+    meta = root / "meta" / "revisions"
+    # The lake catalog's data directory holds published rows only; its
+    # catalog database beside it is not readable from SQL.
+    roots = [meta / "data", root / "lake" / "data"]
+    for name, spec in sorted(DATASETS.items()):
+        if (meta / name / "current.json").is_file():
+            continue
+        roots.append(root / layer_name(spec) / name)
+    return roots
+
+
 def _glob_has_files(pattern: str) -> bool:
     base = pattern.split("**")[0].split("*")[0].rstrip("/")
     p = Path(base)
@@ -100,39 +143,20 @@ def _sql_literal(value: str) -> str:
 def _canonical_order_sql(name: str, columns: set[str] | dict[str, str]) -> str:
     """Return the DuckDB ordering used to select one canonical lake row.
 
-    Mirrors :func:`cnequity.domain.canonical.dedupe_by_primary_key`, including
-    the datasets whose evidence class outranks recency.
+    Mirrors :func:`cnequity.domain.canonical.dedupe_by_primary_key`. The
+    datasets whose evidence class outranks recency take their SQL from the
+    same ``EVIDENCE_RULES`` entry as the Polars reader.
     """
     order_by: list[str] = []
-    if name == "trading_status":
-        evidence = evidence_rank_sql(columns)
-        if evidence is not None:
-            order_by.append(f"{evidence} DESC")
-    elif name == "corporate_actions":
-        evidence = evidence_level_sql(set(columns))
-        if evidence is not None:
-            order_by.append(f"{evidence} DESC")
-    elif name == "financial_statement_items" and "source" in columns:
-        order_by.append(
-            "CASE WHEN source = 'cninfo_original' THEN 2 "
-            "WHEN regexp_matches(coalesce(source, ''), 'backfill|reconstruct|snapshot') "
-            "THEN 0 ELSE 1 END DESC"
-        )
-    elif name == "index_constituents" and "weight" in columns:
-        order_by.append("(weight IS NOT NULL) DESC")
-    elif name == "daily_bars" and {"volume", "amount"} <= set(columns):
-        order_by.append("CASE WHEN volume = 0 AND amount > 0 THEN 0 ELSE 1 END DESC")
+    evidence = canonical_evidence_sql(name, columns)
+    if evidence is not None:
+        order_by.append(f"{evidence} DESC")
     if "fetched_at" in columns:
         order_by.append("fetched_at DESC NULLS LAST")
     if "source" in columns:
-        spec = DATASETS.get(name)
-        cases: list[str] = []
-        if spec and spec.backup_source:
-            cases.append(f"WHEN source = {_sql_literal(spec.backup_source)} THEN 1")
-        if spec and spec.primary_source:
-            cases.append(f"WHEN source = {_sql_literal(spec.primary_source)} THEN 2")
-        if cases:
-            order_by.append("CASE " + " ".join(cases) + " ELSE 0 END DESC")
+        rank = source_rank_sql(name, columns)
+        if rank is not None:
+            order_by.append(f"{rank} DESC")
         order_by.append("source DESC NULLS LAST")
     if "data_version" in columns:
         order_by.append("data_version DESC NULLS LAST")
@@ -145,6 +169,8 @@ def _view_select_sql(
     hive: bool,
     *,
     columns: set[str] | dict[str, str] | None = None,
+    source: str | None = None,
+    unique_keys: bool = False,
 ) -> str:
     """Build a canonical dataset view over all parquet fragments.
 
@@ -154,7 +180,11 @@ def _view_select_sql(
     Python API returns one canonical observation.
     """
     primary_key = PRIMARY_KEYS.get(name, [])
-    source = f"read_parquet({_sql_literal(glob_path)}, hive_partitioning={str(hive).lower()}, union_by_name=true)"
+    if source is None:
+        source = (
+            f"read_parquet({_sql_literal(glob_path)}, "
+            f"hive_partitioning={str(hive).lower()}, union_by_name=true)"
+        )
     if columns is not None:
         # An optional column no fragment carries yet reads as null, as it does
         # through the Python reader, rather than failing the query that names it.
@@ -168,6 +198,10 @@ def _view_select_sql(
     # available, keep the raw view readable and let the schema/quality checks
     # report the malformed fragment. A source/version without fetched_at is
     # still enough to apply the same deterministic fallback as Python.
+    if unique_keys:
+        # One row per key already: the carry-forward rules below only ever
+        # move values between rows that share a key, so they have no work.
+        return _one_book_per_index_date_sql(name, f"SELECT * FROM {source}", columns)
     if not primary_key or (
         columns is not None
         and (
@@ -208,25 +242,45 @@ def _view_select_sql(
                 ) = 1
             )
         """
-    canonical = (
-        "SELECT * FROM "
-        f"{source} "
-        "QUALIFY ROW_NUMBER() OVER ("
-        f"PARTITION BY {partition_by} ORDER BY {order_by}"
-        ") = 1"
-    )
-    if name == "index_constituents" and {"source", "index_symbol", "as_of_date"} <= set(
+    if "pre_close" in set(columns or ()):
+        # Mirrors domain/canonical._retain_pre_close: a K-line refresh that
+        # wins the key but carries no previous close keeps the latest one an
+        # earlier observation published. Descending order reverses Python's
+        # ascending forward-fill, so the frame looks forward from the winner.
+        canonical = (
+            "SELECT * EXCLUDE (__pre_close) REPLACE (__pre_close AS pre_close) FROM ("
+            "SELECT *, first_value(pre_close IGNORE NULLS) OVER ("
+            f"PARTITION BY {partition_by} ORDER BY {order_by} "
+            "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS __pre_close "
+            f"FROM {source} "
+            "QUALIFY ROW_NUMBER() OVER ("
+            f"PARTITION BY {partition_by} ORDER BY {order_by}"
+            ") = 1)"
+        )
+    else:
+        canonical = (
+            "SELECT * FROM "
+            f"{source} "
+            "QUALIFY ROW_NUMBER() OVER ("
+            f"PARTITION BY {partition_by} ORDER BY {order_by}"
+            ") = 1"
+        )
+    return _one_book_per_index_date_sql(name, canonical, columns)
+
+
+def _one_book_per_index_date_sql(name: str, canonical: str, columns) -> str:
+    """Mirrors domain/canonical.one_book_per_index_date: an official book
+    replaces, rather than merges with, a vendor's on the same index-date."""
+    if name != "index_constituents" or not {"source", "index_symbol", "as_of_date"} <= set(
         columns or ()
     ):
-        # Mirrors domain/canonical.one_book_per_index_date: an official book
-        # replaces, rather than merges with, a vendor's on the same index-date.
-        official = ", ".join(_sql_literal(item) for item in OFFICIAL_INDEX_SOURCES)
-        return (
-            f"SELECT * FROM ({canonical}) "
-            f"QUALIFY source IN ({official}) OR NOT bool_or(source IN ({official})) "
-            "OVER (PARTITION BY index_symbol, as_of_date)"
-        )
-    return canonical
+        return canonical
+    official = ", ".join(_sql_literal(item) for item in OFFICIAL_INDEX_SOURCES)
+    return (
+        f"SELECT * FROM ({canonical}) "
+        f"QUALIFY source IN ({official}) OR NOT bool_or(source IN ({official})) "
+        "OVER (PARTITION BY index_symbol, as_of_date)"
+    )
 
 
 def views_connection(config: Config, *, require_data: bool = False) -> duckdb.DuckDBPyConnection:
@@ -248,25 +302,105 @@ def views_connection(config: Config, *, require_data: bool = False) -> duckdb.Du
     return con
 
 
-def ensure_duckdb_views(config: Config, *, require_data: bool = False) -> Path:
+def _views_inputs(config: Config, *, require_data: bool) -> dict:
+    """Digests of everything the view database is derived from.
+
+    A dataset's view reads the generation its ``current.json`` names, so that
+    pointer — moved by a publish, a rollback or a repair alike — or, for a
+    pointer-less dataset, its file stamps decide the view. The DuckDB settings
+    and the code that writes the SQL decide every view at once. Rebuilding the
+    whole database on every compact cost 3–9 s whether or not any had moved.
+    """
+    import hashlib
+
+    from cnequity import __version__
+
+    common = hashlib.sha256()
+    common.update(__version__.encode())
+    for module in ("query/views.py", "domain/datasets.py", "domain/schemas.py"):
+        source = Path(__file__).resolve().parents[1] / module
+        if source.is_file():
+            common.update(source.read_bytes())
+    common.update(
+        repr(
+            (
+                str(config.data_root.resolve()),
+                config.duckdb_memory_limit,
+                config.duckdb_threads,
+                require_data,
+            )
+        ).encode()
+    )
+    meta = config.data_root / "meta" / "revisions"
+    datasets: dict[str, str] = {}
+    for name, spec in sorted(DATASETS.items()):
+        digest = hashlib.sha256()
+        pointer = meta / name / "current.json"
+        if pointer.is_file():
+            digest.update(pointer.read_bytes())
+            published = _catalog_table(config, name)
+            if published is not None:
+                digest.update(repr((published.files, published.unique_keys)).encode())
+        else:
+            root = logical_root(config, spec)
+            if root.is_dir():
+                for path in sorted(root.rglob("*.parquet")):
+                    info = path.stat()
+                    digest.update(
+                        f"{path.relative_to(root)}:{info.st_size}:{info.st_mtime_ns}".encode()
+                    )
+        datasets[name] = digest.hexdigest()
+    return {"common": common.hexdigest(), "datasets": datasets}
+
+
+def ensure_duckdb_views(config: Config, *, require_data: bool = False, force: bool = False) -> Path:
     """Rewrite the on-disk view database for tools outside cnequity.
 
     Built beside the target and swapped in with one rename, so a DuckDB
     session or notebook holding the previous file keeps reading it and nothing
     here ever waits for, or fights over, that file's lock. Where the rename is
-    refused (Windows, while the file is open) the previous views stay: they
-    read Parquet by glob, so they still see every new partition.
+    refused (Windows, while the file is open) the previous views stay. Each
+    view globs the committed generation that was current when it was built,
+    so a stale view keeps returning that older generation rather than new
+    partitions, and fails once revision retention removes it; the next
+    successful rebuild points it at the current generation again.
+
+    Skipped when nothing it is built from has changed since the last build
+    (see `_views_inputs`), unless *force*.
     """
     db_path = config.duckdb_path or (config.data_root / "duckdb" / "cnequity.duckdb")
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = db_path.with_name(db_path.name + ".inputs")
+    inputs = _views_inputs(config, require_data=require_data)
+    only: set[str] | None = None
+    if not force and db_path.is_file():
+        try:
+            previous = json.loads(stamp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = {}
+        if previous == inputs:
+            return db_path
+        if previous.get("common") == inputs["common"] and isinstance(
+            previous.get("datasets"), dict
+        ):
+            # Same code and settings: only the datasets whose generation
+            # moved need their view redefined over the previous database.
+            only = {
+                name
+                for name, digest in inputs["datasets"].items()
+                if previous["datasets"].get(name) != digest
+            }
+    stamp.unlink(missing_ok=True)
     handle, name = tempfile.mkstemp(dir=db_path.parent, prefix=f".{db_path.name}.", suffix=".tmp")
     os.close(handle)
     building = Path(name)
     building.unlink()  # DuckDB refuses to open an empty file as a database
+    if only is not None:
+        shutil.copy2(db_path, building)
     try:
         con = duckdb.connect(str(building))
         try:
-            _define_views(con, config, require_data=require_data)
+            _define_views(con, config, require_data=require_data, only=only)
             con.execute("CHECKPOINT")
         finally:
             con.close()
@@ -281,13 +415,40 @@ def ensure_duckdb_views(config: Config, *, require_data: bool = False) -> Path:
             logger.warning(
                 "Kept the previous DuckDB views at %s; replacing them failed: %s", db_path, exc
             )
+        else:
+            stamp.write_text(json.dumps(inputs, sort_keys=True), encoding="utf-8")
     finally:
         building.unlink(missing_ok=True)
         Path(f"{building}.wal").unlink(missing_ok=True)
     return db_path
 
 
-def _define_views(con: duckdb.DuckDBPyConnection, config: Config, *, require_data: bool) -> None:
+#: Datasets the views defined after the per-dataset loop read.
+_COMPOSITE_INPUTS = frozenset(
+    {
+        "instruments",
+        "daily_bars",
+        "adj_factors",
+        "corporate_actions",
+        "flash_news_wire",
+        "news_headlines",
+        "economic_calendar",
+        *OTC_SCOPED_DATASETS,
+    }
+)
+
+
+def _define_views(
+    con: duckdb.DuckDBPyConnection,
+    config: Config,
+    *,
+    require_data: bool,
+    only: set[str] | None = None,
+) -> None:
+    """Define every dataset view, or with *only* just those datasets' views.
+
+    The views built on several datasets below the loop are always redefined.
+    """
     # as_posix() keeps Windows drive letters (`C:/…`) while turning `\` into
     # `/`, which is what the SQL literals below and DuckDB's glob both want.
     root = config.data_root.resolve().as_posix()
@@ -296,13 +457,34 @@ def _define_views(con: duckdb.DuckDBPyConnection, config: Config, *, require_dat
     con.execute(f"SET threads={config.duckdb_threads}")
 
     for name, spec in sorted(DATASETS.items()):
+        if only is not None and name not in only:
+            continue
         view_name = "flash_news_wire_legacy" if name == "flash_news_wire" else name
         if name in OTC_SCOPED_DATASETS:
             # The public view leaves out Beijing NEEQ quotes, as load() does;
             # it is defined below, once instruments exists to bind against.
             view_name = f"{name}_including_otc"
         glob_path, hive = _view_glob(root, spec)
-        if _glob_has_files(glob_path) or require_data:
+        published = _catalog_table(config, name)
+        if published is not None:
+            from cnequity.query.catalog_read import files_sql
+
+            con.execute(
+                f"""
+                CREATE OR REPLACE VIEW {view_name} AS
+                {
+                    _view_select_sql(
+                        name,
+                        glob_path,
+                        hive,
+                        columns=published.columns,
+                        source=files_sql(published, con),
+                        unique_keys=published.unique_keys,
+                    )
+                }
+                """
+            )
+        elif _glob_has_files(glob_path) or require_data:
             source = (
                 f"read_parquet({_sql_literal(glob_path)}, "
                 f"hive_partitioning={str(hive).lower()}, union_by_name=true)"
@@ -322,6 +504,10 @@ def _define_views(con: duckdb.DuckDBPyConnection, config: Config, *, require_dat
         else:
             con.execute(_empty_view_sql(name).replace(f"VIEW {name} AS", f"VIEW {view_name} AS"))
 
+    if only is not None and not (only & _COMPOSITE_INPUTS):
+        # The views below bind every file of the datasets they read (~3.5 s for
+        # the daily_bars family); none of their inputs changed.
+        return
     instrument_columns = {row[0] for row in con.execute("DESCRIBE instruments").fetchall()}
     # Without listing dates the cut is the select tier's opening alone, as in load().
     listing = (

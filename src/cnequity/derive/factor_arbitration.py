@@ -28,9 +28,9 @@ import polars as pl
 
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
+from cnequity.domain.symbols import is_baostock_stock
 from cnequity.query.parquet_scan import scan_parquet_root
 from cnequity.storage.atomic import write_json_atomic
-from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -74,19 +74,9 @@ def source_overrides(config: Config) -> dict[str, dict]:
     return overrides if isinstance(overrides, dict) else {}
 
 
-def baostock_factor_symbol(symbol: str) -> bool:
-    """Whether Baostock's adjust-factor table can replace this security's series.
-
-    The table is Shanghai main board and STAR, plus Shenzhen main board and
-    ChiNext. Funds, Beijing and anything else stay on Sina: there is no series
-    here to switch them to.
-    """
-    code, _, exchange = symbol.partition(".")
-    if exchange == "SH":
-        return code.startswith(("60", "688"))
-    if exchange == "SZ":
-        return code.startswith(("00", "30"))
-    return False
+# Baostock's adjust-factor table covers ``is_baostock_stock`` symbols. Funds,
+# Beijing and anything else stay on Sina: there is no series to switch them to.
+baostock_factor_symbol = is_baostock_stock
 
 
 def _level_steps(column: str) -> pl.Expr:
@@ -469,25 +459,6 @@ def arbitrate_factor_sources(
     return report
 
 
-def record_source_overrides(config: Config, report: dict) -> list[str]:
-    """Persist the switches a report justified; returns the switched symbols."""
-    switched = list(report.get("switch") or [])
-    if not switched:
-        return []
-    decided = datetime.now(timezone.utc).isoformat()
-    with StateStore(config.meta_root).transaction("adj_factors") as state:
-        overrides = dict(state.get(SOURCE_OVERRIDES_FIELD) or {})
-        for symbol in switched:
-            overrides[symbol] = {
-                "source": "baostock",
-                "decided_at": decided,
-                "evidence": report.get("evidence"),
-                **report["switch_detail"].get(symbol, {}),
-            }
-        state[SOURCE_OVERRIDES_FIELD] = json.loads(json.dumps(overrides, default=str))
-    return switched
-
-
 def latest_factor_arbitration(config: Config) -> dict:
     """The newest arbitration evidence file, or an empty dict when there is none."""
     folder = config.meta_root / "quality" / "evidence"
@@ -501,53 +472,3 @@ def latest_factor_arbitration(config: Config) -> dict:
     except (OSError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
-
-
-def settle_recent_unstepped_factors(
-    config: Config,
-    trade_date: date,
-    *,
-    fetch=None,
-) -> list[str]:
-    """Switch recent unstepped stocks onto Baostock when the proof allows it.
-
-    Called from the daily factor derive, before the audit gate. A vendor
-    failure is logged and leaves the series on Sina: arbitration is how a
-    proven miss gets repaired, and it must not fail a day on its own.
-    Symbols Baostock's factor table does not cover are left untouched.
-    """
-    if fetch is None and not config.sources.get("baostock", False):
-        return []
-    try:
-        from cnequity.quality.cross_checks import recent_unstepped_actions
-
-        silent = recent_unstepped_actions(config, trade_date)
-        if silent.is_empty():
-            return []
-        names = sorted(
-            {
-                symbol
-                for symbol in silent.get_column("symbol").to_list()
-                if baostock_factor_symbol(symbol)
-            }
-        )
-        if not names:
-            return []
-        from cnequity.storage.repairs.adj_factors import repair_adj_factors
-
-        report = repair_adj_factors(
-            config, symbols=names[:100], refresh_sources=True, apply=True, fetch=fetch
-        )
-        switched = report.get("changed_symbols", []) if report.get("applied") else []
-    except Exception:
-        logger.warning(
-            "factor arbitration: could not settle recent unstepped factors", exc_info=True
-        )
-        return []
-    if switched:
-        logger.info(
-            "factor repair: corrected %d recent unstepped symbol(s): %s",
-            len(switched),
-            ", ".join(switched[:_SAMPLE]),
-        )
-    return switched

@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from cnequity.config import Config
 from cnequity.i18n import _, normalize_language, use_language
+from cnequity.serve.guard import LOOPBACK_HOSTS, client_host
 from cnequity.serve.lake import RUN_STATUSES, LakeView
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,11 @@ class Health(BaseModel):
         description="Registered but permanently sourceless — counted apart from empty.",
     )
     not_applicable: int
+    retired: int = Field(
+        default=0, description="The source stopped publishing; nothing further is owed."
+    )
+    removed: int = Field(default=0, description="Taken out of the schedule in config.")
+    sample: int = Field(default=0, description="Synthetic rows of a sample lake, not judged.")
     stale_datasets: list[str]
     empty_optional: list[str] = Field(description="Empty and required=False — expected, not a gap.")
     empty_required: list[str] = Field(description="Empty and required — a real gap.")
@@ -291,6 +297,26 @@ class RunPage(BaseModel):
     )
 
 
+class DailyMatrixCell(BaseModel):
+    group: str
+    trade_date: str
+    status: str
+    run_id: str
+    attempts: int = Field(description="Every try of this group on this session.")
+    rows_written: int | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+class DailyMatrix(BaseModel):
+    sessions: list[str] = Field(description="Trade dates with a daily attempt, oldest first.")
+    groups: list[str] = Field(description="Daily schedule groups, in the order they ran.")
+    cells: list[DailyMatrixCell] = Field(
+        description="The latest attempt of each group on each session. A missing cell "
+        "means the group did not run for that session."
+    )
+
+
 class RunBatch(BaseModel):
     batch_id: str
     dataset: str
@@ -446,7 +472,7 @@ def activate_lake(app: FastAPI, config: Config) -> None:
 def reload_lake_config(app: FastAPI) -> Config:
     """Point the running server at the config file after a settings write."""
     from cnequity.config import load_config
-    from cnequity.serve.ops.catalog import OpsError
+    from cnequity.ops.catalog import OpsError
 
     path = app.state.config_path
     if path is None:
@@ -460,6 +486,8 @@ def reload_lake_config(app: FastAPI) -> Config:
     app.state.config = config
     if app.state.view is not None:
         app.state.view.config = config
+        # A source switch changes which datasets count as stale.
+        app.state.view.invalidate()
     if app.state.storage_maintenance is not None:
         app.state.storage_maintenance.config = config
     if config.config_path is not None:
@@ -538,8 +566,8 @@ def create_app(
         app.state.config_path = Path(config_path).expanduser().resolve()
     else:
         app.state.config_path = None
+    from cnequity.ops.runner import OpsService
     from cnequity.serve.ops.routes import install_ops_routes
-    from cnequity.serve.ops.runner import OpsService
     from cnequity.serve.storage import StorageMaintenance
     from cnequity.serve.storage_routes import install_storage_routes
 
@@ -573,6 +601,21 @@ def create_app(
                 from fastapi.responses import JSONResponse
 
                 return JSONResponse({"detail": "unauthorized"}, status_code=401)
+        elif client_host(request) not in LOOPBACK_HOSTS:
+            # Without a token `cne serve` only listens on loopback, so a request
+            # naming any other host reached it through DNS rebinding: a page on
+            # that name would otherwise read the lake as same-origin. Refuse
+            # every route here, not only the ones `check_browser` guards.
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(
+                {
+                    "detail": _(
+                        "Open the dashboard at localhost or 127.0.0.1; any other address needs a token."
+                    )
+                },
+                status_code=403,
+            )
         path = request.url.path
         # Operations and storage answer while a purge has closed the read gate,
         # and they must not count as readers the purge is waiting on.
@@ -870,6 +913,13 @@ def create_app(
             runs=[RunSummary(**row) for row in rows],
             failed_daily_groups=failed_daily,
         )
+
+    @app.get("/api/runs/daily-matrix", response_model=DailyMatrix)
+    def daily_matrix(
+        view: View,
+        sessions: Annotated[int, Query(ge=1, le=60)] = 14,
+    ) -> DailyMatrix:
+        return DailyMatrix(**view.daily_matrix(sessions))
 
     @app.get("/api/runs/{run_id}", response_model=RunDetail)
     def run_detail(run_id: str, view: View) -> RunDetail:

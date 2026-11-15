@@ -1,7 +1,7 @@
 """Scheduled operation: `run maintain` and `schedule install|status|remove`.
 
 One implementation of "keep this lake current" for every install. The timer is
-the packaged one the dashboard already used (`cnequity.serve.ops.scheduled`:
+the packaged one the dashboard already used (`cnequity.ops.scheduled`:
 launchd, cron or Task Scheduler for the current user, checked once a minute),
 and the work after the day's update — checking it, backing up the metadata,
 previewing expiry — is `cne run maintain` rather than a shell script only a
@@ -21,6 +21,7 @@ from cnequity.cli._root import cli, run
 from cnequity.cli._shared import _cfg, attach_log_file, config_option, resolve_config_path
 from cnequity.domain.market_time import shanghai_today
 from cnequity.i18n import N_, _
+from cnequity.sqlite_readonly import connect_readonly
 
 #: (label, `cne` arguments, whether a failure makes the day unhealthy).
 #: Probes, SLO and run evidence are observations about sources and history,
@@ -32,7 +33,7 @@ _CHECKS: tuple[tuple[str, tuple[str, ...], bool], ...] = (
     (N_("Run evidence, last 20 sessions"), ("verify", "--runs", "--days", "20"), False),
 )
 
-# Legacy launchd jobs from scripts/scheduler; running both doubles every fetch.
+# launchd jobs of the removed scripts/scheduler; running both doubles every fetch.
 _LEGACY_LAUNCHD = (
     "com.cnequity.daily",
     "com.cnequity.stale",
@@ -48,8 +49,8 @@ def _cne(*args: str) -> list[str]:
 def _scheduled_groups(cfg) -> list[str]:
     """The groups the scheduled update runs: its research packs', else all of them."""
     try:
+        from cnequity.ops.scheduler import settings
         from cnequity.research.packs import groups_for
-        from cnequity.serve.ops.scheduler import settings
 
         packs = settings(cfg).get("daily_packs") or []
     except Exception:  # noqa: BLE001 — no timer settings means the plain daily update
@@ -65,7 +66,6 @@ def _group_failures(cfg, session) -> tuple[dict[str, str], set[str]]:
     "Failed" is what fails the command (`orchestrator.outcomes.execution_exit_code`):
     ``degraded`` and ``warning`` runs delivered and are not counted.
     """
-    import sqlite3
     from contextlib import closing
 
     from cnequity.orchestrator.outcomes import execution_exit_code
@@ -79,7 +79,7 @@ def _group_failures(cfg, session) -> tuple[dict[str, str], set[str]]:
         "ORDER BY started_at"
     )
     latest: dict[str, str] = {}
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
+    with closing(connect_readonly(path)) as conn:
         for job_name, status in conn.execute(query, (session.isoformat(),)):
             group = job_name.removeprefix("daily:")
             if group in cfg.schedule_groups:
@@ -185,7 +185,9 @@ def maintain(config_path: str, groups: str | None, notify: bool):
     soft_fail_max_days sessions in a row), a retry of keys in the debt ledger
     (`cne backfill <dataset> --outstanding`), the run audit (the whole lake on
     [job.maintenance].full_audit_weekday), the freshness gate,
-    source probes and SLO, run evidence over 20 sessions, a metadata backup
+    source probes and SLO, run evidence over 20 sessions, a merge of partitions that writes
+    left in several files, a sweep of what interrupted commits left behind (temporary
+    copies, unpublished generations, a stale state file), a metadata backup
     (manifest DB, receipts, quality findings; never curated Parquet), and a preview of `cne run clean`.
     The preview passes --dry-run, so this command never asks to delete.
     Exits 1 when a group run, the audit, the freshness gate or the backup fails; source,
@@ -229,6 +231,54 @@ def maintain(config_path: str, groups: str | None, notify: bool):
         click.echo(f"--- {_(label)} ---", err=True)
         if subprocess.run(_cne(*argv, "--config", path), check=False).returncode:
             (problems if gating else notes).append(_(label))
+
+    # Writes append new keys as files of their own; fold them back in here,
+    # once, rather than rewriting a partition on every write.
+    click.echo(f"--- {_('Partition file merge')} ---", err=True)
+    if subprocess.run(
+        _cne("storage", "merge-files", "--apply", "--config", path), check=False
+    ).returncode:
+        notes.append(_("Partition file merge"))
+
+    click.echo(f"--- {_('Revision sweep')} ---", err=True)
+    try:
+        from cnequity.storage.revisions import RevisionStore
+
+        swept = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).sweep(apply=True)
+        click.echo(
+            _(
+                "Removed {temporary} temporary cop(ies) and {unpublished} unpublished generation(s); "
+                "rebuilt {state} state file(s); {unreceipted} generation(s) without a receipt left in place."
+            ).format(
+                temporary=len(swept["temporary"]),
+                unpublished=len(swept["unpublished"]),
+                state=len(swept["state_synced"]),
+                unreceipted=len(swept["unreceipted"]),
+            ),
+            err=True,
+        )
+        for path in swept["unreceipted"]:
+            click.echo(f"  {path}", err=True)
+    except Exception as exc:  # noqa: BLE001 - reported; the lake reads stay correct
+        click.echo(_("Revision sweep failed: {exc}").format(exc=exc), err=True)
+        notes.append(_("Revision sweep"))
+
+    # Only a lake that already has a catalog is kept in step; building one is
+    # a deliberate `cne storage sync-catalog --create`.
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import CATALOG_FILE
+
+    if (lake_root(cfg) / CATALOG_FILE).exists():
+        click.echo(f"--- {_('Lake catalog sync')} ---", err=True)
+        if subprocess.run(
+            _cne("storage", "sync-catalog", "--config", path), check=False
+        ).returncode:
+            notes.append(_("Lake catalog sync"))
+        click.echo(f"--- {_('Lake catalog retention')} ---", err=True)
+        if subprocess.run(
+            _cne("storage", "catalog-retention", "--apply", "--config", path), check=False
+        ).returncode:
+            notes.append(_("Lake catalog retention"))
 
     click.echo(f"--- {_('Metadata backup')} ---", err=True)
     try:
@@ -281,8 +331,8 @@ def schedule():
 
 
 def _service(config_path: str):
-    from cnequity.serve.ops.catalog import OpsError
-    from cnequity.serve.ops.scheduler import ScheduleService
+    from cnequity.ops.catalog import OpsError
+    from cnequity.ops.scheduler import ScheduleService
 
     try:
         return ScheduleService(_cfg(config_path))
@@ -315,7 +365,7 @@ def _legacy_jobs() -> list[str]:
 @click.option("--json", "as_json", is_flag=True, help=N_("Output machine-readable JSON."))
 def schedule_status(config_path: str, as_json: bool):
     """Show whether the timer is installed and active, what it runs, and when it last checked."""
-    from cnequity.serve.ops.catalog import OpsError
+    from cnequity.ops.catalog import OpsError
 
     try:
         home = _service(config_path).home()
@@ -385,8 +435,9 @@ def schedule_status(config_path: str, as_json: bool):
     if legacy:
         click.echo(
             _(
-                "Legacy scripts/scheduler jobs are also installed: {names}. Remove them "
-                "(scripts/scheduler/uninstall_scheduler.sh) so the lake is not updated twice."
+                "Legacy scripts/scheduler jobs are also installed: {names}. Unload them "
+                "(launchctl bootout gui/$(id -u)/<name>) and delete their plists in "
+                "~/Library/LaunchAgents so the lake is not updated twice."
             ).format(names=", ".join(legacy))
         )
 
@@ -438,8 +489,8 @@ def schedule_install(
     yes: bool,
 ):
     """Install (or update) the current user's timer for this lake."""
-    from cnequity.serve.ops.catalog import OpsError
-    from cnequity.serve.ops.scheduler import settings
+    from cnequity.ops.catalog import OpsError
+    from cnequity.ops.scheduler import settings
 
     service = _service(config_path)
     cfg = service.config
@@ -504,8 +555,9 @@ def schedule_install(
     if legacy:
         click.echo(
             _(
-                "Legacy scripts/scheduler jobs are installed ({names}); remove them first "
-                "(scripts/scheduler/uninstall_scheduler.sh) or the lake is updated twice."
+                "Legacy scripts/scheduler jobs are installed ({names}); unload them first "
+                "(launchctl bootout gui/$(id -u)/<name>) and delete their plists in "
+                "~/Library/LaunchAgents, or the lake is updated twice."
             ).format(names=", ".join(legacy)),
             err=True,
         )
@@ -523,7 +575,7 @@ def schedule_install(
 @click.option("--yes", "-y", is_flag=True, help=N_("Remove without asking for confirmation."))
 def schedule_remove(config_path: str, yes: bool):
     """Stop scheduled runs for this lake and unregister its timer. Running jobs finish."""
-    from cnequity.serve.ops.catalog import OpsError
+    from cnequity.ops.catalog import OpsError
 
     service = _service(config_path)
     cfg = service.config

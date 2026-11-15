@@ -10,18 +10,23 @@ import httpx
 import polars as pl
 
 from cnequity.adapters.eastmoney.datacenter import EastMoneyDatacenterError
-from cnequity.adapters.eastmoney.fundamentals import fetch_financial_statement_items
+from cnequity.adapters.eastmoney.fundamentals import (
+    STATEMENT_TYPES,
+    fetch_financial_statement_items,
+    valid_backfill_unit,
+)
 from cnequity.adapters.eastmoney.shareholders import CHANGE_DATE, NOTICE_DATE
 from cnequity.adapters.eastmoney.valuation import fetch_valuation_metrics
 from cnequity.adapters.qmt_bridge import fetch_financial_statement_items_qmt
 from cnequity.config import Config
+from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.http_policy import SourceCoolingDown
 from cnequity.domain.symbols import is_all_a_symbol, parse_symbol
 from cnequity.orchestrator.outcomes import SourcePayloadError, SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
 from cnequity.orchestrator.source_gaps import record_source_gap
 from cnequity.progress import sweep_progress
-from cnequity.query.canonical import dedupe_lazy_by_primary_key
+from cnequity.run_scope import backfill_of, run_flags_of
 from cnequity.steps.common import instrument_metadata, load_bar_universe, load_symbols
 from cnequity.steps.http_common import run_incremental_fetched, verify_raw_archive, write_fetched
 from cnequity.storage import StagingWriter
@@ -34,27 +39,6 @@ _VALUATION_BACKFILL_START = date(2016, 1, 1)
 # Checkpoint every N symbols so a mid-sweep kill still keeps prior chunks in
 # curated (resume via ``_symbols_needing_backfill`` / float_mv fill ratio).
 _VALUATION_BACKFILL_CHUNK = 50
-_REPORT_STATEMENT_TYPES = {
-    "RPT_LICO_FN_CPD": {"income", "indicator"},
-    "RPT_DMSK_FN_BALANCE": {"balance"},
-    "RPT_DMSK_FN_INCOME": {"income"},
-    "RPT_DMSK_FN_CASHFLOW": {"cashflow"},
-}
-
-
-def _valid_financial_unit(frame: pl.DataFrame, period: str, report: str) -> bool:
-    try:
-        day = date.fromisoformat(period)
-        quarter = f"{day.year}Q{(day.month - 1) // 3 + 1}"
-        return bool(
-            not frame.is_empty()
-            and {"report_period", "statement_type", "symbol"}.issubset(frame.columns)
-            and set(frame.get_column("report_period").to_list()) == {quarter}
-            and set(frame.get_column("statement_type").to_list()) <= _REPORT_STATEMENT_TYPES[report]
-            and frame.get_column("symbol").null_count() == 0
-        )
-    except (ValueError, KeyError):
-        return False
 
 
 def _validate_valuation_history_batch(
@@ -99,7 +83,7 @@ def _validate_valuation_history_batch(
 
 @register_step("valuation_metrics", group="capital", depends_on=["instruments"])
 def step_valuation_metrics(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    if getattr(config, "_backfill", False):
+    if backfill_of(config).active:
         return _backfill_valuation_metrics(config, trade_date, run_id)
     if not config.sources.get("eastmoney", True):
         raise SourceUnavailableError("valuation_metrics: eastmoney source disabled in config")
@@ -402,7 +386,14 @@ def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id:
     from cnequity.storage.repairs.valuation_orphans import purge_valuation_orphan_symbols
 
     # Drop leftover PE/PB for names that never have bars (pre-filter backfills).
-    purge_summary = purge_valuation_orphan_symbols(config)
+    try:
+        purge_summary = purge_valuation_orphan_symbols(config)
+    except RuntimeError as exc:
+        # The purge is hygiene and the universe filter below already keeps
+        # orphans out; a blocked repair gate must not stop the backfill. The
+        # audit keeps flagging the orphans until a purge publishes.
+        logger.warning("valuation orphan purge not published: %s", exc)
+        purge_summary = {"error": str(exc)}
 
     universe = [s for s in load_symbols(config) if _is_all_a(s)]
     # Only backfill symbols that actually have price bars: a delisted name still
@@ -414,11 +405,11 @@ def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id:
         universe = [s for s in universe if s in bar_universe]
     history_end = _valuation_history_end(config, trade_date)
     history_start = max(
-        getattr(config, "_backfill_start", None) or _VALUATION_BACKFILL_START,
+        backfill_of(config).start or _VALUATION_BACKFILL_START,
         _VALUATION_BACKFILL_START,
     )
-    requested_end = getattr(config, "_backfill_end", None)
-    if getattr(config, "_valuation_fill_em_outage", False):
+    requested_end = backfill_of(config).end
+    if run_flags_of(config).valuation_fill_em_outage:
         start, end = _em_outage_window(config, trade_date, history_start, requested_end)
         return _fill_em_outage_from_datacenter(config, run_id, universe, start, end, purge_summary)
     if requested_end is not None:
@@ -450,7 +441,7 @@ def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id:
         }
 
     from cnequity.domain.valuation import reconstruct_total_mv
-    from cnequity.storage.repairs.valuation_basis import load_share_counts
+    from cnequity.query.share_counts import load_share_counts
 
     # Year-end share counts miss intra-year changes; the lake's own share
     # history gives the count effective on each session where it has one.
@@ -617,6 +608,50 @@ def _is_all_a(symbol: str) -> bool:
     return is_all_a_symbol(info.code, info.exchange)
 
 
+def _resume_scope(dataset: str, symbols: list[str] | None = None) -> str:
+    """Identity a published backfill unit must match to be skipped by a rerun.
+
+    The schema version retires every unit fetched under an older contract, and
+    the symbol scope keeps a scoped repair from standing in for the market.
+    """
+    from cnequity.domain.schemas import data_version_for
+
+    scope = "symbols=" + ",".join(sorted(symbols)) if symbols else "market"
+    return f"{data_version_for(dataset)}:{scope}"
+
+
+def _reusable_units(config: Config, dataset: str, resume_scope: str) -> set[str]:
+    """Units a recent backfill already published; none under ``--refetch``."""
+    if backfill_of(config).refetch:
+        return set()
+    return StateStore(config.meta_root).published_units(dataset, resume_scope)
+
+
+def _quarter_of(period: str) -> str:
+    return f"{period[:4]}Q{(int(period[5:7]) - 1) // 3 + 1}"
+
+
+def _lake_statement_types(config: Config, quarters: set[str]) -> dict[str, set[str]]:
+    """Statement types the lake already holds for *quarters*."""
+    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+
+    root = config.curated_root / "financial_statement_items"
+    if not quarters or not dataset_has_parquet(root):
+        return {}
+    frame = (
+        scan_parquet_root(root, dataset="financial_statement_items", meta_root=config.meta_root)
+        .filter(pl.col("report_period").is_in(sorted(quarters)))
+        .select("report_period", "statement_type")
+        .unique()
+        .collect()
+    )
+    types: dict[str, set[str]] = {}
+    for period, statement_type in frame.iter_rows():
+        if period is not None and statement_type is not None:
+            types.setdefault(str(period), set()).add(str(statement_type))
+    return types
+
+
 def _expected_financial_periods(config: Config, trade_date: date) -> set[str]:
     from cnequity.adapters.eastmoney.fundamentals import _report_period_dates
 
@@ -624,8 +659,8 @@ def _expected_financial_periods(config: Config, trade_date: date) -> set[str]:
         f"{period[:4]}Q{(int(period[5:7]) - 1) // 3 + 1}"
         for period in _report_period_dates(
             trade_date,
-            start=getattr(config, "_backfill_start", None),
-            end=getattr(config, "_backfill_end", None),
+            start=backfill_of(config).start,
+            end=backfill_of(config).end,
         )
     }
 
@@ -677,7 +712,7 @@ def step_financial_statement_items(
     # Quarterly data: daily runs pick up same-day announcements; backfill walks
     # every report period from 2001 (CLI --start/--end clips the walk;
     # NOTICE_DATE incremental cannot reach history).
-    backfill = getattr(config, "_backfill", False)
+    backfill = backfill_of(config).active
     if not config.sources.get("eastmoney", True):
         disabled = SourceUnavailableError(
             "financial_statement_items: eastmoney source disabled in config"
@@ -689,9 +724,9 @@ def step_financial_statement_items(
     archive_scope = f"{'backfill' if backfill else 'daily'}:{trade_date.isoformat()}"
     qmt_metrics: dict = {}
     if qmt_enabled and not config.tdx_allow_mock:
-        symbols = getattr(config, "_backfill_symbols", None) or load_symbols(config)
+        symbols = backfill_of(config).symbol_list() or load_symbols(config)
         qmt_start = HISTORY_START if backfill else trade_date - timedelta(days=DAILY_LOOKBACK_DAYS)
-        qmt_end = getattr(config, "_backfill_end", None) or trade_date
+        qmt_end = backfill_of(config).end or trade_date
         try:
             df = fetch_financial_statement_items_qmt(
                 symbols,
@@ -740,13 +775,25 @@ def step_financial_statement_items(
                 continue
             try:
                 recovered = pl.read_parquet(path)
-                if _valid_financial_unit(recovered, period, report):
+                if valid_backfill_unit(recovered, period, report):
                     recoverable_units.add(unit)
                     break
             except (OSError, pl.exceptions.PolarsError):
                 continue
+            except ValueError:
+                # A report recorded by an older version and since dropped:
+                # refetch rather than abort the retry.
+                break
     failures: list[tuple[str, str]] = []
     unit_stage_used = bool(backfill and recoverable_units)
+    # Units a recent run already published (an interrupted backfill's staging
+    # is compacted by the next one) are skipped too; their rows are in the lake.
+    resume_scope = _resume_scope("financial_statement_items", backfill_of(config).symbol_list())
+    published_units = (
+        _reusable_units(config, "financial_statement_items", resume_scope) - recoverable_units
+        if backfill
+        else set()
+    )
 
     def _stage_unit(unit: str, scope: str, rows: list[dict]) -> None:
         nonlocal unit_stage_used
@@ -758,7 +805,7 @@ def step_financial_statement_items(
             subset=["symbol", "report_period", "statement_type", "item_code", "announce_date"],
             keep="last",
         )
-        if not _valid_financial_unit(frame, period, report):
+        if not valid_backfill_unit(frame, period, report):
             raise RuntimeError(f"financial_statement_items: invalid report unit {unit}")
         evidence = (
             verify_raw_archive(
@@ -780,7 +827,9 @@ def step_financial_statement_items(
             batch_id=f"{unit_prefix}{period}-{report}-{uuid.uuid4().hex}",
             raw_archive_evidence=evidence,
         )
-        state.mark_staged_units("financial_statement_items", run_id, [unit])
+        state.mark_staged_units(
+            "financial_statement_items", run_id, [unit], resume_scope=resume_scope
+        )
 
     if backfill:
         df = fetch_financial_statement_items(
@@ -789,7 +838,7 @@ def step_financial_statement_items(
             config=config,
             run_id=run_id,
             on_unit=_stage_unit,
-            skip_units=recoverable_units,
+            skip_units=recoverable_units | published_units,
             failures=failures,
         )
         if failures:
@@ -821,7 +870,7 @@ def step_financial_statement_items(
     # delisted names do not file in all 36 periods, so a correct repair came
     # back `warning` with `missing_statement_periods: 36`, and that warning
     # then had compact skip the dataset and strand all 3,120 repaired rows.
-    scoped = bool(getattr(config, "_backfill_symbols", None))
+    scoped = bool(backfill_of(config).symbol_list())
     if backfill and not scoped:
         expected = _expected_financial_periods(config, trade_date)
         observed = (
@@ -829,21 +878,32 @@ def step_financial_statement_items(
             if not df.is_empty() and "report_period" in df.columns
             else set()
         )
-        missing_periods = expected - observed
+        present_by_period: dict[str, set[str]] = {}
         if not df.is_empty() and {"report_period", "statement_type"}.issubset(df.columns):
             by_period = df.group_by("report_period").agg(
                 pl.col("statement_type").drop_nulls().unique().alias("statement_types")
             )
             for row in by_period.iter_rows(named=True):
-                period = row.get("report_period")
+                present_by_period[str(row.get("report_period"))] = set(
+                    row.get("statement_types") or []
+                )
+        # A skipped unit's rows were published by an earlier run, so judge its
+        # period by what the lake holds rather than by this run's staging.
+        skipped_quarters = {
+            _quarter_of(unit.split("|", 1)[0]) for unit in published_units
+        } & expected
+        for period, types in _lake_statement_types(config, skipped_quarters).items():
+            present_by_period.setdefault(period, set()).update(types)
+            observed.add(period)
+        missing_periods = expected - observed
+        if present_by_period:
+            for period, present in present_by_period.items():
                 if period not in observed:
                     continue
-                present = set(row.get("statement_types") or [])
-                # The four statement-type families fetch_financial_statement_items
-                # actually issues requests for (adapters/eastmoney/fundamentals.py);
-                # checking only a subset let a missing income statement pass as
-                # a complete period.
-                missing = sorted({"income", "indicator", "balance", "cashflow"} - present)
+                # Every statement type the adapter's reports produce; checking
+                # only a subset let a missing income statement pass as a
+                # complete period.
+                missing = sorted(STATEMENT_TYPES - present)
                 if missing:
                     missing_statement_types[str(period)] = missing
 
@@ -1004,10 +1064,10 @@ def _run_shareholder_step(
     if source != "qmt_bridge" and not config.sources.get("eastmoney", True):
         raise SourceUnavailableError(f"{dataset}: eastmoney source disabled in config")
 
-    symbols = getattr(config, "_backfill_symbols", None) if dataset == "share_structure" else None
-    if getattr(config, "_backfill", False):
-        start = getattr(config, "_backfill_start", None) or HISTORY_START
-        end = getattr(config, "_backfill_end", None) or trade_date
+    symbols = backfill_of(config).symbol_list() if dataset == "share_structure" else None
+    if backfill_of(config).active:
+        start = backfill_of(config).start or HISTORY_START
+        end = backfill_of(config).end or trade_date
         windows = (
             # A few named securities hold tens of changes in their whole
             # history: one window, not one request per year.
@@ -1031,11 +1091,22 @@ def _run_shareholder_step(
     state = StateStore(config.meta_root)
     report = sweep_progress(logger, f"{dataset} windows", len(windows), every=1, unit="windows")
     staged = StagingWriter(config.staging_root).list_run_files(dataset, run_id)
+    # Windows a recent backfill already published are in the lake: an
+    # interrupted sweep resumes after them instead of starting over.
+    resume_scope = _resume_scope(dataset, symbols) if backfill_of(config).active else None
+    published_units = (
+        _reusable_units(config, dataset, resume_scope) if resume_scope is not None else set()
+    )
+    windows_reused = 0
     for index, (win_start, win_end) in enumerate(windows, start=1):
         unit = f"{by}:{win_start.isoformat()}:{win_end.isoformat()}"
         if symbols:
             # A targeted window is not evidence about the whole market's.
             unit += ":symbols=" + ",".join(sorted(symbols))
+        if unit in published_units:
+            windows_reused += 1
+            report(index)
+            continue
         if stopped:
             failures.append((unit, "earlier shareholder window failed"))
             report(index)
@@ -1068,7 +1139,7 @@ def _run_shareholder_step(
                 ):
                     rows_read += recovered.height
                     rows_written += recovered.height
-                    state.mark_staged_units(dataset, run_id, [unit])
+                    state.mark_staged_units(dataset, run_id, [unit], resume_scope=resume_scope)
                     report(index)
                     continue
             except (OSError, pl.exceptions.PolarsError):
@@ -1076,9 +1147,11 @@ def _run_shareholder_step(
         if source == "qmt_bridge":
             part = fetch_fn(win_start, win_end, by=by, config=config)
             incomplete = False
+            capture = None
             report(index)
         else:
-            source = "eastmoney_backfill" if getattr(config, "_backfill", False) else "eastmoney"
+            source = "eastmoney_backfill" if backfill_of(config).active else "eastmoney"
+            capture = None
             if config.should_archive_raw(dataset):
                 from cnequity.adapters.eastmoney.shareholders import ShareholderCapture
                 from cnequity.storage.raw_archive import begin_capture
@@ -1115,7 +1188,7 @@ def _run_shareholder_step(
         if part.is_empty():
             if not incomplete:
                 state.clear_missing_units(dataset, [unit])
-            if not incomplete and getattr(config, "_backfill", False):
+            if not incomplete and backfill_of(config).active:
                 empty_windows.append((win_start, win_end))
             continue
         chunk = write_fetched(
@@ -1146,13 +1219,15 @@ def _run_shareholder_step(
             raw_archive_exempt=(source == "qmt_bridge"),
         )
         if not incomplete:
-            state.mark_staged_units(dataset, run_id, [unit])
+            state.mark_staged_units(dataset, run_id, [unit], resume_scope=resume_scope)
         rows_read += int(chunk.get("rows_read", 0))
         rows_written += int(chunk.get("rows_written", 0))
 
     if failures:
         state.record_missing_units(dataset, failures)
     result: dict = {"rows_read": rows_read, "rows_written": rows_written, "windows": len(windows)}
+    if windows_reused:
+        result["windows_reused"] = windows_reused
     findings: list[dict] = []
     if failures:
         result["status"] = "degraded"
@@ -1218,7 +1293,7 @@ def step_shareholder_counts(config: Config, trade_date: date, run_id: str, conte
         from cnequity.adapters.qmt_bridge import fetch_shareholder_counts_qmt
         from cnequity.steps.common import load_symbols
 
-        symbols = getattr(config, "_backfill_symbols", None) or load_symbols(config)
+        symbols = backfill_of(config).symbol_list() or load_symbols(config)
 
         def fetch_qmt(start: date, end: date, *, by: str, config: Config):
             return fetch_shareholder_counts_qmt(symbols, start, end, by=by, config=config)
@@ -1274,7 +1349,7 @@ def _borrowable_announce_dates(
     single date. ``income`` is preferred because it is the statement with full
     coverage over the gap years; ``indicator`` fills in behind it.
     """
-    from cnequity.query.canonical import dedupe_lazy_by_primary_key
+    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
     from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
     root = config.curated_root / "financial_statement_items"
@@ -1565,7 +1640,7 @@ def _tdx_fin_revenue_rows(
     revenue; everyone else is left without one rather than understated.
     """
     from cnequity.adapters.tdx_fin.packages import operating_income, previous_period
-    from cnequity.query.canonical import dedupe_lazy_by_primary_key
+    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
     from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
     from cnequity.steps.fsi_peer import _cached_package
 

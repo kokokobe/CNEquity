@@ -7,10 +7,11 @@ have landed, landed. Different failures, so different commands.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import sys
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 
 import click
@@ -24,17 +25,22 @@ from cnequity.cli._shared import (
     comma_option,
     comma_values,
     config_option,
+    emit_json,
     ingest_scope_label,
     parse_date_option,
     resolve_config_path,
 )
 from cnequity.cli.backfill_cmds import _require_known_dataset, _run_backfill
 from cnequity.domain.market_profile import BSE_FIRST_SESSION
-from cnequity.domain.market_time import is_session_final, shanghai_today
+from cnequity.domain.market_time import shanghai_today
+from cnequity.domain.universe_profiles import PROFILE_REGISTRY, profile_for_legacy_universe
 from cnequity.i18n import N_, _, localize
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.quality.audit import run_audit
+from cnequity.quality.gate import audit_verdict, is_core
+from cnequity.query.calendar import last_trading_day
 from cnequity.storage.atomic import write_json_atomic
+from cnequity.storage.locator import logical_root
 
 
 def _gate_groups(raw: str | None) -> set[str] | None:
@@ -88,7 +94,7 @@ def _gates_on_dataset(
     out of its groups on purpose (``steps_remove``, ``enabled = false``) is the
     one exception: the operator has said this host does not fetch it.
     """
-    if core_only and not _is_core(dataset):
+    if core_only and not is_core(dataset):
         return False
     if wanted_groups is None:
         return True
@@ -101,13 +107,6 @@ def _gates_on_dataset(
     if not owners:
         return True
     return any(group in wanted_groups or group == "(unscheduled)" for group in owners)
-
-
-def _is_core(dataset: str) -> bool:
-    """A core dataset, or a name the registry does not know (judged as before)."""
-    from cnequity.domain.datasets import DATASETS, core_dataset_names
-
-    return dataset not in DATASETS or dataset in core_dataset_names()
 
 
 def _scope_exit_code(
@@ -377,11 +376,18 @@ def _tip_scope(cfg, catalog: pl.DataFrame, dataset: str = "daily_bars") -> dict 
     ),
 )
 @click.option(
+    "--universe-profile",
+    type=click.Choice(sorted(PROFILE_REGISTRY)),
+    default=None,
+    help=N_(
+        "Universe profile whose historical validity --full checks (see `cne profile list`); default legacy_all_a."
+    ),
+)
+@click.option(
     "--research-universe",
     type=click.Choice(["all_a", "all_a_sh_sz"]),
-    default="all_a",
-    show_default=True,
-    help=N_("Historical research universe checked by --full."),
+    default=None,
+    hidden=True,
 )
 def audit(
     config_path: str,
@@ -389,14 +395,15 @@ def audit(
     full: bool,
     research_start: str | None,
     research_end: str | None,
-    research_universe: str,
+    universe_profile: str | None,
+    research_universe: str | None,
     quality_only: bool = False,
 ):
     """Run the quality audit; add --full for a health snapshot of the whole lake as it is now.
 
     \b
     A bare `cne run daily` already audits once after all schedule groups (with `--core-only`, as the last step of the `finalize` wave),
-    so running it here re-audits data that has already been audited; the repository's health_notify.sh does not go through `run daily` and audits once itself.
+    so running it here re-audits data that has already been audited.
     What is not scheduled is `--full`: it judges the state of the lake right now rather than what one run wrote,
     and it is what the health check and the dashboard read.
 
@@ -411,6 +418,22 @@ def audit(
         raise click.ClickException(_("--research-start needs --full"))
     if research_end and not research_start:
         raise click.ClickException(_("--research-end needs --research-start"))
+    if research_universe is not None:
+        legacy_profile = profile_for_legacy_universe(research_universe).name
+        if universe_profile is not None and universe_profile != legacy_profile:
+            raise click.ClickException(
+                _("--research-universe {old} conflicts with --universe-profile {new}").format(
+                    old=research_universe, new=universe_profile
+                )
+            )
+        click.echo(
+            _("--research-universe is deprecated; use --universe-profile {name}").format(
+                name=legacy_profile
+            ),
+            err=True,
+        )
+        universe_profile = legacy_profile
+    research_profile = universe_profile or profile_for_legacy_universe("all_a").name
 
     if full:
         from cnequity.quality.audit import lake_health
@@ -424,7 +447,7 @@ def audit(
             shanghai_today(),
             research_start=start_date,
             research_end=end_date,
-            research_universe=research_universe,
+            research_profile=research_profile,
         )
         sev = health["findings_by_severity"]
         click.echo(
@@ -490,11 +513,8 @@ def audit(
             )
         else:
             research_state = "READY" if validity["universe_ready"] else "BLOCKED"
-            universe_label = (
-                "all-A"
-                if validity.get("universe", research_universe) == "all_a"
-                else validity.get("universe", research_universe)
-            )
+            universe = validity.get("universe", PROFILE_REGISTRY[research_profile].legacy_universe)
+            universe_label = "all-A" if universe == "all_a" else universe
             click.echo(
                 _("  History {universe_label} {start}..{end}: {research_state}").format(
                     universe_label=universe_label,
@@ -562,7 +582,8 @@ def audit(
             click.echo(_("HEALTHY (operationally; BLOCKED for research)"))
         else:
             click.echo("HEALTHY")
-        failed = bool(sev.get("error", 0)) if quality_only else not health["healthy"]
+        quality_failed = not audit_verdict(health["error_findings"]).passed
+        failed = quality_failed if quality_only else not health["healthy"]
         if quality_only:
             click.echo(
                 "Quality gate: FAILED"
@@ -580,7 +601,8 @@ def audit(
     severities: dict = {"related_run_ids": list(dict.fromkeys(run_id))} if run_id else {}
     n = run_audit(cfg, rid, shanghai_today(), severities)
     by_severity = severities.get("audit_by_severity", {})
-    errors = int(by_severity.get("error", 0))
+    verdict = audit_verdict(severities.get("audit_error_findings", []))
+    errors = len(verdict.errors)
     warnings = int(by_severity.get("warning", 0))
     click.echo(
         _("Audit finished: wrote {n} findings ({errors} error, {warnings} warning)").format(
@@ -616,21 +638,9 @@ def audit(
     # the daily health check had to shell out and re-read the findings file to
     # learn what the command already knew.
     if errors:
-        for finding in severities.get("audit_error_findings", []):
+        for finding in verdict.errors:
             click.echo(f"  [error] {finding.get('dataset', ''):22} {finding.get('message', '')}")
         raise SystemExit(1)
-
-
-def _last_trading_day(cfg, today: date) -> date:
-
-    from cnequity.steps.common import is_trading_day
-
-    d = today if is_session_final(today) else today - timedelta(days=1)
-    for _day in range(15):
-        if is_trading_day(cfg, d):
-            return d
-        d -= timedelta(days=1)
-    return today
 
 
 _GAP_LABELS = {
@@ -653,8 +663,7 @@ def _datasets_with_data(cfg) -> list[str]:
 
     out = []
     for name, spec in DATASETS.items():
-        root = cfg.derived_root if spec.layer == "derived" else cfg.curated_root
-        if dataset_has_parquet(root / name):
+        if dataset_has_parquet(logical_root(cfg, spec)):
             out.append(name)
     return sorted(out)
 
@@ -666,7 +675,7 @@ def _verify_bars(cfg, start: str | None, end: str | None) -> None:
     if not start:
         raise click.UsageError(_("--bars needs --start"))
     start_date = parse_date_option(start, "--start")
-    end_date = parse_date_option(end, "--end") or _last_trading_day(cfg, shanghai_today())
+    end_date = parse_date_option(end, "--end") or last_trading_day(cfg, shanghai_today())
     if start_date > end_date:
         raise click.ClickException(_("--start must be on or before --end"))
     result = daily_bar_coverage(cfg, start_date, end_date)
@@ -901,7 +910,7 @@ def verify(
         _verify_runs(cfg, days, as_of, enforce)
         return
 
-    anchor = _last_trading_day(cfg, shanghai_today())
+    anchor = last_trading_day(cfg, shanghai_today())
     names = comma_values(only, "--dataset")
     if names:
         # `verify_lake` warns and skips an unknown name, which is right for a
@@ -1112,6 +1121,14 @@ def verify(
         "With --datasets --gate: only core datasets can fail the gate; the rest are still listed. `cne check` uses this."
     ),
 )
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help=N_(
+        "With --datasets: print the table as JSON on stdout (freshness in lower case); the checks that follow print to stderr. Exit codes are unchanged."
+    ),
+)
 def status(
     config_path: str,
     run_selector: str | None,
@@ -1122,6 +1139,7 @@ def status(
     scope: bool,
     gate: bool,
     core_only: bool = False,
+    as_json: bool = False,
 ):
     """Show the latest run's status; add --datasets for per-dataset freshness.
 
@@ -1140,313 +1158,309 @@ def status(
         raise click.UsageError(_("--groups only works with --datasets"))
     if not scope and not show_datasets:
         raise click.UsageError(_("--no-scope only works with --datasets"))
+    if as_json and not show_datasets:
+        raise click.UsageError(
+            _("--json only works with --datasets; without it the run summary is already JSON")
+        )
 
     if show_datasets:
-        import polars as pl_mod
+        with contextlib.ExitStack() as quiet_stdout:
+            import polars as pl_mod
 
-        from cnequity.domain.datasets import (
-            DATASETS,
-            empty_freshness_label,
-            freshness_state,
-            is_dataset_enabled,
-        )
-        from cnequity.query.reader import list_datasets
+            from cnequity.domain.datasets import is_dataset_enabled
+            from cnequity.orchestrator.run_window import current_anchor
+            from cnequity.quality.freshness import dataset_freshness
+            from cnequity.query.reader import list_datasets
 
-        anchor = _last_trading_day(cfg, shanghai_today())
-        df = list_datasets(config=cfg)
-        lake_profile = getattr(cfg, "lake_profile", None)
+            anchor = current_anchor(cfg)
+            df = list_datasets(config=cfg)
+            lake_profile = getattr(cfg, "lake_profile", None)
 
-        def _freshness(row: dict) -> str:
-            if lake_profile == "sample":
-                return "sample" if row["has_data"] else "n/a"
-            if lake_profile == "demo" and not row["has_data"]:
-                return "n/a"
-            if not row["has_data"]:
-                # "empty" alone cannot say whether the dataset is waiting
-                # for its first run or for a source that no longer exists.
-                return empty_freshness_label(row["dataset"])
-            if not is_dataset_enabled(row["dataset"], cfg):
-                return "n/a"
-            # Datasets keyed by report_period (no daily watermark) are not
-            # judged on a daily cadence.
-            if not row["watermarked"]:
-                return "n/a"
-            mark = row["watermark"] or row["coverage_end"]
-            # A source the exchanges retired has nothing further to publish, so
-            # it is not stale — but calling a watermark from 2024 "fresh" reads
-            # as current data. Name it for what it is.
-            spec = DATASETS.get(row["dataset"])
-            retired = getattr(spec, "source_retired_date", None) if spec else None
-            if retired is not None and mark is not None and mark >= retired:
-                return "retired"
-            # Per-dataset tolerance (T+1, quarterly …) — inherent lag is not STALE.
-            state = freshness_state(row["dataset"], mark, anchor, cfg)
-            return {"stale": "STALE", "removed": "removed"}.get(state, state)
+            def _freshness(row: dict) -> str:
+                # Upper-case so a lagging dataset stands out in the terminal table.
+                label = dataset_freshness(cfg, row, anchor)
+                return "STALE" if label == "stale" else label
 
-        df = df.with_columns(
-            pl_mod.Series("freshness", [_freshness(r) for r in df.iter_rows(named=True)])
-        )
-        click.echo(_("Last trading day: {value}").format(value=anchor.isoformat()))
-        # This flag is the freshness probe the runbooks reach for, but
-        # `list_datasets` has grown to twenty columns — contract fingerprints,
-        # revision ids, PIT storage lists — and forcing all of them into a
-        # terminal shredded every value into unreadable vertical slivers. Show
-        # the three things the flag promises; `--all-columns` still prints the
-        # whole inventory. Intersected with what is actually there, because the
-        # frame is narrower in tests and on older lakes.
-        freshness_columns = [
-            "dataset",
-            "layer",
-            "freshness",
-            "has_data",
-            "coverage_start",
-            "coverage_end",
-            "watermark",
-        ]
-        view = df if all_columns else df.select([c for c in freshness_columns if c in df.columns])
-        hidden: list[str] = []
-        if hide_empty:
-            # A first lake holds a handful of the registered datasets; forty
-            # rows of "empty" read as a broken install rather than as groups
-            # nobody has run yet. They are not judged here, so fold them.
-            listed = pl_mod.col("has_data") | (pl_mod.col("freshness") == "STALE")
-            hidden = view.filter(~listed)["dataset"].to_list()
-            view = view.filter(listed)
-        # Piped output has no terminal to measure, and polars then wraps at 100
-        # columns, splitting long dataset names mid-word.
-        width = max(shutil.get_terminal_size((120, 24)).columns, 112)
-        with pl_mod.Config(
-            tbl_rows=-1,
-            tbl_cols=-1,
-            fmt_str_lengths=32,
-            **({} if all_columns else {"tbl_width_chars": width}),
-        ):
-            click.echo(view)
-        if hidden:
-            click.echo(
-                _(
-                    "{value} more datasets have no data yet: their schedule groups are not enabled or have not run, which does not affect the conclusion here. Full list: cne status --datasets"
-                ).format(value=len(hidden))
+            df = df.with_columns(
+                pl_mod.Series("freshness", [_freshness(r) for r in df.iter_rows(named=True)])
             )
-        if lake_profile == "sample":
-            click.echo(
-                _(
-                    "\nSample lake: these are synthetic source=mock rows whose dates do not count toward the freshness gate; it only verifies the install, Parquet writes and the query path."
-                )
+            if not as_json:
+                click.echo(_("Last trading day: {value}").format(value=anchor.isoformat()))
+            # This flag is the freshness probe the runbooks reach for, but
+            # `list_datasets` has grown to twenty columns — contract fingerprints,
+            # revision ids, PIT storage lists — and forcing all of them into a
+            # terminal shredded every value into unreadable vertical slivers. Show
+            # the three things the flag promises; `--all-columns` still prints the
+            # whole inventory. Intersected with what is actually there, because the
+            # frame is narrower in tests and on older lakes.
+            freshness_columns = [
+                "dataset",
+                "layer",
+                "freshness",
+                "has_data",
+                "coverage_start",
+                "coverage_end",
+                "watermark",
+            ]
+            view = (
+                df if all_columns else df.select([c for c in freshness_columns if c in df.columns])
             )
-        wanted_groups = _gate_groups(gate_groups)
-        scopes = [
-            report
-            for dataset in (INSTRUMENT_SCOPED_DATASETS if scope else ())
-            if (report := _tip_scope(cfg, df, dataset)) is not None
-        ]
-        if scope:
-            from cnequity.quality.derivative_checks import (
-                DERIVATIVE_BAR_CONTRACTS,
-                derivative_tip_scope,
-            )
-
-            scopes.extend(
-                report
-                for dataset in DERIVATIVE_BAR_CONTRACTS
-                if (report := derivative_tip_scope(cfg, dataset)) is not None
-            )
-        gating_scopes = [
-            report
-            for report in scopes
-            if _gates_on_dataset(cfg, report["dataset"], wanted_groups, core_only=core_only)
-        ]
-        scope_incomplete = any(r["state"] == "incomplete" for r in gating_scopes)
-        scope_unverified = any(r["state"] == "unverified" for r in gating_scopes)
-        default_heading = _("Ingest cross-section ({value})").format(
-            value=ingest_scope_label(cfg.ingest_universe)
-        )
-        for report in scopes:
-            dataset = report["dataset"]
-            scope_heading = (
-                localize(report["heading"]) if report.get("heading") else default_heading
-            )
-            if report.get("missing_exchanges"):
-                click.echo(
-                    _("{dataset} is missing whole exchanges: {value}").format(
-                        dataset=dataset, value=", ".join(report["missing_exchanges"])
-                    ),
-                    err=True,
+            hidden: list[str] = []
+            if hide_empty:
+                # A first lake holds a handful of the registered datasets; forty
+                # rows of "empty" read as a broken install rather than as groups
+                # nobody has run yet. They are not judged here, so fold them.
+                listed = pl_mod.col("has_data") | (pl_mod.col("freshness") == "STALE")
+                hidden = view.filter(~listed)["dataset"].to_list()
+                view = view.filter(listed)
+            if as_json:
+                rows = view.to_dicts()
+                for row in rows:
+                    row["freshness"] = str(row["freshness"]).lower()
+                emit_json(
+                    {"last_trading_day": anchor.isoformat(), "datasets": rows, "folded": hidden},
+                    indent=2,
+                    default=str,
+                    ensure_ascii=False,
                 )
-            if report.get("owed_dates"):
-                click.echo(
-                    _("{dataset} sessions still owed: {owed} (e.g. {value})").format(
-                        dataset=dataset,
-                        owed=report["owed"],
-                        value=", ".join(report["owed_dates"][:5]),
-                    ),
-                    err=True,
-                )
-                if _gates_on_dataset(cfg, dataset, wanted_groups, core_only=core_only):
-                    scope_incomplete = True
-            if all_columns and report.get("coverage"):
-                click.echo(pl_mod.DataFrame(report["coverage"]))
-            if report["state"] == "complete":
-                owed_note = (
-                    _(", plus {owed} symbols already in the ledger to fill").format(
-                        owed=report["owed"]
-                    )
-                    if report.get("owed")
-                    else ""
-                )
-                if report.get("unverifiable_exchanges"):
-                    # A limitation of the route, stated beside the result; it does
-                    # not fail the gate (the data on it is not shown to be short).
-                    owed_note += _(
-                        "; limitation, not counted: {exchanges} — vendor route with no rows on "
-                        "days without trades, so it cannot be proven "
-                        '(an official route, [futures].dce_route = "official", can be)'
-                    ).format(exchanges=_(", ").join(report["unverifiable_exchanges"]))
-                click.echo(
-                    _(
-                        "\n{scope_heading}: OK: {dataset} {date} coverage evidence {covered}/{expected} ({ratio:.1%}){owed_note}"
-                    ).format(
-                        scope_heading=scope_heading,
-                        dataset=dataset,
-                        date=report["date"],
-                        covered=report["covered"],
-                        expected=report["expected"],
-                        ratio=report["ratio"],
-                        owed_note=owed_note,
-                    )
-                )
-            elif report["state"] == "incomplete":
-                sample = ", ".join(report["missing"][:5])
-                click.echo(
-                    _(
-                        "\n{scope_heading}: INCOMPLETE: on {date}, {count} {noun} of {dataset} "
-                        "have no data, no suspension evidence and no ledger entry (coverage "
-                        "{covered}/{expected}, {ratio:.1%}; e.g. {sample}). A fresh date does not "
-                        "mean symbol coverage is complete."
-                    ).format(
-                        scope_heading=scope_heading,
-                        date=report["date"],
-                        count=len(report["missing"]),
-                        noun=_(report.get("noun") or N_("active symbols")),
-                        dataset=dataset,
-                        covered=report["covered"],
-                        expected=report["expected"],
-                        ratio=report["ratio"],
-                        sample=sample,
-                    ),
-                    err=True,
-                )
+                # What follows is for a person; keep stdout one JSON document.
+                quiet_stdout.enter_context(contextlib.redirect_stdout(sys.stderr))
             else:
+                # Piped output has no terminal to measure, and polars then wraps at 100
+                # columns, splitting long dataset names mid-word.
+                width = max(shutil.get_terminal_size((120, 24)).columns, 112)
+                with pl_mod.Config(
+                    tbl_rows=-1,
+                    tbl_cols=-1,
+                    fmt_str_lengths=32,
+                    **({} if all_columns else {"tbl_width_chars": width}),
+                ):
+                    click.echo(view)
+            if hidden:
                 click.echo(
                     _(
-                        '\n{scope_heading}: UNVERIFIED: {message}. This means "cannot be proven", not "proven incomplete"; a fresh date still does not mean symbol coverage is complete.'
-                    ).format(scope_heading=scope_heading, message=report["message"]),
-                    err=True,
+                        "{value} more datasets have no data yet: their schedule groups are not enabled or have not run, which does not affect the conclusion here. Full list: cne status --datasets"
+                    ).format(value=len(hidden))
                 )
-        if scope and is_dataset_enabled("option_greeks", cfg):
-            from cnequity.derive.option_greeks import stale_sessions
+            if lake_profile == "sample":
+                click.echo(
+                    _(
+                        "\nSample lake: these are synthetic source=mock rows whose dates do not count toward the freshness gate; it only verifies the install, Parquet writes and the query path."
+                    )
+                )
+            wanted_groups = _gate_groups(gate_groups)
+            scopes = [
+                report
+                for dataset in (INSTRUMENT_SCOPED_DATASETS if scope else ())
+                if (report := _tip_scope(cfg, df, dataset)) is not None
+            ]
+            if scope:
+                from cnequity.quality.derivative_checks import (
+                    DERIVATIVE_BAR_CONTRACTS,
+                    derivative_tip_scope,
+                )
 
-            stale_greeks = stale_sessions(cfg)
-            if stale_greeks:
-                click.echo(
-                    _(
-                        "option_greeks: {value} sessions lack results or have changed dependencies; run cne derive option_greeks"
-                    ).format(value=len(stale_greeks)),
-                    err=True,
+                scopes.extend(
+                    report
+                    for dataset in DERIVATIVE_BAR_CONTRACTS
+                    if (report := derivative_tip_scope(cfg, dataset)) is not None
                 )
-                if _gates_on_dataset(cfg, "option_greeks", wanted_groups, core_only=core_only):
-                    scope_incomplete = True
-        incomplete_init = Manifest(cfg.manifest_path).latest_incomplete_init_run(
-            discharged_by_later_runs=True
-        )
-        if incomplete_init is not None:
-            click.echo(
-                _(
-                    '\nInit has not finished: run {run_id} is currently {status}. "fresh" above only means the dates of existing data are fresh, not that whole-market coverage is complete; running `cne init` continues from this run.'
-                ).format(run_id=incomplete_init["run_id"], status=incomplete_init["status"]),
-                err=True,
+            gating_scopes = [
+                report
+                for report in scopes
+                if _gates_on_dataset(cfg, report["dataset"], wanted_groups, core_only=core_only)
+            ]
+            scope_incomplete = any(r["state"] == "incomplete" for r in gating_scopes)
+            scope_unverified = any(r["state"] == "unverified" for r in gating_scopes)
+            default_heading = _("Ingest cross-section ({value})").format(
+                value=ingest_scope_label(cfg.ingest_universe)
             )
-        # A tolerated gap is invisible in freshness: the watermark moved over
-        # the hole, so the dataset reads FRESH while still owing keys. The
-        # ledger is the only place that knows, and nobody reads a json file
-        # they were not told about.
-        _report_outstanding_keys(cfg, df["dataset"].to_list())
-        stale_rows = df.filter(pl_mod.col("freshness") == "STALE")
-        if core_only:
-            reported = sorted(
-                name for name in stale_rows["dataset"].to_list() if not _is_core(name)
-            )
-            if reported:
-                click.echo(
-                    _("\nStale but not core, so not gating: {value}").format(
-                        value=", ".join(reported)
+            for report in scopes:
+                dataset = report["dataset"]
+                scope_heading = (
+                    localize(report["heading"]) if report.get("heading") else default_heading
+                )
+                if report.get("missing_exchanges"):
+                    click.echo(
+                        _("{dataset} is missing whole exchanges: {value}").format(
+                            dataset=dataset, value=", ".join(report["missing_exchanges"])
+                        ),
+                        err=True,
                     )
-                )
-            stale_rows = stale_rows.filter(~pl_mod.col("dataset").is_in(reported))
-        stale = stale_rows.height
-        if stale:
-            click.echo(
-                _(
-                    "\n{stale} datasets are STALE; look into the related runs with `cne status` / `cne run retry`."
-                ).format(stale=stale)
-            )
-            # Which schedule group each one belongs to. A lake where every
-            # stale dataset sits in groups this host never runs is a schedule
-            # gap, not a broken pipeline, and the flat count cannot tell those
-            # apart — it reads as a total outage either way.
-            by_group = stale_datasets_by_group(cfg, stale_rows["dataset"].to_list())
-            if by_group:
-                summary = ", ".join(
-                    f"{group} {len(names)}" for group, names in sorted(by_group.items())
-                )
-                click.echo(_("By schedule group: {summary}").format(summary=summary))
-                click.echo(
-                    _(
-                        "A schedule group you have not scheduled is a scheduling gap, not a failure; run it with `cne run daily --group <name>`."
+                if report.get("owed_dates"):
+                    click.echo(
+                        _("{dataset} sessions still owed: {owed} (e.g. {value})").format(
+                            dataset=dataset,
+                            owed=report["owed"],
+                            value=", ".join(report["owed_dates"][:5]),
+                        ),
+                        err=True,
                     )
-                )
-            # ...and until this flag existed, the gate said exactly that and then
-            # failed anyway. A host scheduling `core` alone has twenty-odd
-            # datasets no job ever fetches, so the freshness gate failed every
-            # single day — 21 to 25 stale on 2026-09-12/13/14 — and the daily
-            # "数据异常" notification became something to dismiss. Three real
-            # `UNHEALTHY` days sat inside that noise unread.
-            wanted = wanted_groups
-            if wanted is not None:
-                # Exempt only what a *known* group other than mine owns. A
-                # dataset nothing schedules — `(unscheduled)`, or a config with
-                # no groups at all — still fails: "I cannot tell who fetches
-                # this" is not the same claim as "another host fetches it", and
-                # reading it as one would let a malformed config silence the
-                # gate completely.
-                gating = sorted(
-                    name
-                    for group, names in by_group.items()
-                    if group in wanted or group == "(unscheduled)"
-                    for name in names
-                )
-                skipped = stale - len(gating)
-                if skipped:
+                    if _gates_on_dataset(cfg, dataset, wanted_groups, core_only=core_only):
+                        scope_incomplete = True
+                if all_columns and report.get("coverage"):
+                    click.echo(pl_mod.DataFrame(report["coverage"]))
+                if report["state"] == "complete":
+                    owed_note = (
+                        _(", plus {owed} symbols already in the ledger to fill").format(
+                            owed=report["owed"]
+                        )
+                        if report.get("owed")
+                        else ""
+                    )
+                    if report.get("unverifiable_exchanges"):
+                        # A limitation of the route, stated beside the result; it does
+                        # not fail the gate (the data on it is not shown to be short).
+                        owed_note += _(
+                            "; limitation, not counted: {exchanges} — vendor route with no rows on "
+                            "days without trades, so it cannot be proven "
+                            '(an official route, [futures].dce_route = "official", can be)'
+                        ).format(exchanges=_(", ").join(report["unverifiable_exchanges"]))
                     click.echo(
                         _(
-                            "The gate only looks at {value}: {value2} of them are stale, and {skipped} more belong to groups this machine does not run."
+                            "\n{scope_heading}: OK: {dataset} {date} coverage evidence {covered}/{expected} ({ratio:.1%}){owed_note}"
                         ).format(
-                            value=", ".join(sorted(wanted)), value2=len(gating), skipped=skipped
+                            scope_heading=scope_heading,
+                            dataset=dataset,
+                            date=report["date"],
+                            covered=report["covered"],
+                            expected=report["expected"],
+                            ratio=report["ratio"],
+                            owed_note=owed_note,
                         )
                     )
-                if gating and gate:
-                    raise SystemExit(1)
-            else:
-                if gate:
-                    raise SystemExit(1)
-        code = _scope_exit_code(
-            incomplete_init is not None,
-            scope_incomplete=scope_incomplete,
-            scope_unverified=scope_unverified,
-        )
-        if code and gate:
-            raise SystemExit(code)
-        return
+                elif report["state"] == "incomplete":
+                    sample = ", ".join(report["missing"][:5])
+                    click.echo(
+                        _(
+                            "\n{scope_heading}: INCOMPLETE: on {date}, {count} {noun} of {dataset} "
+                            "have no data, no suspension evidence and no ledger entry (coverage "
+                            "{covered}/{expected}, {ratio:.1%}; e.g. {sample}). A fresh date does not "
+                            "mean symbol coverage is complete."
+                        ).format(
+                            scope_heading=scope_heading,
+                            date=report["date"],
+                            count=len(report["missing"]),
+                            noun=_(report.get("noun") or N_("active symbols")),
+                            dataset=dataset,
+                            covered=report["covered"],
+                            expected=report["expected"],
+                            ratio=report["ratio"],
+                            sample=sample,
+                        ),
+                        err=True,
+                    )
+                else:
+                    click.echo(
+                        _(
+                            '\n{scope_heading}: UNVERIFIED: {message}. This means "cannot be proven", not "proven incomplete"; a fresh date still does not mean symbol coverage is complete.'
+                        ).format(scope_heading=scope_heading, message=report["message"]),
+                        err=True,
+                    )
+            if scope and is_dataset_enabled("option_greeks", cfg):
+                from cnequity.derive.option_greeks import stale_sessions
+
+                stale_greeks = stale_sessions(cfg)
+                if stale_greeks:
+                    click.echo(
+                        _(
+                            "option_greeks: {value} sessions lack results or have changed dependencies; run cne derive option_greeks"
+                        ).format(value=len(stale_greeks)),
+                        err=True,
+                    )
+                    if _gates_on_dataset(cfg, "option_greeks", wanted_groups, core_only=core_only):
+                        scope_incomplete = True
+            incomplete_init = Manifest(cfg.manifest_path).latest_incomplete_init_run(
+                discharged_by_later_runs=True
+            )
+            if incomplete_init is not None:
+                click.echo(
+                    _(
+                        '\nInit has not finished: run {run_id} is currently {status}. "fresh" above only means the dates of existing data are fresh, not that whole-market coverage is complete; running `cne init` continues from this run.'
+                    ).format(run_id=incomplete_init["run_id"], status=incomplete_init["status"]),
+                    err=True,
+                )
+            # A tolerated gap is invisible in freshness: the watermark moved over
+            # the hole, so the dataset reads FRESH while still owing keys. The
+            # ledger is the only place that knows, and nobody reads a json file
+            # they were not told about.
+            _report_outstanding_keys(cfg, df["dataset"].to_list())
+            stale_rows = df.filter(pl_mod.col("freshness") == "STALE")
+            if core_only:
+                reported = sorted(
+                    name for name in stale_rows["dataset"].to_list() if not is_core(name)
+                )
+                if reported:
+                    click.echo(
+                        _("\nStale but not core, so not gating: {value}").format(
+                            value=", ".join(reported)
+                        )
+                    )
+                stale_rows = stale_rows.filter(~pl_mod.col("dataset").is_in(reported))
+            stale = stale_rows.height
+            if stale:
+                click.echo(
+                    _(
+                        "\n{stale} datasets are STALE; look into the related runs with `cne status` / `cne run retry`."
+                    ).format(stale=stale)
+                )
+                # Which schedule group each one belongs to. A lake where every
+                # stale dataset sits in groups this host never runs is a schedule
+                # gap, not a broken pipeline, and the flat count cannot tell those
+                # apart — it reads as a total outage either way.
+                by_group = stale_datasets_by_group(cfg, stale_rows["dataset"].to_list())
+                if by_group:
+                    summary = ", ".join(
+                        f"{group} {len(names)}" for group, names in sorted(by_group.items())
+                    )
+                    click.echo(_("By schedule group: {summary}").format(summary=summary))
+                    click.echo(
+                        _(
+                            "A schedule group you have not scheduled is a scheduling gap, not a failure; run it with `cne run daily --group <name>`."
+                        )
+                    )
+                # ...and until this flag existed, the gate said exactly that and then
+                # failed anyway. A host scheduling `core` alone has twenty-odd
+                # datasets no job ever fetches, so the freshness gate failed every
+                # single day — 21 to 25 stale on 2026-09-12/13/14 — and the daily
+                # "数据异常" notification became something to dismiss. Three real
+                # `UNHEALTHY` days sat inside that noise unread.
+                wanted = wanted_groups
+                if wanted is not None:
+                    # Exempt only what a *known* group other than mine owns. A
+                    # dataset nothing schedules — `(unscheduled)`, or a config with
+                    # no groups at all — still fails: "I cannot tell who fetches
+                    # this" is not the same claim as "another host fetches it", and
+                    # reading it as one would let a malformed config silence the
+                    # gate completely.
+                    gating = sorted(
+                        name
+                        for group, names in by_group.items()
+                        if group in wanted or group == "(unscheduled)"
+                        for name in names
+                    )
+                    skipped = stale - len(gating)
+                    if skipped:
+                        click.echo(
+                            _(
+                                "The gate only looks at {value}: {value2} of them are stale, and {skipped} more belong to groups this machine does not run."
+                            ).format(
+                                value=", ".join(sorted(wanted)), value2=len(gating), skipped=skipped
+                            )
+                        )
+                    if gating and gate:
+                        raise SystemExit(1)
+                else:
+                    if gate:
+                        raise SystemExit(1)
+            code = _scope_exit_code(
+                incomplete_init is not None,
+                scope_incomplete=scope_incomplete,
+                scope_unverified=scope_unverified,
+            )
+            if code and gate:
+                raise SystemExit(code)
+            return
 
     manifest = Manifest(cfg.manifest_path)
     selected = run_selector
@@ -1966,10 +1980,15 @@ def check(ctx: click.Context, config_path: str, full: bool, pack_names: tuple[st
 
 
 def _check_quality(cfg, *, full: bool) -> tuple[int, str | None]:
-    """Gate on recorded audit errors; rerun the whole-lake audit only when asked."""
+    """Gate on recorded audit errors; rerun the whole-lake audit only when asked.
+
+    The verdict is ``quality.gate.audit_verdict`` on the core datasets, the
+    same rule ``cne audit`` applies to the whole lake. Errors outside the core
+    are counted in the output, not in the exit code.
+    """
     from datetime import datetime
 
-    from cnequity.quality.publication import coverage_only
+    from cnequity.quality.factor_policy import advisory_factor_findings
 
     quality_root = cfg.meta_root / "quality"
     code, note = 0, None
@@ -1979,27 +1998,23 @@ def _check_quality(cfg, *, full: bool) -> tuple[int, str | None]:
     )
     if runs:
         payload = json.loads(runs[0].read_text(encoding="utf-8"))
-        from cnequity.quality.factor_policy import advisory_factor_findings
-
         findings = advisory_factor_findings(payload.get("findings", []))
-        errors = [
-            f
-            for f in findings
-            if f.get("severity") == "error" and not coverage_only(f) and _gating_finding(f)
-        ]
+        verdict = audit_verdict(findings, core_only=True)
         warnings = sum(f.get("severity") == "warning" for f in findings)
         click.echo(
             _("  Latest run audit ({value}, {value2}): {value3} error, {warnings} warning").format(
                 value=payload.get("run_id"),
                 value2=payload.get("trade_date"),
-                value3=len(errors),
+                value3=len(verdict.errors),
                 warnings=warnings,
             )
         )
-        for finding in errors[:10]:
-            click.echo(f"    [error] {finding.get('dataset', ''):22} {finding.get('message', '')}")
-        if errors:
-            code, note = 1, _("the latest audit has {value} errors").format(value=len(errors))
+        _echo_verdict(verdict)
+        if verdict.errors:
+            code, note = (
+                1,
+                _("the latest audit has {value} errors").format(value=len(verdict.errors)),
+            )
     else:
         click.echo(_("  No run audit records yet"))
 
@@ -2008,31 +2023,29 @@ def _check_quality(cfg, *, full: bool) -> tuple[int, str | None]:
 
         click.echo(_("  Re-running the whole-lake audit (reads every historical partition)…"))
         health = lake_health(cfg, shanghai_today())
-        health_errors = _health_errors(health, coverage_only)
+        verdict = audit_verdict(_health_errors(health), core_only=True)
         click.echo(
-            _("  Whole-lake audit (just now): {value} error").format(value=len(health_errors))
+            _("  Whole-lake audit (just now): {value} error").format(value=len(verdict.errors))
         )
         label = _("whole-lake audit")
     else:
         snapshot = quality_root / "health-latest.json"
-        health_errors = []
+        verdict = audit_verdict([])
         if snapshot.exists():
             health = json.loads(snapshot.read_text(encoding="utf-8"))
             age = (datetime.now() - datetime.fromtimestamp(snapshot.stat().st_mtime)).days
-            health_errors = _health_errors(health, coverage_only)
+            verdict = audit_verdict(_health_errors(health), core_only=True)
             click.echo(
                 _(
                     "  Whole-lake audit snapshot ({value}, {age} days ago): {value2} error; add --full to re-run now"
-                ).format(value=health.get("trade_date"), age=age, value2=len(health_errors))
+                ).format(value=health.get("trade_date"), age=age, value2=len(verdict.errors))
             )
         else:
             click.echo(_("  No whole-lake audit snapshot yet; add --full to generate one now"))
         label = _("whole-lake audit snapshot")
-    health_errors = [f for f in health_errors if not f or _gating_finding(f)]
-    for finding in [f for f in health_errors if f][:10]:
-        click.echo(f"    [error] {finding.get('dataset', ''):22} {finding.get('message', '')}")
-    if health_errors:
-        found = _("{label} has {value} errors").format(label=label, value=len(health_errors))
+    _echo_verdict(verdict)
+    if verdict.errors:
+        found = _("{label} has {value} errors").format(label=label, value=len(verdict.errors))
         code, note = (
             1,
             found if note is None else _("{note}, {found}").format(note=note, found=found),
@@ -2045,23 +2058,28 @@ def _check_quality(cfg, *, full: bool) -> tuple[int, str | None]:
     return code, note
 
 
-def _gating_finding(finding: dict) -> bool:
-    """An error `cne check` counts: a core dataset's, or one about no dataset."""
-    return _is_core(str(finding.get("dataset") or ""))
+def _echo_verdict(verdict) -> None:
+    """List the errors that fail the check, and count the ones it does not judge."""
+    for finding in [f for f in verdict.errors if f.get("dataset") or f.get("message")][:10]:
+        click.echo(f"    [error] {finding.get('dataset', ''):22} {finding.get('message', '')}")
+    if verdict.outside_scope:
+        click.echo(
+            _(
+                "    {count} more errors are on datasets outside the core and do not fail the check; `cne audit` lists them"
+            ).format(count=len(verdict.outside_scope))
+        )
 
 
-def _health_errors(health: dict, coverage_only) -> list[dict]:
-    """Quality errors in a whole-lake audit, without the coverage-only ones.
+def _health_errors(health: dict) -> list[dict]:
+    """A whole-lake audit's error findings.
 
     A snapshot from before ``error_findings`` was recorded has only counts;
-    those count as errors with nothing to list.
+    each counts as an error with nothing to list.
     """
     if "error_findings" not in health:
         count = int(health.get("findings_by_severity", {}).get("error", 0))
-        return [{} for _ in range(count)]
-    from cnequity.quality.factor_policy import factor_advisory
-
-    return [f for f in health["error_findings"] if not coverage_only(f) and not factor_advisory(f)]
+        return [{"severity": "error"} for _ in range(count)]
+    return health["error_findings"]
 
 
 def _check_size(cfg) -> None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import uuid
 from collections.abc import Callable, Iterable
@@ -24,7 +23,9 @@ from cnequity.orchestrator.outcomes import (
     error_kind,
 )
 from cnequity.orchestrator.source_gaps import source_gap_dates
+from cnequity.run_scope import backfill_of
 from cnequity.storage import StagingWriter
+from cnequity.storage.instrument_catalog import load_bar_universe as load_bar_universe
 from cnequity.storage.instrument_catalog import load_curated_instruments as load_curated_instruments
 from cnequity.storage.instrument_catalog import (
     load_curated_trading_status as load_curated_trading_status,
@@ -243,7 +244,7 @@ def _load_staged_instruments(config: Config) -> pl.DataFrame | None:
     files = sorted(root.rglob("*.parquet")) if root.exists() else []
     if not files:
         return None
-    from cnequity.query.canonical import dedupe_by_primary_key
+    from cnequity.domain.canonical import dedupe_by_primary_key
 
     frame = pl.concat([pl.read_parquet(path) for path in files], how="diagonal_relaxed")
     return dedupe_by_primary_key(frame, "instruments")
@@ -486,7 +487,7 @@ def fetch_incremental_daily(
     earlier snapshot coverage (used by init).
     """
     semantics = fetch_semantics(dataset)
-    if getattr(config, "_backfill", False):
+    if backfill_of(config).active:
         if semantics == "snapshot":
             raise SnapshotBackfillError(
                 f"{dataset}: backfill not supported — fetch semantics are snapshot "
@@ -618,7 +619,7 @@ def fetch_incremental_daily(
     # Rolling reconciliation windows intentionally overlap the watermark. The
     # canonical PK collapse keeps a revised row once while preserving the
     # source/provenance precedence used by lake reads.
-    from cnequity.query.canonical import dedupe_by_primary_key
+    from cnequity.domain.canonical import dedupe_by_primary_key
 
     return dedupe_by_primary_key(combined, dataset), findings
 
@@ -686,15 +687,9 @@ def _status_files_identity(config: Config) -> str:
     row was ~85s per call; paths, sizes and modification times change whenever
     any row does, for a few stat calls.
     """
-    from cnequity.storage.read_context import read_root
+    from cnequity.storage.published import published
 
-    root = read_root(config, "trading_status", None)
-    digest = hashlib.sha256()
-    if root.exists():
-        for path in sorted(root.rglob("*.parquet")):
-            stat = path.stat()
-            digest.update(f"{path.relative_to(root)}|{stat.st_size}|{stat.st_mtime_ns}\n".encode())
-    return digest.hexdigest()
+    return published(config, "trading_status").identity()
 
 
 def negative_evidence_ttl_days(config: Config, dataset: str) -> int:
@@ -1069,44 +1064,6 @@ def classify_daily_bar_ownership(
     return out
 
 
-def load_bar_universe(config: Config) -> set[str]:
-    """Symbols that carry at least one traded ``daily_bars`` row in the lake.
-
-    A suspended/pre-open placeholder can still be present in ``daily_bars`` with
-    ``volume=0``. It is not evidence that the symbol ever traded, so when the
-    column exists require positive volume. This is the *tradable* universe as
-    daily_bars actually realises it: delisted names (source returns no bars) and
-    never-traded instrument placeholders (IPO listed but not yet trading) are
-    absent. Live snapshots such as the EastMoney valuation clist return those
-    dead names, so filtering to this set keeps valuation_metrics in lock-step
-    with daily_bars coverage (audit check ``valuation_bars_orphan_symbol``). A
-    genuine IPO enters this set the same day it first trades and gets a bar.
-
-    Returns an empty set when no bars exist yet; callers must treat that as
-    "cannot reconcile" and skip filtering rather than dropping every row.
-    """
-    bars_root = config.curated_root / "daily_bars"
-    # Canonicalize the daily-bar identity before applying the volume contract.
-    # Filtering each file first lets an old positive retry keep a symbol in the
-    # valuation universe beside a newer zero-volume canonical row. The shared
-    # scanner preserves row-based semantics for legacy files without volume.
-    from cnequity.query.parquet_scan import scan_parquet_root
-
-    try:
-        scan = scan_parquet_root(
-            bars_root,
-            partition_col="trade_date",
-            traded_only=True,
-            dataset="daily_bars",
-            meta_root=config.meta_root,
-        )
-    except FileNotFoundError:
-        return set()
-    if "symbol" not in scan.collect_schema().names():
-        return set()
-    return set(scan.select("symbol").unique().collect()["symbol"].to_list())
-
-
 def _existing_dates(config: Config, dataset: str, date_col: str) -> set[date]:
     root = config.curated_root / dataset
     files = list(root.glob("**/*.parquet")) if root.exists() else []
@@ -1149,8 +1106,8 @@ def walk_day_backfill(
     measured safe at higher concurrency for these sources, and getting a
     correct sweep once is worth more than a faster wrong one.
     """
-    start = getattr(config, "_backfill_start", None) or floor
-    end = getattr(config, "_backfill_end", None) or trade_date
+    start = backfill_of(config).start or floor
+    end = backfill_of(config).end or trade_date
     bounded_end = min(end, trade_date)
     if calendar_days:
         days = (
@@ -1254,6 +1211,15 @@ def walk_day_backfill(
                         f"with a different or invalid {date_col}"
                     )
                 frames.append(df)
+        except (KeyboardInterrupt, SystemExit):
+            # Ctrl-C or a kill used to bypass the flush below and drop up to
+            # ``flush_days - 1`` complete days. Stage them, then stop; a
+            # staging failure here is logged so the interrupt still wins.
+            try:
+                flush()
+            except Exception:  # noqa: BLE001 — never mask the interrupt
+                logger.exception("%s backfill: could not stage fetched days on interrupt", dataset)
+            raise
         except Exception as exc:
             kind = error_kind(exc)
             if kind == "storage_failure":

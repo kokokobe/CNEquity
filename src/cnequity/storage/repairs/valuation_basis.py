@@ -35,6 +35,7 @@ from cnequity.domain.valuation import (
     split_dynamic_pe,
 )
 from cnequity.file_lock import lake_mutation_lock
+from cnequity.query.share_counts import load_share_counts
 from cnequity.storage.parquet import CuratedWriter, _business_equal
 from cnequity.storage.revisions import RevisionStore
 
@@ -42,14 +43,15 @@ _DATASET = "valuation_metrics"
 _BAR_COLUMNS = ("close", "low", "high", "volume", "amount")
 
 
-def _partition_day(name: str) -> date | None:
+def _partition_start(name: str) -> date | None:
+    """First day a ``trade_date=<period>`` directory covers (day, month or year)."""
+    from cnequity.domain.partitions import parse_partition
+
     column, _, value = name.partition("=")
     if column != "trade_date":
         return None
-    try:
-        return date.fromisoformat(value)
-    except ValueError:
-        return None
+    period = parse_partition(value)
+    return None if period is None else period.start
 
 
 def _bars(root: Path | None, days: list[date]) -> pl.DataFrame:
@@ -57,37 +59,31 @@ def _bars(root: Path | None, days: list[date]) -> pl.DataFrame:
     empty = pl.DataFrame(
         schema={"symbol": pl.Utf8, "trade_date": pl.Date, **dict.fromkeys(_BAR_COLUMNS, pl.Float64)}
     )
-    if root is None:
+    if root is None or not days:
         return empty
-    frames = []
-    for day in days:
-        directory = root / f"trade_date={day.isoformat()}"
-        for path in sorted(directory.rglob("*.parquet")) if directory.is_dir() else []:
-            frames.append(validate_dataframe(pl.read_parquet(path), "daily_bars"))
-    if not frames:
+    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+
+    if not dataset_has_parquet(root, committed=False):
         return empty
-    bars = dedupe_by_primary_key(pl.concat(frames, how="diagonal_relaxed"), "daily_bars")
-    return bars.select("symbol", "trade_date", *[pl.col(c).cast(pl.Float64) for c in _BAR_COLUMNS])
-
-
-def load_share_counts(config: Config) -> pl.DataFrame:
-    """Latest known total share count per (symbol, change_date), or empty.
-
-    Empty only when the lake holds no share history; a history that cannot
-    be read is an error, not a reason to keep estimates silently.
-    """
-    from cnequity.query import load
-
-    store = RevisionStore(config.meta_root, config.curated_root, config.derived_root, create=False)
-    if (
-        store.current_root("share_structure") is None
-        and not (config.curated_root / "share_structure").is_dir()
-    ):
-        return pl.DataFrame(
-            schema={"symbol": pl.Utf8, "change_date": pl.Date, "total_shares": pl.Float64}
+    # Rows, not day directories: daily_bars is month-partitioned, and a day
+    # directory lookup found nothing at all once it was, so every valuation
+    # row lost the bars its basis is checked against.
+    wanted = sorted(set(days))
+    frame = (
+        scan_parquet_root(
+            root,
+            partition_col="trade_date",
+            start=wanted[0],
+            end=wanted[-1],
+            committed=False,
         )
-    frame = load("share_structure", as_of=datetime.now(timezone.utc).date(), config=config)
-    return frame.select("symbol", "change_date", "total_shares")
+        .filter(pl.col("trade_date").is_in(wanted))
+        .collect()
+    )
+    if frame.is_empty():
+        return empty
+    bars = dedupe_by_primary_key(validate_dataframe(frame, "daily_bars"), "daily_bars")
+    return bars.select("symbol", "trade_date", *[pl.col(c).cast(pl.Float64) for c in _BAR_COLUMNS])
 
 
 def repair_frame(frame: pl.DataFrame, bars: pl.DataFrame, shares: pl.DataFrame) -> pl.DataFrame:
@@ -141,10 +137,10 @@ def _repair_locked(config: Config, *, apply: bool) -> dict:
         by_partition.setdefault(path.relative_to(base).parts[0], []).append(path)
     months: dict[str, list[str]] = {}
     for name in sorted(by_partition):
-        day = _partition_day(name)
-        if day is None:
+        start = _partition_start(name)
+        if start is None:
             raise RuntimeError(f"{_DATASET}: unexpected partition {name!r}; repair layout first")
-        months.setdefault(day.strftime("%Y-%m"), []).append(name)
+        months.setdefault(start.strftime("%Y-%m"), []).append(name)
 
     shares = load_share_counts(config)
     bars_root = store.current_root("daily_bars")
@@ -154,10 +150,8 @@ def _repair_locked(config: Config, *, apply: bool) -> dict:
     counts: Counter[str] = Counter()
     changed: list[Path] = []
     for names in months.values():
-        days = [d for d in (_partition_day(name) for name in names) if d is not None]
-        bars = _bars(bars_root, days)
-        for name in names:
-            original = pl.concat(
+        originals = {
+            name: pl.concat(
                 [
                     sanitize_dataset_rows(
                         validate_dataframe(pl.read_parquet(p), _DATASET), _DATASET
@@ -166,6 +160,16 @@ def _repair_locked(config: Config, *, apply: bool) -> dict:
                 ],
                 how="diagonal_relaxed",
             )
+            for name in names
+        }
+        # The sessions present in the rows: a day directory holds one, a month
+        # file holds the month's, and the bars are read for exactly those.
+        days = sorted(
+            {day for frame in originals.values() for day in frame["trade_date"].drop_nulls()}
+        )
+        bars = _bars(bars_root, days)
+        for name in names:
+            original = originals[name]
             repaired = validate_dataframe(repair_frame(original, bars, shares), _DATASET)
             report["rows"] += repaired.height
             before = original.select(

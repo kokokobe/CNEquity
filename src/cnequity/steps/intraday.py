@@ -1,6 +1,6 @@
 """Intraday steps: minute_bars.
 
-Kept out of ``steps/bars.py`` because it shares almost nothing with the daily
+Kept out of the ``steps.bars`` package because it shares almost nothing with the daily
 path — different horizon, different scope, different schedule — and because a
 reader looking for what runs on the daily waves should not have to skip past a
 step that never does.
@@ -25,8 +25,9 @@ from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.datasets import get_dataset, intraday_datasets
 from cnequity.orchestrator.outcomes import SourcePayloadError, SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
-from cnequity.query.intraday_scope import MinuteBarsScopeError as MinuteBarsScopeError
 from cnequity.query.calendar import list_trading_dates
+from cnequity.query.intraday_scope import MinuteBarsScopeError as MinuteBarsScopeError
+from cnequity.run_scope import backfill_of
 from cnequity.steps.common import incremental_window, instrument_metadata, load_symbols
 from cnequity.storage import StagingWriter
 
@@ -174,6 +175,7 @@ def _fetch_minute_bars_with_priority(
         for symbol, trade_day in zip(
             qmt_df.get_column("symbol").to_list(),
             qmt_df.get_column("trade_date").to_list(),
+            strict=False,
         ):
             covered_by_symbol.setdefault(symbol, set()).add(trade_day)
         hole_symbols: set[str] = set()
@@ -320,9 +322,9 @@ def _window(config: Config, dataset: str, trade_date: date) -> tuple[date, date]
     the source has, and the honest answer is "here is everything that exists",
     with the clamp logged so it is not mistaken for complete history.
     """
-    if getattr(config, "_backfill", False):
-        end = getattr(config, "_backfill_end", None) or trade_date
-        start = getattr(config, "_backfill_start", None) or (end - timedelta(days=365))
+    if backfill_of(config).active:
+        end = backfill_of(config).end or trade_date
+        start = backfill_of(config).start or (end - timedelta(days=365))
     else:
         start = incremental_window(config, dataset, trade_date)
         end = trade_date
@@ -438,7 +440,7 @@ def capture_intraday_bars(
                 dataset=dataset,
                 frequency=frequency,
                 rate_limit=rate_limit,
-                backfill=getattr(config, "_backfill", False),
+                backfill=backfill_of(config).active,
                 config=config,
                 max_pages=max_pages,
                 workers=config.minute_bars_fetch_workers,

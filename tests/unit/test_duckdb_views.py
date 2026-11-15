@@ -10,9 +10,9 @@ import polars as pl
 import pytest
 
 from cnequity.config import Config
+from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.domain.datasets import DATASETS
 from cnequity.domain.schemas import DATASET_SCHEMAS
-from cnequity.query.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.query.parquet_scan import parquet_glob
 from cnequity.query.views import _view_glob, ensure_duckdb_views
 
@@ -200,7 +200,8 @@ def test_view_glob_uses_forward_slashes():
     glob_path, hive = _view_glob("C:/Users/测试/lake", DATASETS["daily_bars"])
     assert "\\" not in glob_path
     assert glob_path.startswith("C:/Users/测试/lake/curated/daily_bars/")
-    assert hive is True
+    # Month directories are not dates; the trade_date column comes from the file.
+    assert hive is False
 
 
 def test_reviewed_stock_terms_outrank_newer_vendor_in_sql(tmp_path):

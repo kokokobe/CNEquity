@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -14,9 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from cnequity.i18n import _
+from cnequity.ops.catalog import OpsError, UnknownOp
+from cnequity.ops.runner import OpsRejected, OpsService, requested_by
 from cnequity.serve.guard import LOOPBACK_HOSTS, check_browser, client_host, ops_enabled
-from cnequity.serve.ops.catalog import OpsError, UnknownOp
-from cnequity.serve.ops.runner import OpsRejected, OpsService, requested_by
 
 _FRAME = 64 * 1024
 
@@ -98,7 +99,7 @@ def mode_payload(request: Request) -> dict:
 
 def config_drift(state) -> dict | None:
     """The page's view of :func:`preflight.config_drift`; none before setup."""
-    from cnequity.serve.ops.preflight import config_drift as drift
+    from cnequity.ops.preflight import config_drift as drift
 
     if state.setup or state.config is None:
         return None
@@ -110,7 +111,7 @@ def _service(request: Request) -> OpsService:
 
 
 def _settings_service(request: Request):
-    from cnequity.serve.ops.settings import SettingsService
+    from cnequity.ops.settings import SettingsService
 
     state = request.app.state
     config = state.config
@@ -124,7 +125,7 @@ def _settings_service(request: Request):
 
 
 def _schedule_service(request: Request):
-    from cnequity.serve.ops.scheduler import ScheduleService
+    from cnequity.ops.scheduler import ScheduleService
 
     state = request.app.state
     config = state.config
@@ -205,7 +206,7 @@ def install_ops_routes(app: FastAPI, *, mutations: bool) -> None:
     @app.get("/api/ops/backups")
     def ops_backups(request: Request, root: str | None = None) -> dict:
         check_browser(request, mutation=False, scope="ops")
-        from cnequity.serve.ops.backups import inventory
+        from cnequity.ops.backups import inventory
 
         try:
             if root is not None:
@@ -220,9 +221,21 @@ def install_ops_routes(app: FastAPI, *, mutations: bool) -> None:
             raise HTTPException(422, str(exc)) from exc
 
     @app.get("/api/ops/jobs")
-    def ops_jobs(request: Request, limit: int = Query(default=50, ge=1, le=50)) -> list[dict]:
+    def ops_jobs(
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        since: Annotated[
+            datetime | None, Query(description="Only jobs created at or after this ISO time.")
+        ] = None,
+        op: Annotated[str, Query(description="Comma-separated operation ids to keep.")] = "",
+        exclude_op: Annotated[
+            str, Query(description="Comma-separated operation ids to drop.")
+        ] = "",
+    ) -> list[dict]:
         check_browser(request, mutation=False, scope="ops")
-        return _service(request).list_jobs(limit)
+        return _service(request).list_jobs(
+            limit, since=since, ops=_id_list(op), exclude_ops=_id_list(exclude_op)
+        )
 
     @app.get("/api/ops/jobs/{job_id}")
     def ops_job(job_id: str, request: Request) -> dict:
@@ -294,6 +307,23 @@ def install_ops_routes(app: FastAPI, *, mutations: bool) -> None:
             return result
         except (OpsError, OSError, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/ops/sources/{source}/check-key")
+    def source_check_key(source: str, request: Request) -> dict:
+        """One small request with the paid source's key; the lake is not touched."""
+        check_browser(request, mutation=True, scope="ops")
+        from cnequity.ops.keys import PAID_SOURCES, check_key
+
+        if source not in PAID_SOURCES:
+            raise HTTPException(404, f"{source} is not a paid source")
+        try:
+            result = check_key(request.app.state.config, source)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        # A refused Tushare key changes which datasets count as stale.
+        if request.app.state.view is not None:
+            request.app.state.view.invalidate()
+        return result
 
     @app.post("/api/ops/schedule/preview")
     def schedule_preview(body: ScheduleBody, request: Request) -> dict:
@@ -397,6 +427,10 @@ def install_ops_routes(app: FastAPI, *, mutations: bool) -> None:
             "hint": hint,
             "mode": mode_payload(request),
         }
+
+
+def _id_list(text: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(part.strip() for part in text.split(",") if part.strip()))
 
 
 def _read_chunk(path: Path, offset: int) -> bytes:

@@ -1,0 +1,37 @@
+# importer -> imported pairs that point up the layer stack; see test_import_layers.py
+cnequity.adapters.calendar.exchange_calendar -> cnequity.query.parquet_scan
+cnequity.adapters.eastmoney.bse_stock_terms -> cnequity.query.reader
+cnequity.adapters.eastmoney.fundamentals -> cnequity.query.parquet_scan
+cnequity.adapters.eastmoney.fundamentals -> cnequity.storage.read_context
+cnequity.adapters.exchange.margin_trading -> cnequity.orchestrator.source_gaps
+cnequity.adapters.futures_exchange.common -> cnequity.storage.derivative_evidence
+cnequity.adapters.sina.dce_futures -> cnequity.query.calendar
+cnequity.adapters.tushare.st_history -> cnequity.query.parquet_scan
+cnequity.config.loader -> cnequity.adapters.futures_exchange
+cnequity.config.loader -> cnequity.adapters.throttle
+cnequity.config.loader -> cnequity.diagnostics.source_health
+cnequity.config.loader -> cnequity.orchestrator.registry
+cnequity.config.loader -> cnequity.steps
+cnequity.derive.adj_factors -> cnequity.steps.bars.bar_scope
+cnequity.derive.adj_factors -> cnequity.steps.common
+cnequity.orchestrator.source_gaps -> cnequity.storage.state
+cnequity.orchestrator.worker_pool -> cnequity.research.preview
+cnequity.query.reader -> cnequity.derive.adj_factors
+cnequity.query.reader -> cnequity.quality.delisted_coverage
+cnequity.query.reader -> cnequity.quality.verify
+cnequity.query.reader -> cnequity.research.packs
+cnequity.query.reader -> cnequity.research.preview
+cnequity.query.receipt -> cnequity.quality.factor_diagnostics
+cnequity.query.universe -> cnequity.quality.st_coverage
+cnequity.steps.bars.daily -> cnequity.orchestrator.worker_pool
+cnequity.steps.bars.tip_fetch -> cnequity.orchestrator.worker_pool
+cnequity.steps.compact_hooks -> cnequity.research.preview
+cnequity.steps.http_common -> cnequity.diagnostics.source_health
+cnequity.storage.coverage -> cnequity.quality.bar_coverage
+cnequity.storage.layout -> cnequity.query.views
+cnequity.storage.merge_files -> cnequity.quality.publication
+cnequity.storage.repairs.daily_bar_coverage -> cnequity.steps.finalize
+cnequity.storage.repairs.fund_no_print -> cnequity.steps.finalize
+# Fork exception: the phantom-bar repair records the negative evidence that
+# keeps a dropped Sina artifact from being refetched.
+cnequity.storage.repairs.phantom_bars -> cnequity.steps.common

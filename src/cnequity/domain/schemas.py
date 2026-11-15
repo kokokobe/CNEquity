@@ -4,8 +4,8 @@ from datetime import datetime, timezone
 
 import polars as pl
 
+from cnequity.domain.datasets import DATASETS, PIT_DATASET_NAMES
 from cnequity.domain.pit import (
-    PIT_DATASET_NAMES,
     PIT_STORAGE_COLUMNS,
     PIT_STORAGE_DTYPES,
 )
@@ -20,20 +20,12 @@ MOCK_SOURCE = "mock"
 
 DEFAULT_DATA_VERSION = "v1"
 
-# Datasets whose stored values changed *meaning* — not shape. Adding a column
-# is a schema change and leaves `data_version` alone; reinterpreting a value
-# already written does not, because old and new rows are then not comparable
-# and a reader has no other way to tell them apart.
-#
-# daily_bars v2: `volume` is 股 for every source. v1 rows are 手 from
-# tdx_protocol and sina, 股 from ths and baostock — see
-# `cnequity.domain.units` and docs/zh/datasets/schema.md.
+#: Datasets past ``v1``: derived from ``DatasetSpec.data_version``, which says
+#: when a version is bumped.
 DATASET_DATA_VERSION = {
-    "daily_bars": "v2",
-    # v2: industry_code is the level-3 leaf and the level columns are filled.
-    "industry_members": "v2",
-    # v2: `float_a_shares` is filled.
-    "share_structure": "v2",
+    name: spec.data_version
+    for name, spec in DATASETS.items()
+    if spec.data_version != DEFAULT_DATA_VERSION
 }
 
 
@@ -43,6 +35,9 @@ def data_version_for(dataset: str) -> str:
 
 # Columns a writer may leave out; validation adds them as null. Older rows and
 # sources that do not publish the value read the same way.
+#: Action types that carry the exchange's ex-rights reference price.
+REFERENCE_PRICE_ACTIONS = frozenset({"reorg_transfer", "exchange_reference"})
+
 OPTIONAL_COLUMNS = frozenset(
     {
         "pre_close",
@@ -427,9 +422,13 @@ CORPORATE_ACTIONS_SCHEMA = {
     "split_factor": pl.Float64,  # unit_split: units after / before; 1 is neutral
     "allotment_ratio": pl.Float64,  # per share (配股: offered shares per held share)
     "allotment_price": pl.Float64,  # per allotted share (yuan), NOT a ratio
-    # reorg_transfer only: the ex-rights reference price (yuan per share after
-    # the event) the issuer publishes for a restructuring conversion. Its
-    # price effect follows the court-approved formula, not 1 + transfer_ratio.
+    # reorg_transfer / exchange_reference only: the ex-rights reference price
+    # (yuan per share after the event). On reorg_transfer the issuer publishes
+    # it for a restructuring conversion, whose price effect follows the
+    # court-approved formula, not 1 + transfer_ratio. An exchange_reference row
+    # carries no terms: it records the exchange's published previous close for
+    # an ex-date whose recorded terms disagree with it, and that price sets the
+    # factor step.
     "reference_price": pl.Float64,
     "source": pl.Utf8,
     "data_version": pl.Utf8,
@@ -647,6 +646,495 @@ BLOCK_TRADES_SCHEMA = {
     "volume": pl.Float64,
     "amount": pl.Float64,
     "premium_ratio": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+# Tushare report_rc: one row per report × forecast fiscal year.
+# Money columns are 万元 as the source reports them; eps/max/min price CNY/share.
+BROKER_FORECASTS_SCHEMA = {
+    "forecast_id": pl.Utf8,
+    "symbol": pl.Utf8,
+    "report_date": pl.Date,
+    "fiscal_year": pl.Int16,
+    "name": pl.Utf8,
+    "report_title": pl.Utf8,
+    "report_type": pl.Utf8,
+    "classify": pl.Utf8,
+    "org_name": pl.Utf8,
+    "author_name": pl.Utf8,
+    "quarter": pl.Utf8,
+    "rating": pl.Utf8,
+    "op_rt": pl.Float64,
+    "op_pr": pl.Float64,
+    "tp": pl.Float64,
+    "np": pl.Float64,
+    "eps": pl.Float64,
+    "pe": pl.Float64,
+    "rd": pl.Float64,
+    "roe": pl.Float64,
+    "ev_ebitda": pl.Float64,
+    "max_price": pl.Float64,
+    "min_price": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+FUND_FLOW_TUSHARE_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "buy_small_volume": pl.Float64,
+    "buy_small_amount": pl.Float64,
+    "sell_small_volume": pl.Float64,
+    "sell_small_amount": pl.Float64,
+    "buy_medium_volume": pl.Float64,
+    "buy_medium_amount": pl.Float64,
+    "sell_medium_volume": pl.Float64,
+    "sell_medium_amount": pl.Float64,
+    "buy_large_volume": pl.Float64,
+    "buy_large_amount": pl.Float64,
+    "sell_large_volume": pl.Float64,
+    "sell_large_amount": pl.Float64,
+    "buy_xlarge_volume": pl.Float64,
+    "buy_xlarge_amount": pl.Float64,
+    "sell_xlarge_volume": pl.Float64,
+    "sell_xlarge_amount": pl.Float64,
+    "net_volume": pl.Float64,
+    "net_amount": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+LIMIT_PRICES_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "up_limit": pl.Float64,
+    "down_limit": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+CONVERTIBLE_BONDS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "name": pl.Utf8,
+    "full_name": pl.Utf8,
+    "bond_type": pl.Utf8,
+    "stock_symbol": pl.Utf8,
+    "exchange": pl.Utf8,
+    "par_value": pl.Float64,
+    "issue_price": pl.Float64,
+    "issue_size": pl.Float64,
+    "remaining_size": pl.Float64,
+    "term_years": pl.Float64,
+    "coupon_rate": pl.Float64,
+    "coupon_schedule": pl.Utf8,
+    "value_date": pl.Date,
+    "maturity_date": pl.Date,
+    "list_date": pl.Date,
+    "delist_date": pl.Date,
+    "conversion_start_date": pl.Date,
+    "conversion_end_date": pl.Date,
+    "conversion_stop_date": pl.Date,
+    "first_conversion_price": pl.Float64,
+    "conversion_price": pl.Float64,
+    "issue_announce_date": pl.Date,
+    "issue_method": pl.Utf8,
+    "subscription_date": pl.Date,
+    "holder_allotment_record_date": pl.Date,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+CONVERTIBLE_BOND_BARS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "open": pl.Float64,
+    "high": pl.Float64,
+    "low": pl.Float64,
+    "close": pl.Float64,
+    "pre_close": pl.Float64,
+    "volume": pl.Int64,
+    "amount": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+HOLDER_TRADES_SCHEMA = {
+    "event_id": pl.Utf8,
+    "symbol": pl.Utf8,
+    "ann_date": pl.Date,
+    "holder_name": pl.Utf8,
+    "holder_type": pl.Utf8,
+    "direction": pl.Utf8,
+    "change_shares": pl.Float64,
+    "change_ratio": pl.Float64,
+    "after_shares": pl.Float64,
+    "after_ratio": pl.Float64,
+    "avg_price": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+SHARE_REPURCHASES_SCHEMA = {
+    "event_id": pl.Utf8,
+    "symbol": pl.Utf8,
+    "ann_date": pl.Date,
+    "progress_date": pl.Date,
+    "stage": pl.Utf8,
+    "expiry_date": pl.Date,
+    "shares": pl.Float64,
+    "amount": pl.Float64,
+    "price_high": pl.Float64,
+    "price_low": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+PLEDGE_STATS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "end_date": pl.Date,
+    "pledge_count": pl.Int64,
+    "unrestricted_pledged_shares": pl.Float64,
+    "restricted_pledged_shares": pl.Float64,
+    "total_shares": pl.Float64,
+    "pledge_ratio": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+CHIP_DISTRIBUTION_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "history_low": pl.Float64,
+    "history_high": pl.Float64,
+    "cost_5pct": pl.Float64,
+    "cost_15pct": pl.Float64,
+    "cost_50pct": pl.Float64,
+    "cost_85pct": pl.Float64,
+    "cost_95pct": pl.Float64,
+    "cost_mean": pl.Float64,
+    "winner_rate": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+NORTHBOUND_TOP10_SCHEMA = {
+    "trade_date": pl.Date,
+    "channel": pl.Utf8,
+    "symbol": pl.Utf8,
+    "rank": pl.Int64,
+    "close": pl.Float64,
+    "change": pl.Float64,
+    "amount": pl.Float64,
+    "net_amount": pl.Float64,
+    "buy_amount": pl.Float64,
+    "sell_amount": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+LIMIT_EVENTS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "limit_type": pl.Utf8,
+    "close": pl.Float64,
+    "pct_change": pl.Float64,
+    "amount": pl.Float64,
+    "amount_at_limit": pl.Float64,
+    "seal_amount": pl.Float64,
+    "float_market_cap": pl.Float64,
+    "total_market_cap": pl.Float64,
+    "turnover_rate": pl.Float64,
+    "first_limit_time": pl.Utf8,
+    "last_limit_time": pl.Utf8,
+    "open_count": pl.Int64,
+    "consecutive_limits": pl.Int64,
+    "recent_limit_ups": pl.Int64,
+    "recent_window_days": pl.Int64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+FUTURES_MEMBER_POSITIONS_SCHEMA = {
+    "trade_date": pl.Date,
+    "exchange": pl.Utf8,
+    "product": pl.Utf8,
+    "symbol": pl.Utf8,
+    "level": pl.Utf8,
+    "member": pl.Utf8,
+    "volume": pl.Int64,
+    "volume_change": pl.Int64,
+    "long_open_interest": pl.Int64,
+    "long_change": pl.Int64,
+    "short_open_interest": pl.Int64,
+    "short_change": pl.Int64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+EARNINGS_FORECASTS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "ann_date": pl.Date,
+    "period_end": pl.Date,
+    "forecast_type": pl.Utf8,
+    "change_min_pct": pl.Float64,
+    "change_max_pct": pl.Float64,
+    "net_profit_min": pl.Float64,
+    "net_profit_max": pl.Float64,
+    "prior_net_profit": pl.Float64,
+    "first_ann_date": pl.Date,
+    "summary": pl.Utf8,
+    "change_reason": pl.Utf8,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+BUSINESS_SEGMENTS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "period_end": pl.Date,
+    "segment_type": pl.Utf8,
+    "segment": pl.Utf8,
+    "revenue": pl.Float64,
+    "cost": pl.Float64,
+    "gross_profit": pl.Float64,
+    "currency": pl.Utf8,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+INVESTOR_VISITS_SCHEMA = {
+    "event_id": pl.Utf8,
+    "symbol": pl.Utf8,
+    "visit_date": pl.Date,
+    "visitor_org": pl.Utf8,
+    "org_type": pl.Utf8,
+    "visitors": pl.Utf8,
+    "place": pl.Utf8,
+    "method": pl.Utf8,
+    "company_hosts": pl.Utf8,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+HOT_MONEY_TRADERS_SCHEMA = {
+    "trader": pl.Utf8,
+    "description": pl.Utf8,
+    "seats": pl.Utf8,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+HOT_MONEY_TRADES_SCHEMA = {
+    "trade_date": pl.Date,
+    "symbol": pl.Utf8,
+    "trader": pl.Utf8,
+    "seats": pl.Utf8,
+    "buy_amount": pl.Float64,
+    "sell_amount": pl.Float64,
+    "net_amount": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+CONVERTIBLE_BOND_CALLS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "ann_date": pl.Date,
+    "call_type": pl.Utf8,
+    "stage": pl.Utf8,
+    "call_date": pl.Date,
+    "call_price": pl.Float64,
+    "call_price_after_tax": pl.Float64,
+    "call_volume": pl.Float64,
+    "call_amount": pl.Float64,
+    "record_date": pl.Date,
+    "payment_date": pl.Date,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+CONVERTIBLE_BOND_CONVERSIONS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "end_date": pl.Date,
+    "publish_date": pl.Date,
+    "issue_size": pl.Float64,
+    "first_conversion_price": pl.Float64,
+    "conversion_price": pl.Float64,
+    "converted_amount": pl.Float64,
+    "converted_shares": pl.Float64,
+    "converted_pct": pl.Float64,
+    "total_converted_amount": pl.Float64,
+    "total_converted_shares": pl.Float64,
+    "total_converted_pct": pl.Float64,
+    "remaining_size": pl.Float64,
+    "total_shares": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+CONVERTIBLE_BOND_COUPONS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "start_date": pl.Date,
+    "end_date": pl.Date,
+    "coupon_rate": pl.Float64,
+    "payments_per_year": pl.Int64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+POPULARITY_RANKS_SCHEMA = {
+    "trade_date": pl.Date,
+    "provider": pl.Utf8,
+    "list": pl.Utf8,
+    "symbol": pl.Utf8,
+    "name": pl.Utf8,
+    "rank": pl.Int64,
+    "pct_change": pl.Float64,
+    "price": pl.Float64,
+    "heat": pl.Float64,
+    "concepts": pl.Utf8,
+    "reason": pl.Utf8,
+    "rank_time": pl.Utf8,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+LIMIT_LADDER_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "consecutive_limits": pl.Int64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+STRONGEST_SECTORS_SCHEMA = {
+    "trade_date": pl.Date,
+    "sector_code": pl.Utf8,
+    "sector_name": pl.Utf8,
+    "rank": pl.Int64,
+    "days_listed": pl.Int64,
+    "limit_stat": pl.Utf8,
+    "consecutive_limit_stocks": pl.Int64,
+    "limit_up_stocks": pl.Int64,
+    "pct_change": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+KPL_LIMIT_UPS_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "status": pl.Utf8,
+    "first_limit_time": pl.Utf8,
+    "last_limit_time": pl.Utf8,
+    "reason": pl.Utf8,
+    "theme": pl.Utf8,
+    "amount": pl.Float64,
+    "turnover_rate": pl.Float64,
+    "free_float_cap": pl.Float64,
+    "main_net_amount": pl.Float64,
+    "limit_order_amount": pl.Float64,
+    "max_limit_order_amount": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+FUND_FLOW_THS_TUSHARE_SCHEMA = {
+    "symbol": pl.Utf8,
+    "trade_date": pl.Date,
+    "close": pl.Float64,
+    "change_pct": pl.Float64,
+    "net_amount": pl.Float64,
+    "net_amount_5d": pl.Float64,
+    "large_net_amount": pl.Float64,
+    "large_net_rate": pl.Float64,
+    "medium_net_amount": pl.Float64,
+    "medium_net_rate": pl.Float64,
+    "small_net_amount": pl.Float64,
+    "small_net_rate": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+EXECUTIVES_SCHEMA = {
+    "record_id": pl.Utf8,
+    "symbol": pl.Utf8,
+    "ann_date": pl.Date,
+    "name": pl.Utf8,
+    "gender": pl.Utf8,
+    "role_group": pl.Utf8,
+    "title": pl.Utf8,
+    "education": pl.Utf8,
+    "nationality": pl.Utf8,
+    "birth_year": pl.Utf8,
+    "start_date": pl.Date,
+    "end_date": pl.Date,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+EXECUTIVE_COMPENSATION_SCHEMA = {
+    "record_id": pl.Utf8,
+    "symbol": pl.Utf8,
+    "period_end": pl.Date,
+    "name": pl.Utf8,
+    "title": pl.Utf8,
+    "ann_date": pl.Date,
+    "pay": pl.Float64,
+    "shares_held": pl.Float64,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+INVESTOR_QA_SCHEMA = {
+    "qa_id": pl.Utf8,
+    "symbol": pl.Utf8,
+    "exchange": pl.Utf8,
+    "trade_date": pl.Date,
+    "published_at": pl.Utf8,
+    "question": pl.Utf8,
+    "answer": pl.Utf8,
+    "industry": pl.Utf8,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
+NAME_HISTORY_SCHEMA = {
+    "symbol": pl.Utf8,
+    "name": pl.Utf8,
+    "start_date": pl.Date,
+    "end_date": pl.Date,
+    "announce_date": pl.Date,
+    "change_reason": pl.Utf8,
+    "risk_warning": pl.Boolean,
     "source": pl.Utf8,
     "data_version": pl.Utf8,
     "fetched_at": FETCHED_AT_DTYPE,
@@ -994,6 +1482,35 @@ DATASET_SCHEMAS = {
     "earnings_disclosure_schedule": EARNINGS_DISCLOSURE_SCHEDULE_SCHEMA,
     "dragon_tiger": DRAGON_TIGER_SCHEMA,
     "block_trades": BLOCK_TRADES_SCHEMA,
+    "broker_forecasts": BROKER_FORECASTS_SCHEMA,
+    "name_history": NAME_HISTORY_SCHEMA,
+    "limit_prices": LIMIT_PRICES_SCHEMA,
+    "fund_flow_tushare": FUND_FLOW_TUSHARE_SCHEMA,
+    "convertible_bonds": CONVERTIBLE_BONDS_SCHEMA,
+    "convertible_bond_bars": CONVERTIBLE_BOND_BARS_SCHEMA,
+    "holder_trades": HOLDER_TRADES_SCHEMA,
+    "share_repurchases": SHARE_REPURCHASES_SCHEMA,
+    "pledge_stats": PLEDGE_STATS_SCHEMA,
+    "chip_distribution": CHIP_DISTRIBUTION_SCHEMA,
+    "northbound_top10": NORTHBOUND_TOP10_SCHEMA,
+    "limit_events": LIMIT_EVENTS_SCHEMA,
+    "futures_member_positions": FUTURES_MEMBER_POSITIONS_SCHEMA,
+    "earnings_forecasts": EARNINGS_FORECASTS_SCHEMA,
+    "business_segments": BUSINESS_SEGMENTS_SCHEMA,
+    "investor_visits": INVESTOR_VISITS_SCHEMA,
+    "hot_money_traders": HOT_MONEY_TRADERS_SCHEMA,
+    "hot_money_trades": HOT_MONEY_TRADES_SCHEMA,
+    "convertible_bond_calls": CONVERTIBLE_BOND_CALLS_SCHEMA,
+    "convertible_bond_conversions": CONVERTIBLE_BOND_CONVERSIONS_SCHEMA,
+    "convertible_bond_coupons": CONVERTIBLE_BOND_COUPONS_SCHEMA,
+    "popularity_ranks": POPULARITY_RANKS_SCHEMA,
+    "limit_ladder": LIMIT_LADDER_SCHEMA,
+    "strongest_sectors": STRONGEST_SECTORS_SCHEMA,
+    "kpl_limit_ups": KPL_LIMIT_UPS_SCHEMA,
+    "fund_flow_ths_tushare": FUND_FLOW_THS_TUSHARE_SCHEMA,
+    "executives": EXECUTIVES_SCHEMA,
+    "executive_compensation": EXECUTIVE_COMPENSATION_SCHEMA,
+    "investor_qa": INVESTOR_QA_SCHEMA,
     "index_constituents": INDEX_CONSTITUENTS_SCHEMA,
     "industry_members": INDUSTRY_MEMBERS_SCHEMA,
     "macro_indicators": MACRO_INDICATORS_SCHEMA,
@@ -1085,6 +1602,35 @@ PRIMARY_KEYS = {
     "earnings_disclosure_schedule": ["symbol", "report_period"],
     "dragon_tiger": ["symbol", "trade_date", "reason"],
     "block_trades": ["symbol", "trade_date", "price", "volume"],
+    "broker_forecasts": ["forecast_id"],
+    "name_history": ["symbol", "start_date", "name"],
+    "limit_prices": ["symbol", "trade_date"],
+    "fund_flow_tushare": ["symbol", "trade_date"],
+    "convertible_bonds": ["symbol"],
+    "convertible_bond_bars": ["symbol", "trade_date"],
+    "holder_trades": ["event_id"],
+    "share_repurchases": ["event_id"],
+    "pledge_stats": ["symbol", "end_date"],
+    "chip_distribution": ["symbol", "trade_date"],
+    "northbound_top10": ["trade_date", "channel", "symbol"],
+    "limit_events": ["symbol", "trade_date"],
+    "futures_member_positions": ["trade_date", "symbol", "member"],
+    "earnings_forecasts": ["symbol", "ann_date", "period_end"],
+    "business_segments": ["symbol", "period_end", "segment_type", "segment"],
+    "investor_visits": ["event_id"],
+    "hot_money_traders": ["trader"],
+    "hot_money_trades": ["trade_date", "symbol", "trader", "seats"],
+    "convertible_bond_calls": ["symbol", "ann_date", "call_type", "stage"],
+    "convertible_bond_conversions": ["symbol", "end_date"],
+    "convertible_bond_coupons": ["symbol", "start_date"],
+    "popularity_ranks": ["trade_date", "provider", "list", "symbol"],
+    "limit_ladder": ["symbol", "trade_date"],
+    "strongest_sectors": ["trade_date", "sector_code"],
+    "kpl_limit_ups": ["symbol", "trade_date"],
+    "fund_flow_ths_tushare": ["symbol", "trade_date"],
+    "executives": ["record_id"],
+    "executive_compensation": ["record_id"],
+    "investor_qa": ["qa_id"],
     "index_constituents": ["index_symbol", "symbol", "as_of_date"],
     "industry_members": ["symbol", "classification_system", "as_of_date"],
     "macro_indicators": ["indicator_id", "obs_date"],
@@ -1112,72 +1658,22 @@ class SchemaValidationError(ValueError):
     """Raised when a DataFrame does not match the dataset contract."""
 
 
-_CORE_BAR_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
-    "daily_bars": ("open", "high", "low", "close", "volume"),
-    "index_bars": ("open", "high", "low", "close", "volume"),
-    "minute_bars": ("open", "high", "low", "close", "volume"),
-    "minute_bars_5m": ("open", "high", "low", "close", "volume"),
-    "minute_bars_15m": ("open", "high", "low", "close", "volume"),
-    "minute_bars_30m": ("open", "high", "low", "close", "volume"),
-    "minute_bars_60m": ("open", "high", "low", "close", "volume"),
-    "commodity_bars": ("open", "high", "low", "close", "volume"),
-    "sector_bars": ("open", "high", "low", "close", "volume"),
-    "trade_ticks": ("price", "volume"),
-}
-
-# These fields are not part of a bar's numeric shape, but a null value is still
-# semantically unusable.  In particular, Polars casts an invalid boolean to
-# null; allowing that through would make calendar consumers treat an unknown
-# session as non-trading and would make status history silently incomplete.
-_CORE_SEMANTIC_REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
-    "etf_profiles": (
-        "exchange",
-        "name",
-        "eligibility_status",
-        "classification_basis",
-        "source_url",
-    ),
-    "trading_calendar": ("is_trading",),
-    "trading_status": ("is_trading", "status"),
-    "trade_ticks": ("trade_time", "direction"),
-    "futures_contracts": ("exchange", "exchange_code", "product", "dates_basis"),
-    "option_contracts": (
-        "exchange",
-        "exchange_code",
-        "product",
-        "underlying_symbol",
-        "option_type",
-        "strike",
-        "dates_basis",
-    ),
-    "futures_bars": ("exchange", "exchange_code", "product", "volume", "open_interest"),
-    "option_bars": (
-        "exchange",
-        "exchange_code",
-        "product",
-        "underlying_symbol",
-        "option_type",
-        "strike",
-        "volume",
-        "open_interest",
-    ),
-}
-
-
 def required_columns_for_dataset(dataset: str, schema: dict[str, pl.DataType]) -> list[str]:
     """Return columns that must be present and non-null for a stored row.
 
     Most fundamental fields are legitimately nullable (for example PE for a
     loss-making company, or Sina's unavailable turnover). Primary keys and
-    provenance are never nullable, while market-bar price/volume fields are
-    required because a null there means the source row was malformed.
+    provenance are never nullable. Beyond those, the registry's
+    ``value_rules.non_null`` names the fields whose null means the source row
+    was malformed: a market bar's price and volume, a calendar's ``is_trading``
+    (Polars casts an invalid boolean to null, and an unknown session read as
+    non-trading would silently thin the calendar).
     """
+    from cnequity.domain.value_rules import rules_for
+
     required = list(PRIMARY_KEYS.get(dataset, []))
     required.extend(col for col in PROVENANCE if col in schema and col not in required)
-    required.extend(col for col in _CORE_BAR_REQUIRED_COLUMNS.get(dataset, ()) if col in schema)
-    required.extend(
-        col for col in _CORE_SEMANTIC_REQUIRED_COLUMNS.get(dataset, ()) if col in schema
-    )
+    required.extend(col for col in rules_for(dataset).non_null if col in schema)
     return list(dict.fromkeys(required))
 
 
@@ -1185,9 +1681,13 @@ def market_bar_violations(dataset: str, columns: list[str]) -> pl.Expr | None:
     """Impossible equity/commodity market rows, shared by writers and audits.
 
     Historical Parquet can omit nullable columns, so only refer to columns
-    actually present in the frame being checked.
+    actually present in the frame being checked. Applies to the datasets whose
+    registry ``value_rules`` mark them ``market_bar``; a null price (a session
+    without a trade) is not a violation.
     """
-    if dataset not in _CORE_BAR_REQUIRED_COLUMNS:
+    from cnequity.domain.value_rules import rules_for
+
+    if not rules_for(dataset).market_bar:
         return None
 
     checks: list[pl.Expr] = []
@@ -1236,9 +1736,6 @@ def _validate_bar_semantics(df: pl.DataFrame, dataset: str) -> None:
         )
 
 
-DERIVATIVE_BAR_DATASETS = frozenset({"futures_bars", "option_bars", "futures_minute_bars"})
-
-
 def derivative_bar_violations(dataset: str) -> pl.Expr | None:
     """Rows of a futures/option bar frame that cannot be true, as one predicate.
 
@@ -1249,19 +1746,27 @@ def derivative_bar_violations(dataset: str) -> pl.Expr | None:
     open/high/low — and an expiring option can carry no settlement at all, or
     settle at exactly zero when it expires out of the money. What stays
     impossible: a non-positive trade price or futures settlement, a negative
-    option settlement, a negative count, and a full candle whose high or low
-    does not bound its open and close.
+    option settlement, a missing or negative count, and a full candle whose
+    high or low does not bound its open and close. Every source prints 0 for no
+    volume or no position, so a missing count is a malformed cell, not a zero.
+
+    Applies to the datasets whose ``value_rules`` say ``bar_kind="derivative"``.
+    A check names only columns the dataset stores: ``futures_continuous`` has
+    no ``pre_settle`` or ``amount``.
     """
-    if dataset not in DERIVATIVE_BAR_DATASETS:
+    from cnequity.domain.value_rules import rules_for
+
+    if rules_for(dataset).bar_kind != "derivative":
         return None
+    stored = set(DATASET_SCHEMAS.get(dataset, ()))
     ohlc = ("open", "high", "low", "close")
     every = pl.all_horizontal([pl.col(c).is_not_null() for c in ohlc])
     if dataset == "futures_minute_bars":
         return pl.any_horizontal(
             [
                 *[pl.col(c).is_not_null() & (pl.col(c) <= 0) for c in ohlc],
-                pl.col("volume") < 0,
-                pl.col("open_interest") < 0,
+                pl.col("volume").is_null() | (pl.col("volume") < 0),
+                pl.col("open_interest").is_null() | (pl.col("open_interest") < 0),
                 every & (pl.col("high") < pl.max_horizontal("open", "close")),
                 every & (pl.col("low") > pl.min_horizontal("open", "close")),
             ]
@@ -1269,14 +1774,16 @@ def derivative_bar_violations(dataset: str) -> pl.Expr | None:
     settle_floor = pl.col("settle") < 0 if dataset == "option_bars" else pl.col("settle") <= 0
     checks = [
         pl.col("settle").is_not_null() & settle_floor,
-        pl.col("pre_settle").is_not_null() & (pl.col("pre_settle") <= 0),
         *[pl.col(c).is_not_null() & (pl.col(c) <= 0) for c in ohlc],
-        pl.col("volume") < 0,
-        pl.col("open_interest") < 0,
-        pl.col("amount").is_not_null() & (pl.col("amount") < 0),
+        pl.col("volume").is_null() | (pl.col("volume") < 0),
+        pl.col("open_interest").is_null() | (pl.col("open_interest") < 0),
         every & (pl.col("high") < pl.max_horizontal("open", "close")),
         every & (pl.col("low") > pl.min_horizontal("open", "close")),
     ]
+    if "pre_settle" in stored:
+        checks.append(pl.col("pre_settle").is_not_null() & (pl.col("pre_settle") <= 0))
+    if "amount" in stored:
+        checks.append(pl.col("amount").is_not_null() & (pl.col("amount") < 0))
     if dataset == "option_bars":
         checks.extend(
             [
@@ -1389,14 +1896,15 @@ def validate_dataframe(
             if name not in df.columns:
                 df = df.with_columns(pl.lit(None, dtype=dtype).alias(name))
         if "action_type" in df.columns:
-            is_reorg = pl.col("action_type") == "reorg_transfer"
+            is_reorg = pl.col("action_type").is_in(list(REFERENCE_PRICE_ACTIONS))
             reference = pl.col("reference_price").cast(pl.Float64, strict=False)
             bad_reference = (is_reorg & (reference.is_null() | ~(reference > 0))) | (
                 ~is_reorg & reference.is_not_null()
             )
             if df.filter(bad_reference).height:
                 raise SchemaValidationError(
-                    "reference_price is required on reorg_transfer rows and only allowed there"
+                    "reference_price is required on reorg_transfer and exchange_reference rows "
+                    "and only allowed there"
                 )
         # Old rows predate explicit fund unit splits and retain neutral units.
         # A new split event must supply its ratio; never guess it from a bonus.
@@ -1492,6 +2000,11 @@ def validate_dataframe(
         casts.append(pl.col(col).cast(PIT_STORAGE_DTYPES[col], strict=False))
     try:
         normalized = df.with_columns(casts).select([*columns, *pit_passthrough])
+        # Vendor placeholders become nulls here, once, for every writer and
+        # reader: see domain/value_rules.py.
+        from cnequity.domain.value_rules import apply_value_rules
+
+        normalized = apply_value_rules(normalized, dataset)
     except pl.exceptions.PolarsError as exc:
         # ``strict=False`` turns many bad scalar casts into nulls, but Polars
         # still raises for some Utf8 -> Boolean conversions. Keep all schema
@@ -1539,7 +2052,7 @@ def sanitize_dataset_rows(df: pl.DataFrame, dataset: str) -> pl.DataFrame:
         and "trade_date" in df.columns
         and df.schema["trade_date"] == pl.Date
     ):
-        from cnequity.adapters.calendar.holidays_cn import CLOSED_DATES
+        from cnequity.domain.holidays_cn import CLOSED_DATES
 
         # SSE/SZSE sessions are Monday-Friday. Historical source payloads also
         # contain a small set of known holiday rows; retaining them contaminates
@@ -1554,7 +2067,7 @@ def sanitize_dataset_rows(df: pl.DataFrame, dataset: str) -> pl.DataFrame:
         and "is_trading" in df.columns
         and df.schema["trade_date"] == pl.Date
     ):
-        from cnequity.adapters.calendar.holidays_cn import CLOSED_DATES
+        from cnequity.domain.holidays_cn import CLOSED_DATES
 
         return df.with_columns(
             (

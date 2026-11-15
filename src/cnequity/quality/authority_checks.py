@@ -38,8 +38,8 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.trading_status import STATUS_DELISTED, normalize_legacy
-from cnequity.query.canonical import dedupe_lazy_by_primary_key
 from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 from cnequity.storage.atomic import write_json_atomic
 
@@ -421,9 +421,7 @@ def _daily_bars_vs_exchange_outcome(config: Config, trade_date: date) -> Authori
 
     if findings:
         return AuthorityCheckOutcome("disagreed", findings)
-    return AuthorityCheckOutcome(
-        "agreed" if official.covered == frozenset({"sse", "szse"}) else "agreed_partial", []
-    )
+    return AuthorityCheckOutcome("agreed_partial" if official.missing else "agreed", [])
 
 
 def daily_bars_vs_exchange(config: Config, trade_date: date) -> list[dict]:

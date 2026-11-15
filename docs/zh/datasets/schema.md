@@ -54,14 +54,14 @@
 
 | 数据集 | 分区 |
 |---------|-----------|
-| daily_bars | `trade_date`（按日） |
+| daily_bars | `trade_date`（按月） |
 | index_bars | `trade_date`（按年） |
 | minute_bars / minute_bars_5m | `trade_date`（按日） |
 | minute_bars_15m / minute_bars_30m / minute_bars_60m | `trade_date`（按日） |
 | trade_ticks | `trade_date`（按日） |
 | trading_status | `trade_date`（按月） |
 | corporate_actions | `ex_date`（按年） |
-| adj_factors | `trade_date`（按日） |
+| adj_factors | `trade_date`（按月） |
 | financial_statement_items | `report_period` |
 | industry_members | `as_of_date` |
 | northbound_flows | `trade_date` |
@@ -585,14 +585,14 @@
 | payment_source | string | 可空；到账日证据：`issuer_notice:…`（发行人公告）或 `baostock:dividPayDate`；合并时证据等级优先于抓取新旧 |
 | symbol | string |  |
 | ex_date | date |  |
-| action_type | string | cash_dividend/bonus/transfer/allotment/unit_split/reorg_transfer |
+| action_type | string | cash_dividend/bonus/transfer/allotment/unit_split/reorg_transfer/exchange_reference |
 | cash_dividend | float64 | **每股**（元，税前） |
 | bonus_ratio | float64 | **每股**（送股：每持有 1 股送出股数） |
 | transfer_ratio | float64 | **每股**（转股：每持有 1 股转增股数） |
 | split_factor | float64 | 份额拆分/合并：新份额 ÷ 原份额；中性值 1 |
 | allotment_ratio | float64 | **每股**（配股：每持有 1 股可配股数），可空 |
 | allotment_price | float64 | 配股价（元/股），**不是**比率，可空 |
-| reference_price | float64 | 仅 `reorg_transfer`：发行人公布的除权（息）参考价（元/股）；其他类型必须为空 |
+| reference_price | float64 | 仅 `reorg_transfer` 和 `exchange_reference`：除权（息）参考价（元/股）；其他类型必须为空 |
 | source | string |  |
 | data_version | string |  |
 | fetched_at | timestamp |  |
@@ -620,6 +620,8 @@
 而由发行人按交易所规则公布的除权（息）参考价决定。复权核验对这类记录使用
 `前收盘 ÷ reference_price` 作为当日台阶，不再套用送转公式。`reference_price` 缺失、非正，
 或出现在其他类型上，写入时即被拒绝。
+
+`exchange_reference` 不带任何分红送转条款，只记录交易所在除权日公布的前收盘（即除权除息参考价）。当某个除权日已记录的条款算出的台阶与交易所前收盘不符时，用它把台阶定为 `前一交易日收盘 ÷ reference_price`。目前由 Tushare 日线的 `pre_close` 取证（`source=tushare`）。
 
 #### adj_factors
 
@@ -1234,6 +1236,609 @@ PIT 查询过滤 `announce_date <= as_of`。
 | data_version | string |  |
 | fetched_at | timestamp |  |
 
+#### broker_forecasts
+
+Tushare `report_rc` 卖方盈利预测，需在 `[sources.tushare]` 配置自己的 Tushare 令牌。一份研报 × 一个预测财年一行；按 `report_date` 可重建任一历史日期已知的一致预期。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| forecast_id | string | 主键；源字段整行哈希（研报没有自带 ID） |
+| symbol | string |  |
+| report_date | date | 研报发布日；可用日 |
+| fiscal_year | int16 | 预测财年，由 quarter 取年 |
+| name | string | 股票简称 |
+| report_title | string | 研报标题 |
+| report_type | string | 研报类型 |
+| classify | string | 报告分类 |
+| org_name | string | 券商 |
+| author_name | string | 分析师 |
+| quarter | string | 预测期，如 2024Q4 |
+| rating | string | 评级，如 买入/增持 |
+| op_rt | float64 | 营业收入，万元 |
+| op_pr | float64 | 营业利润，万元 |
+| tp | float64 | 利润总额，万元 |
+| np | float64 | 净利润，万元 |
+| eps | float64 | 每股收益，元 |
+| pe | float64 | 市盈率 |
+| rd | float64 | 股息率，% |
+| roe | float64 | ROE，% |
+| ev_ebitda | float64 | EV/EBITDA |
+| max_price | float64 | 目标价上限，元 |
+| min_price | float64 | 目标价下限，元 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### name_history
+
+Tushare `namechange` 证券名称史，需在 `[sources.tushare]` 配置自己的 Tushare 令牌。每个简称一行；ST 标记就是交易所给的简称前缀，所以停牌期间也有，派生停牌行的 `risk_warning` 优先取这里。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 代码变更过的证券记在新代码下 |
+| name | string | 证券简称 |
+| start_date | date | 该简称生效日；可用日 |
+| end_date | date | 该简称最后一天；仍在用为空 |
+| announce_date | date | 变更公告日；早年记录多为空 |
+| change_reason | string | 源给出的变更原因（如 `*ST`、`撤销ST`、`其他`），原样保存 |
+| risk_warning | bool | 简称带 ST/*ST 前缀（含 2005–2007 年的 S、G 前缀形式）；PT 不算 |
+| source | string | 溯源 |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### limit_prices
+
+Tushare `stk_limit` 涨停价、跌停价，需在 `[sources.tushare]` 配置自己的 Tushare 令牌。每只股票每个交易日一行，2007-01-04 起。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| trade_date | date | 交易日 |
+| up_limit | float64 | 涨停价（元） |
+| down_limit | float64 | 跌停价（元） |
+| source | string | 溯源 |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### fund_flow_tushare
+
+Tushare `moneyflow` 自算口径的个股资金流，需在 `[sources.tushare]` 配置自己的 Tushare 令牌。与 `fund_flow`（东财口径）不同，不混用。量为股，额为元。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| trade_date | date | 交易日 |
+| buy_small_volume | float64 | 小单买入量（股） |
+| buy_small_amount | float64 | 小单买入额（元） |
+| sell_small_volume | float64 | 小单卖出量（股） |
+| sell_small_amount | float64 | 小单卖出额（元） |
+| buy_medium_volume | float64 | 中单买入量（股） |
+| buy_medium_amount | float64 | 中单买入额（元） |
+| sell_medium_volume | float64 | 中单卖出量（股） |
+| sell_medium_amount | float64 | 中单卖出额（元） |
+| buy_large_volume | float64 | 大单买入量（股） |
+| buy_large_amount | float64 | 大单买入额（元） |
+| sell_large_volume | float64 | 大单卖出量（股） |
+| sell_large_amount | float64 | 大单卖出额（元） |
+| buy_xlarge_volume | float64 | 特大单买入量（股） |
+| buy_xlarge_amount | float64 | 特大单买入额（元） |
+| sell_xlarge_volume | float64 | 特大单卖出量（股） |
+| sell_xlarge_amount | float64 | 特大单卖出额（元） |
+| net_volume | float64 | 净流入量（股） |
+| net_amount | float64 | 净流入额（元） |
+| source | string | 溯源 |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### convertible_bonds
+
+Tushare `cb_basic` + `cb_issue` 可转债与可交换债条款，每只债一行；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。定向发行的债没有公开发行信息和上市日。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 债券代码，如 `113001.SH` |
+| name | string | 债券简称 |
+| full_name | string | 债券全称 |
+| bond_type | string | `convertible`（可转债）或 `exchangeable`（可交换债） |
+| stock_symbol | string | 正股代码 |
+| exchange | string | `SH` / `SZ` |
+| par_value | float64 | 面值（元） |
+| issue_price | float64 | 发行价（元） |
+| issue_size | float64 | 发行规模（元） |
+| remaining_size | float64 | 剩余规模（元） |
+| term_years | float64 | 期限（年） |
+| coupon_rate | float64 | 当前票面利率（%） |
+| coupon_schedule | string | 分年票息条款，原文 |
+| value_date | date | 起息日 |
+| maturity_date | date | 到期日 |
+| list_date | date | 上市日 |
+| delist_date | date | 摘牌日 |
+| conversion_start_date | date | 转股起始日 |
+| conversion_end_date | date | 转股截止日 |
+| conversion_stop_date | date | 暂停转股日 |
+| first_conversion_price | float64 | 初始转股价（元/股） |
+| conversion_price | float64 | 读取时的转股价（元/股），不是历史 |
+| issue_announce_date | date | 发行公告日 |
+| issue_method | string | 发行方式，原文 |
+| subscription_date | date | 网上申购日 |
+| holder_allotment_record_date | date | 老股东配售股权登记日 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### convertible_bond_bars
+
+Tushare `cb_daily` 可转债日线，2004-01-02 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。没有成交的交易日（`volume` 为 0）保留该行，`open`、`high`、`low`、`close` 为空；Tushare 用 0 表示没有价格，这些 0 一律存为空值，不当作价格。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 债券代码 |
+| trade_date | date | 交易日 |
+| open | float64 | 开盘价（元/百元面值） |
+| high | float64 | 最高价 |
+| low | float64 | 最低价 |
+| close | float64 | 收盘价 |
+| pre_close | float64 | 前收盘价 |
+| volume | int64 | 成交量（张） |
+| amount | float64 | 成交额（元） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### holder_trades
+
+Tushare `stk_holdertrade` 重要股东与高管增减持公告，2006 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。逐字重复的行只留一行。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| event_id | string | 全部字段的哈希 |
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| ann_date | date | 公告日，可用日期 |
+| holder_name | string | 股东名称 |
+| holder_type | string | `company`（公司）、`individual`（个人）、`executive`（高管） |
+| direction | string | `increase` / `decrease` |
+| change_shares | float64 | 变动股数 |
+| change_ratio | float64 | 变动占总股本比例（%） |
+| after_shares | float64 | 变动后持股数 |
+| after_ratio | float64 | 变动后持股比例（%） |
+| avg_price | float64 | 成交均价（元/股） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### share_repurchases
+
+Tushare `repurchase` 回购进展公告，2005 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| event_id | string | 全部字段的哈希 |
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| ann_date | date | 公告日，可用日期 |
+| progress_date | date | 进展截止日 |
+| stage | string | `plan`、`approved`、`in_progress`、`completed`、`stopped` |
+| expiry_date | date | 回购期限截止日 |
+| shares | float64 | 已回购（或计划）股数 |
+| amount | float64 | 已回购（或计划）金额（元） |
+| price_high | float64 | 回购价格上限（元/股） |
+| price_low | float64 | 回购价格下限（元/股） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### pledge_stats
+
+Tushare `pledge_stat` 每周股权质押统计，2014-03-07 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。源本身每周约有几十只股票重复出现，只留一行。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| end_date | date | 统计截止日（周五） |
+| pledge_count | int64 | 质押笔数 |
+| unrestricted_pledged_shares | float64 | 无限售股质押数（股） |
+| restricted_pledged_shares | float64 | 限售股质押数（股） |
+| total_shares | float64 | 总股本（股） |
+| pledge_ratio | float64 | 质押比例（%） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### chip_distribution
+
+Tushare `cyq_perf` 筹码分布估计，2018-01-02 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。Tushare 的模型结果，不是交易所数据。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| trade_date | date | 交易日 |
+| history_low | float64 | 历史最低价（元） |
+| history_high | float64 | 历史最高价（元） |
+| cost_5pct | float64 | 5 分位成本（元） |
+| cost_15pct | float64 | 15 分位成本（元） |
+| cost_50pct | float64 | 50 分位成本（元） |
+| cost_85pct | float64 | 85 分位成本（元） |
+| cost_95pct | float64 | 95 分位成本（元） |
+| cost_mean | float64 | 加权平均成本（元） |
+| winner_rate | float64 | 获利比例：成本低于收盘价的筹码占比（%） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### northbound_top10
+
+Tushare `hsgt_top10` 沪深股通每日十大成交股，2014-11-17 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| trade_date | date | 交易日 |
+| channel | string | `sh_connect`（沪股通）/ `sz_connect`（深股通） |
+| symbol | string | 股票代码 |
+| rank | int64 | 名次 |
+| close | float64 | 收盘价（元） |
+| change | float64 | 涨跌幅（%） |
+| amount | float64 | 成交额（元） |
+| net_amount | float64 | 净买入额（元）；2024-08-16 后为空 |
+| buy_amount | float64 | 买入额（元）；2024-08-16 后为空 |
+| sell_amount | float64 | 卖出额（元）；2024-08-16 后为空 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### limit_events
+
+Tushare `limit_list_d` 涨跌停与炸板，2020-01-02 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| trade_date | date | 交易日 |
+| limit_type | string | `up`（涨停）/ `down`（跌停）/ `up_broken`（触及涨停后打开） |
+| close | float64 | 收盘价（元） |
+| pct_change | float64 | 涨跌幅（%） |
+| amount | float64 | 成交额（元） |
+| amount_at_limit | float64 | 板上成交额（元） |
+| seal_amount | float64 | 封单金额（元） |
+| float_market_cap | float64 | 流通市值（元） |
+| total_market_cap | float64 | 总市值（元） |
+| turnover_rate | float64 | 换手率（%） |
+| first_limit_time | string | 首次封板时间 `HH:MM:SS` |
+| last_limit_time | string | 最后封板时间 `HH:MM:SS` |
+| open_count | int64 | 炸板次数 |
+| consecutive_limits | int64 | 连板数 |
+| recent_limit_ups | int64 | 近期涨停次数（源 `up_stat` 的 N） |
+| recent_window_days | int64 | 统计天数（源 `up_stat` 的 T） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### futures_member_positions
+
+Tushare `fut_holding` 期货会员成交量与多空持仓排名，2010-01-04 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。不在某张榜上的会员，该榜三列为空。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| trade_date | date | 交易日 |
+| exchange | string | SHF / INE / DCE / CZC / CFE / GFE |
+| product | string | 品种代码 |
+| symbol | string | 合约（`AG2606.SHF`）或品种（`AG.SHF`） |
+| level | string | `contract` / `product` |
+| member | string | 会员名称；全角括号改为半角 |
+| volume | int64 | 成交量（手） |
+| volume_change | int64 | 成交量增减（手） |
+| long_open_interest | int64 | 持买单量（手） |
+| long_change | int64 | 持买单增减（手） |
+| short_open_interest | int64 | 持卖单量（手） |
+| short_change | int64 | 持卖单增减（手） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### earnings_forecasts
+
+Tushare `forecast` 业绩预告，2004 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| ann_date | date | 公告日 |
+| period_end | date | 报告期末 |
+| forecast_type | string | `increase`（预增）/ `slight_increase`（略增）/ `continued_profit`（续盈）/ `turnaround`（扭亏）/ `decrease`（预减）/ `slight_decrease`（略减）/ `first_loss`（首亏）/ `continued_loss`（续亏）/ `loss_narrowed`（减亏）/ `loss_widened`（增亏）/ `uncertain`（不确定）/ `other`（其他） |
+| change_min_pct | float64 | 净利润变动幅度下限（%） |
+| change_max_pct | float64 | 净利润变动幅度上限（%） |
+| net_profit_min | float64 | 预计净利润下限（元） |
+| net_profit_max | float64 | 预计净利润上限（元） |
+| prior_net_profit | float64 | 上年同期归母净利润（元） |
+| first_ann_date | date | 首次公告日 |
+| summary | string | 业绩预告摘要 |
+| change_reason | string | 业绩变动原因 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### business_segments
+
+Tushare `fina_mainbz_vip` 主营业务构成，2004 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 北交所旧代码记在 920 代码下 |
+| period_end | date | 报告期末 |
+| segment_type | string | `product`（产品）/ `region`（地区）/ `industry`（行业） |
+| segment | string | 分部名称 |
+| revenue | float64 | 主营业务收入（`currency` 单位） |
+| cost | float64 | 主营业务成本 |
+| gross_profit | float64 | 主营业务利润（收入减成本） |
+| currency | string | 货币，几乎全为 CNY |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### investor_visits
+
+Tushare `stk_surv` 机构调研，2021-08 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| event_id | string | 全部字段的哈希 |
+| symbol | string | 股票代码 |
+| visit_date | date | 调研日期 |
+| visitor_org | string | 来访机构 |
+| org_type | string | 机构类型（源原文） |
+| visitors | string | 来访人员 |
+| place | string | 接待地点 |
+| method | string | 接待方式 |
+| company_hosts | string | 公司接待人员 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### hot_money_traders
+
+Tushare `hm_list` 游资名录；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| trader | string | 游资名称 |
+| description | string | 简介 |
+| seats | string | 营业部（源原文） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### hot_money_trades
+
+Tushare `hm_detail` 游资每日交易，2022-08 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| trade_date | date | 交易日 |
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| trader | string | 游资名称 |
+| seats | string | 营业部（源原文） |
+| buy_amount | float64 | 买入额（元） |
+| sell_amount | float64 | 卖出额（元） |
+| net_amount | float64 | 净额（元） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### convertible_bond_calls
+
+Tushare `cb_call` 可转债赎回公告；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| ann_date | date | 公告日 |
+| call_type | string | `forced`（强赎）/ `maturity`（到期赎回） |
+| stage | string | `condition_met` / `reminder` / `not_calling` / `calling` / `maturity_redemption` |
+| call_date | date | 赎回日 |
+| call_price | float64 | 赎回价（含息，元/100 元面值） |
+| call_price_after_tax | float64 | 税后赎回价 |
+| call_volume | float64 | 赎回张数 |
+| call_amount | float64 | 赎回金额（元） |
+| record_date | date | 登记日 |
+| payment_date | date | 兑付日 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### convertible_bond_conversions
+
+Tushare `cb_share` 可转债转股情况；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| end_date | date | 截止日 |
+| publish_date | date | 公告日 |
+| issue_size | float64 | 发行规模（元） |
+| first_conversion_price | float64 | 初始转股价（元） |
+| conversion_price | float64 | 当期转股价（元） |
+| converted_amount | float64 | 本期转股金额（元） |
+| converted_shares | float64 | 本期转股数（股） |
+| converted_pct | float64 | 本期转股比例（占发行规模 %） |
+| total_converted_amount | float64 | 累计转股金额（元） |
+| total_converted_shares | float64 | 累计转股数（股） |
+| total_converted_pct | float64 | 累计转股比例（%） |
+| remaining_size | float64 | 剩余规模（元） |
+| total_shares | float64 | 总股本（股） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### convertible_bond_coupons
+
+Tushare `cb_rate` 可转债票面利率；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| start_date | date | 起始日 |
+| end_date | date | 截止日 |
+| coupon_rate | float64 | 票面利率（%） |
+| payments_per_year | int64 | 每年付息次数 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### popularity_ranks
+
+Tushare `ths_hot` / `dc_hot` 人气榜，2023-11 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| trade_date | date | 交易日 |
+| provider | string | `ths` / `eastmoney` |
+| list | string | 榜单，见目录 |
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| name | string | 名称 |
+| rank | int64 | 名次 |
+| pct_change | float64 | 涨跌幅（%） |
+| price | float64 | 现价（当地货币） |
+| heat | float64 | 热度值（源口径） |
+| concepts | string | 概念 |
+| reason | string | 上榜或涨停原因 |
+| rank_time | string | 快照时间 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### limit_ladder
+
+Tushare `limit_step` 连板天梯，2023-11 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| trade_date | date | 交易日 |
+| consecutive_limits | int64 | 连板数 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### strongest_sectors
+
+Tushare `limit_cpt_list` 最强板块，2023-11 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| trade_date | date | 交易日 |
+| sector_code | string | 同花顺板块代码 |
+| sector_name | string | 板块名称 |
+| rank | int64 | 名次 |
+| days_listed | int64 | 上榜天数 |
+| limit_stat | string | 连板统计（源原文，如 7天4板） |
+| consecutive_limit_stocks | int64 | 连板家数 |
+| limit_up_stocks | int64 | 涨停家数 |
+| pct_change | float64 | 涨跌幅（%） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### kpl_limit_ups
+
+Tushare `kpl_list` 开盘啦涨停榜，2018-01 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| trade_date | date | 交易日 |
+| status | string | 连板状态（源原文，如 首板、2连板） |
+| first_limit_time | string | 首次封板时间 |
+| last_limit_time | string | 最后封板时间 |
+| reason | string | 上榜或涨停原因 |
+| theme | string | 题材 |
+| amount | float64 | 成交额（元） |
+| turnover_rate | float64 | 换手率（%） |
+| free_float_cap | float64 | 实际流通市值（元） |
+| main_net_amount | float64 | 主力净额（元） |
+| limit_order_amount | float64 | 封单金额（元） |
+| max_limit_order_amount | float64 | 最大封单金额（元） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### fund_flow_ths_tushare
+
+Tushare `moneyflow_ths` 同花顺个股资金流，2024-12 起；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| trade_date | date | 交易日 |
+| close | float64 | 收盘价（元） |
+| change_pct | float64 | 涨跌幅（%） |
+| net_amount | float64 | 净额（元） |
+| net_amount_5d | float64 | 5 日净额（元） |
+| large_net_amount | float64 | 大单净额（元） |
+| large_net_rate | float64 | 大单净额占比（%） |
+| medium_net_amount | float64 | 中单净额（元） |
+| medium_net_rate | float64 | 中单净额占比（%） |
+| small_net_amount | float64 | 小单净额（元） |
+| small_net_rate | float64 | 小单净额占比（%） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### investor_qa
+
+Tushare `irm_qa_sh` / `irm_qa_sz` 投资者问答；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| qa_id | string | 股票、时间、问题、回答的哈希 |
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| exchange | string | `SH` / `SZ` |
+| trade_date | date | 交易日 |
+| published_at | string | 发布时间 |
+| question | string | 提问 |
+| answer | string | 回复 |
+| industry | string | 行业（仅深市） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### executives
+
+Tushare `stk_managers` 董监高；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| record_id | string | 全部标识字段的哈希 |
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| ann_date | date | 公告日 |
+| name | string | 名称 |
+| gender | string | 性别 M/F |
+| role_group | string | 类别（源原文，如 董事会成员、高管） |
+| title | string | 职务 |
+| education | string | 学历 |
+| nationality | string | 国籍 |
+| birth_year | string | 出生年份 |
+| start_date | date | 起始日 |
+| end_date | date | 截止日 |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
+#### executive_compensation
+
+Tushare `stk_rewards` 高管薪酬与持股；需在 `[sources.tushare]` 配置自己的 Tushare 令牌。
+
+| 列 | 类型 | 说明 |
+|--------|------|-------|
+| record_id | string | 全部标识字段的哈希 |
+| symbol | string | 代码；北交所旧代码记在 920 代码下 |
+| period_end | date | 报告期末 |
+| name | string | 名称 |
+| title | string | 职务 |
+| ann_date | date | 公告日 |
+| pay | float64 | 薪酬（元） |
+| shares_held | float64 | 持股数（股） |
+| source | string | 溯源（tushare） |
+| data_version | string | 溯源 |
+| fetched_at | timestamp | 溯源 |
+
 ### Compact 去重
 
 Compact 时按主键分组，保留 `fetched_at` 最大的一行。
@@ -1246,14 +1851,14 @@ Compact 时按主键分组，保留 `fetched_at` 最大的一行。
 见 [lake-layout](../architecture/lake-layout.md)。
 
 ```sql
--- daily_bars / adj_factors 为按日分区，hive=true 安全
+-- daily_bars / adj_factors 为按月分区（目录 trade_date=YYYY-MM），必须关掉 hive
 CREATE VIEW daily_bars_view AS
-SELECT * FROM read_parquet('{root}/curated/daily_bars/**/*.parquet', hive_partitioning=true);
+SELECT * FROM read_parquet('{root}/curated/daily_bars/**/*.parquet', hive_partitioning=false);
 
 CREATE VIEW daily_bars_adj AS
 SELECT b.*, b.close * a.factor AS adj_close
 FROM daily_bars_view b
-LEFT JOIN read_parquet('{root}/derived/adj_factors/**/*.parquet', hive_partitioning=true) a
+LEFT JOIN read_parquet('{root}/derived/adj_factors/**/*.parquet', hive_partitioning=false) a
   ON b.symbol = a.symbol AND b.trade_date = a.trade_date AND a.adjust_type = 'qfq';
 
 -- 反例：index_bars 等按年分区时必须关掉 hive，否则目录 "1993" 会污染 DATE 列

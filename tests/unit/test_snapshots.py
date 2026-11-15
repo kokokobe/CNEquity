@@ -337,6 +337,77 @@ def test_snapshot_create_refuses_state_pointer_mismatch(tmp_path):
     assert not store.path("inconsistent").exists()
 
 
+def _commit_two_bar_generations(cfg: Config) -> Path:
+    """Publish two generations; the unchanged day is hard-linked between them."""
+    from cnequity.storage.revisions import RevisionStore
+
+    _write_bars(cfg)
+    second_dir = cfg.curated_root / "daily_bars" / "trade_date=2024-06-19"
+    second_dir.mkdir(parents=True)
+    second = second_dir / "part-merged.parquet"
+
+    def write_second(close: float) -> None:
+        pl.DataFrame(
+            {
+                "symbol": ["600000.SH"],
+                "trade_date": [date(2024, 6, 19)],
+                "close": [close],
+                "fetched_at": [datetime(2024, 6, 19, tzinfo=timezone.utc)],
+            }
+        ).write_parquet(second)
+
+    write_second(11.0)
+    first = cfg.curated_root / "daily_bars" / "trade_date=2024-06-18" / "part-merged.parquet"
+    revisions = RevisionStore(cfg.meta_root, cfg.curated_root)
+    for run_id, changed in (("r1", [first, second]), ("r2", [second])):
+        if run_id == "r2":
+            write_second(12.0)
+        assert (
+            revisions.commit(
+                "daily_bars",
+                run_id=run_id,
+                changed_files=changed,
+                schema_version=1,
+                contract_fingerprint="contract",
+            )
+            is not None
+        )
+    StateStore(cfg.meta_root).set_date("daily_bars", date(2024, 6, 19))
+    current = revisions.current_root("daily_bars")
+    assert current is not None
+    return current / "trade_date=2024-06-18" / "part-merged.parquet"
+
+
+def test_snapshot_copies_hard_linked_generation_files(tmp_path):
+    cfg = Config(data_root=tmp_path / "lake")
+    linked = _commit_two_bar_generations(cfg)
+    assert linked.stat().st_nlink > 1
+
+    store = SnapshotStore(cfg, tmp_path / "snapshots")
+    store.create("linked", ["daily_bars"])
+
+    assert store.verify("linked").passed
+    copies = list((store.path("linked")).rglob("trade_date=2024-06-18/*.parquet"))
+    assert copies and all(path.stat().st_nlink == 1 for path in copies)
+    restored = store.restore("linked", tmp_path / "restored")
+    file = restored / "curated" / "daily_bars" / "trade_date=2024-06-19" / "part-merged.parquet"
+    assert pl.read_parquet(file)["close"].to_list() == [12.0]
+
+
+def test_snapshot_still_refuses_symlink_in_generation(tmp_path):
+    cfg = Config(data_root=tmp_path / "lake")
+    linked = _commit_two_bar_generations(cfg)
+    external = tmp_path / "outside.parquet"
+    external.write_bytes(linked.read_bytes())
+    linked.unlink()
+    linked.symlink_to(external)
+
+    store = SnapshotStore(cfg, tmp_path / "snapshots")
+    with pytest.raises(ValueError, match="unsupported link or special file"):
+        store.create("symlinked", ["daily_bars"])
+    assert not store.path("symlinked").exists()
+
+
 def test_restore_rejects_targets_inside_source_snapshot_package(tmp_path):
     cfg = Config(data_root=tmp_path / "lake")
     _write_bars(cfg)
@@ -348,3 +419,60 @@ def test_restore_rejects_targets_inside_source_snapshot_package(tmp_path):
         store.restore("nested-target", snapshot / "nested")
     with pytest.raises(ValueError, match="inside the source snapshot/package"):
         store.restore("nested-target", store.root / "outside-snapshot")
+
+
+def test_snapshot_copies_files_without_holding_the_lake_lock(tmp_path, monkeypatch):
+    """A slow copy (a raw archive on a network drive) must not make every run wait."""
+    import shutil
+    import threading
+
+    from cnequity.file_lock import lake_mutation_lock
+    from cnequity.storage import snapshots
+
+    cfg = Config(data_root=tmp_path / "lake")
+    _write_bars(cfg)
+    StateStore(cfg.meta_root).set_date("daily_bars", date(2024, 6, 18))
+    copied = []
+    copy2 = shutil.copy2
+
+    def take_the_lock(source):
+        with lake_mutation_lock(cfg.meta_root, blocking=False):
+            copied.append(source)
+
+    def copy_while_another_run_takes_the_lock(source, target):
+        if str(source).endswith(".parquet"):
+            # Another thread stands in for another run: the lock is re-entrant
+            # only within the thread that holds it.
+            other = threading.Thread(target=take_the_lock, args=(source,))
+            other.start()
+            other.join()
+        return copy2(source, target)
+
+    monkeypatch.setattr(snapshots.shutil, "copy2", copy_while_another_run_takes_the_lock)
+    store = SnapshotStore(cfg)
+    store.create("unlocked", ["daily_bars"])
+
+    assert copied
+    assert store.verify("unlocked").passed
+
+
+def test_snapshot_fails_when_a_listed_file_changes_before_it_is_copied(tmp_path, monkeypatch):
+    import shutil
+
+    from cnequity.storage import snapshots
+
+    cfg = Config(data_root=tmp_path / "lake")
+    _write_bars(cfg)
+    store = SnapshotStore(cfg)
+    copy2 = shutil.copy2
+
+    def rewrite_then_copy(source, target):
+        if str(source).endswith(".parquet"):
+            Path(source).write_bytes(b"rewritten by another writer")
+        return copy2(source, target)
+
+    monkeypatch.setattr(snapshots.shutil, "copy2", rewrite_then_copy)
+    with pytest.raises(RuntimeError, match="changed during snapshot"):
+        store.create("torn", ["daily_bars"])
+    assert not store.path("torn").exists()
+    assert not list(store.root.glob(".torn-*"))

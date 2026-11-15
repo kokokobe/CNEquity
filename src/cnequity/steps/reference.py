@@ -65,6 +65,7 @@ from cnequity.quality.st_coverage import (
     st_evidence_unsupported_symbols,
     write_st_checkpoint,
 )
+from cnequity.run_scope import backfill_of, set_backfill
 from cnequity.steps.common import (
     BACKFILL_START,
     fetch_incremental_daily,
@@ -101,7 +102,7 @@ _TUSHARE_ST_BACKFILL_CHUNK = 500
 @register_step("instruments", group="core", requires_workers=False)
 def step_instruments(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     rl = config.tdx_rate_limit_spec()
-    backfill = getattr(config, "_backfill", False)
+    backfill = backfill_of(config).active
     stage = stage_progress(logger, "instruments", 6 if backfill else 5)
     stage(N_("TDX security list"))
     qmt_fallback_used = False
@@ -733,7 +734,7 @@ def _merge_delisted_instruments(
     if delisted.is_empty():
         return df
     # outDate is the removal date; delist_date is the last listed session.
-    from cnequity.storage.repairs.delist_dates import last_listed_sessions
+    from cnequity.query.calendar import last_listed_sessions
 
     sessions = last_listed_sessions(
         config, dict(delisted.select("symbol", "delist_date").iter_rows())
@@ -777,8 +778,8 @@ def _earliest_bar_date(config: Config) -> date | None:
 
 @register_step("trading_calendar", group="core")
 def step_trading_calendar(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    if getattr(config, "_backfill", False):
-        start = getattr(config, "_backfill_start", None) or BACKFILL_START
+    if backfill_of(config).active:
+        start = backfill_of(config).start or BACKFILL_START
         # Deep history reaches back further than BACKFILL_START; follow the data.
         earliest = _earliest_bar_date(config)
         if earliest is not None and earliest < start:
@@ -1107,8 +1108,8 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
         # Index history shares this phase's backfill flag. Init status is a
         # current snapshot; explicit backfill retains the historical ST path.
         config = copy(config)
-        config._backfill = False
-    if getattr(config, "_backfill", False):
+        set_backfill(config, active=False)
+    if backfill_of(config).active:
         return _backfill_trading_status_st(
             config,
             trade_date,
@@ -1513,6 +1514,72 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
     return result
 
 
+@register_step(
+    "limit_prices",
+    group="core",
+    depends_on=["instruments"],
+    description="Exchange limit-up / limit-down prices per stock (Tushare)",
+)
+def step_limit_prices(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
+    """Price bands from Tushare ``stk_limit``; no default schedule runs this.
+
+    Without a token this sends nothing and reports skipped. Codes outside
+    ``instruments`` (B shares) are left out.
+    """
+    from cnequity.adapters.tushare.client import tushare_enabled
+    from cnequity.adapters.tushare.limit_prices import (
+        LIMIT_PRICES_FLOOR,
+        SOURCE,
+        fetch_limit_prices,
+    )
+    from cnequity.steps.common import load_symbols, walk_day_backfill
+
+    if not tushare_enabled(config):
+        return {"rows_written": 0, "status": "skipped", "reason": "tushare not configured"}
+    universe = sorted(set(load_symbols(config)))
+
+    def fetch_day(day: date) -> pl.DataFrame:
+        return fetch_limit_prices(day, config=config).filter(pl.col("symbol").is_in(universe))
+
+    if backfill_of(config).active:
+        return walk_day_backfill(
+            config,
+            trade_date,
+            run_id,
+            "limit_prices",
+            fetch_day,
+            source=SOURCE,
+            floor=LIMIT_PRICES_FLOOR,
+        )
+    df = fetch_day(trade_date)
+    if df.is_empty():
+        raise SourceUnavailableError(f"limit_prices: tushare has no bands for {trade_date}")
+    return write_fetched(config, run_id, "limit_prices", df, source=SOURCE)
+
+
+@register_step(
+    "name_history",
+    group="core",
+    description="Security name history, the ST labels on halted sessions included (Tushare)",
+)
+def step_name_history(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
+    """Re-read every security's name history from Tushare ``namechange``.
+
+    The suspension derive takes a halted session's ST label from here. Without
+    a token this sends nothing and reports skipped, so the core group never
+    fails for want of an optional source.
+    """
+    from cnequity.adapters.tushare.client import tushare_enabled
+    from cnequity.adapters.tushare.name_history import SOURCE, fetch_name_history
+
+    if not tushare_enabled(config):
+        return {"rows_written": 0, "status": "skipped", "reason": "tushare not configured"}
+    df = fetch_name_history(config)
+    if df.is_empty():
+        raise SourceUnavailableError("name_history: tushare returned no rows")
+    return write_fetched(config, run_id, "name_history", df, source=SOURCE)
+
+
 # How far back an unbounded derive re-examines sessions for interior bar gaps
 # — the tail an incremental `cne backfill daily_bars` re-derives. A halt only
 # becomes visible here once the symbol trades again, so the window has to
@@ -1529,6 +1596,7 @@ DERIVE_TAIL_DAYS = 90
     group="core",
     depends_on=["daily_bars"],
     input_datasets=("daily_bars", "instruments", "trading_calendar"),
+    outputs=("trading_status",),
 )
 def step_trading_status_derive(
     config: Config, trade_date: date, run_id: str, context: dict
@@ -1554,7 +1622,7 @@ def step_trading_status_derive(
 
     start = context.get("derive_start")
     end = context.get("derive_end")
-    full = context.get("derive_full") or getattr(config, "_backfill", False)
+    full = context.get("derive_full") or backfill_of(config).active
     if start is None and end is None and not full:
         start = trade_date - timedelta(days=DERIVE_TAIL_DAYS)
         end = trade_date
@@ -1616,7 +1684,7 @@ def _resolve_explicit_st_symbols(config: Config, raw: list[str]) -> list[str]:
 
 
 def _resolve_st_backfill_universe(config: Config, start: date, end: date) -> tuple[list[str], str]:
-    explicit = getattr(config, "_backfill_symbols", None)
+    explicit = backfill_of(config).symbol_list()
     if explicit is not None:
         return _resolve_explicit_st_symbols(config, explicit), "explicit"
     universe = current_st_universe(config, start=start, end=end)
@@ -1646,8 +1714,8 @@ def _backfill_trading_status_st_source(
     else:
         raise ValueError(f"unknown historical ST source: {source}")
 
-    start = getattr(config, "_backfill_start", None) or BACKFILL_START
-    end = getattr(config, "_backfill_end", None) or trade_date
+    start = backfill_of(config).start or BACKFILL_START
+    end = backfill_of(config).end or trade_date
     scope = build_st_scope(universe, start, end, universe=universe_name, source=source)
     checkpoint = load_st_checkpoint(config, scope)
     completed = reusable_st_checkpoint_symbols(config, checkpoint, run_id)
@@ -1801,8 +1869,8 @@ def _backfill_trading_status_st(
     *,
     batch_id: str | None = None,
 ) -> dict:
-    start = getattr(config, "_backfill_start", None) or BACKFILL_START
-    end = getattr(config, "_backfill_end", None) or trade_date
+    start = backfill_of(config).start or BACKFILL_START
+    end = backfill_of(config).end or trade_date
     universe, universe_name = _resolve_st_backfill_universe(config, start, end)
 
     # Baostock has no BJ historical ST series. Do not spend a full retry cycle

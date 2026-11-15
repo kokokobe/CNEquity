@@ -12,7 +12,8 @@
 | `--research-start` | `—` | 严格校验从这一天开始的研究窗口（需要 --full）。 |
 | `--quality-only` | `False` | 配合 --full：只按质量 error 判门禁；调度新鲜度请另外用 status 检查。 |
 | `--research-end` | `—` | 研究窗口终点（默认取最新的 daily_bars；需要 --research-start）。 |
-| `--research-universe` | `all_a` | --full 检查的历史研究 universe。 |
+| `--universe-profile` | `—` | --full 检查哪个 universe profile 的历史有效性（见 `cne profile list`）；默认 legacy_all_a。 |
+| `--research-universe` | `—` | — |
 
 ## `cne backfill`
 
@@ -23,32 +24,13 @@
 | `--profile` | `default` | daily_bars 可选 delisted：只回填已确认退市名录，沿用独立发现证据。 |
 | `--plan` | `False` | 只输出来源、范围和抓取方式；衍生品另给请求预算。不取数、不写湖。 |
 | `--exchange` | `—` | 仅衍生品：限定交易所，可重复。INE 归入 SHF 路由；2018 期货另取 INE 日文件。 |
-| `--source` | `—` | 本次回填改用的来源，不修改配置。支持 margin_trading（exchange 或 eastmoney）和 financial_statement_items（tdx_fin：只补湖中缺少的科目）。 |
-| `--refetch` | `False` | 忽略完成收据和 checkpoint，重新获取整个范围（sector_bars、futures_bars、option_bars）；熔断仍然生效。不加时回填从断点续跑。 |
+| `--source` | `—` | 本次回填改用的来源，不修改配置。支持 margin_trading（exchange 或 eastmoney）、financial_statement_items（tdx_fin：只补湖中缺少的科目）和 option_bars（tushare：沪深 ETF 期权）。 |
+| `--refetch` | `False` | 忽略完成收据和 checkpoint，重新获取整个范围（sector_bars、futures_bars、option_bars、fund_flow、financial_statement_items、share_structure、shareholder_counts、top_holders）；熔断仍然生效。不加时回填从断点续跑。 |
 | `--start` | `—` | 回填区间起点（YYYY-MM-DD），包括 daily_bars、minute_bars、衍生品日线、日期/报告期推进及 sector_bars。sector_bars 默认往前 400 天；超过来源历史深度的范围保留为缺口，可取范围照常交付并提供补数指引。 |
 | `--end` | `—` | 回填区间终点（YYYY-MM-DD，默认今天），与 --start 配合限定历史窗口。 |
 | `--outstanding` | `False` | 只修复被容忍缺口欠下的那些 key，范围和窗口都取自欠账台账，不看 --symbols/--start/--end。补上的 key 会销账，仍然缺的继续欠着。 |
-| `--max-attempts` | `10` | 仅 --outstanding：单个 key 累计未补齐达到该次数后进入 parked 状态。后续 --outstanding 默认跳过，但 key 仍留在台账里。 |
-| `--retry-parked` | `False` | 仅 --outstanding：忽略尝试上限，把已 parked 的 key 也纳入本次修复。 |
 | `--symbols` | `—` | 限定范围的标的列表，逗号分隔：用于 intraday、trading_status、corporate_actions 的限定回填，以及 financial_statement_items、daily_bars、share_structure 的限定修复。trading_status 的 checkpoint 与覆盖证据会记下确切范围；daily_bars 会把这个显式范围写进 backfill 元数据。 |
 | `--workers` | `1` | 仅 margin_trading 的日期推进并发数。每个请求仍然走配置里共享的源限流器；其它数据集必须为 1。 |
-| `--margin-source` | `—` | 仅 margin_trading：本次回填使用的来源，不修改配置文件或来源限速。 |
-| `--payment-date-repair` | `False` | 仅 corporate_actions：先应用已审发行人公告，再用 Baostock 匹配真实派息日；早于除息日的付款日视为未知。 |
-| `--issuer-notice-repair` | `False` | 仅 corporate_actions：只用发行人实施公告（已审清单、巨潮、北交所）修复付款日和已审送转条款；未匹配事件保留缺口，不请求 Baostock。 |
-| `--baostock-repair` | `False` | 仅 corporate_actions：用 Baostock 显式修复已退市的沪深标的。 |
-| `--ths-repair` | `False` | 仅 corporate_actions，历史迁移用：用同花顺补已退市北交所标的的历史分红除权。 |
-| `--eastmoney-bj-repair` | `False` | 仅 corporate_actions，历史迁移用：通过现行的 920xxx 东财代码补北交所老代码的历史分红除权。 |
-| `--eastmoney-date-repair` | `False` | 仅 corporate_actions：按 --ex-dates 指定的除权日向东财逐日要历史除权行。回补路径的主源是 TDX，东财只有日更的等值过滤能取到 2015-09-29 以前的行。 |
-| `--ex-dates` | `—` | 配合 --eastmoney-date-repair：逗号分隔的除权日 YYYY-MM-DD。 |
-| `--bse-tip-repair` | `False` | 仅 daily_bars，历史迁移用：用北交所官网补已有当期交易日的 BJ 成交额，不重抓 Sina。日更已以北交所行情板为 BJ 当期主源。 |
-| `--bj-amount-repair` | `False` | 仅 daily_bars，已由 --tdx-amount-repair 取代：从 TDX 补 Sina 从未发布过的北交所成交额，已存的价格和成交量一律不动。需要 --start/--end。 |
-| `--tdx-amount-repair` | `False` | 仅 daily_bars：新浪补上的沪深北历史行与通达信一起核对，只在开高低收一致且成交量差小于一手时补成交额；通达信没有的代码保留新浪行。已存的价格和成交量一律不动。需要 --start/--end。 |
-| `--qmt-amount-repair` | `False` | 仅 daily_bars：用 BigQMT 桥补 Sina 行的成交额（北交所码及其他修复够不着的沪深行，如基金）；仅当开高低收一致且成交量差距不足一手时才补；存储的价量永不改动。需要 --symbols 与 --start/--end。 |
-| `--qmt-bars-repair` | `False` | 仅 daily_bars：用 BigQMT 桥补缺失的北交所日线；只写入 curated 湖缺失的 keys，上市区间外或零成交量行不作为覆盖。需要 --symbols 和 --start/--end。 |
-| `--tdx-volume-repair` | `False` | 仅 daily_bars：重读 TDX，只改写已存 TDX 行的成交量（修 2026-09-17 前的解码错误）；价格须一致，64.5 元以下被放大的成交额一并改写；不新增行。需要 --symbols 和 --start/--end。 |
-| `--turnover-repair` | `False` | 仅 daily_bars：成交额缺失、为 0 或量额单位错位的沪深股票行，用 Baostock 同日行整行替换；开高低收须在半分钱内一致，不一致或未提供的保留原值。需要 --start/--end。 |
-| `--turnover-peer-review` | `False` | 与 --turnover-repair 同用：以交易所历史日线、通达信和东财复查价格冲突，一致证据才整行替换；不拼接交易所汇总量额。 |
-| `--fill-em-outage` | `False` | 仅 valuation_metrics：东财快照中断时，用东财 datacenter 估值报表补东财最后一个完整日之后、今天之前的 --start/--end 窗口；全市场取全才写入。 |
 
 ## `cne check`
 
@@ -58,17 +40,46 @@
 | `--full` | `False` | 立即重跑全湖审计（读每个历史分区，大湖可能要数小时）；默认读最近一次的审计结果。 |
 | `--pack` | `—` | 按研究包给出窗口、缺口和下一步。可重复。指定后，缺数据或历史 ST 未覆盖会使退出码变差。 |
 
-## `cne config`
+## `cne config create`
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `action` | `—` | 必填；位置参数 |
 | `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
-| `--force` | `False` | action=create 时覆盖已存在的配置文件。 |
-| `--data-root` | `—` | action=create 时设置 [data].root（默认把 ./data/cnequity 解析成绝对路径）。 |
-| `--dry-run` | `False` | action=upgrade 时只列出要补的 step 和调度组，不写文件。 |
-| `--minimize` | `False` | 用于 action=upgrade：把完整配置改写为继承内置默认值，只保留不同的设置；会列出每项行为会变化的设置。 |
-| `--defaults` | `False` | 用于 action=show：打印每项设置及其内置默认值和说明。 |
+| `--force` | `False` | 覆盖已有的配置文件。 |
+| `--data-root` | `—` | 设置 [data].root（默认 ./data/cnequity，解析为绝对路径）。 |
+
+## `cne config diff`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+
+## `cne config path`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+
+## `cne config show`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `--defaults` | `False` | 列出每一项设置及其内置默认值和说明。 |
+
+## `cne config upgrade`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `--dry-run` | `False` | 只列出要加的步骤和调度组，不写任何文件。 |
+| `--minimize` | `False` | 把完整配置改写为继承内置默认值，只保留不同的设置；列出行为会改变的每一项设置。 |
+
+## `cne config validate`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
 
 ## `cne contract diff`
 
@@ -397,6 +408,26 @@
 | `--symbols` | `—` | 逗号分隔的证券代码。 |
 | `--apply` | `False` | 核验后发布新版本；默认只输出计划。 |
 
+## `cne repair qmt-amounts`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `--start` | `—` | 必填；窗口起点（YYYY-MM-DD）。 |
+| `--end` | `—` | 必填；窗口终点（YYYY-MM-DD）。 |
+| `--symbols` | `—` | 必填；逗号分隔的证券代码。 |
+| `--apply` | `False` | 运行；不加只打印计划。 |
+
+## `cne repair qmt-bars`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `--start` | `—` | 必填；窗口起点（YYYY-MM-DD）。 |
+| `--end` | `—` | 必填；窗口终点（YYYY-MM-DD）。 |
+| `--symbols` | `—` | 必填；逗号分隔的证券代码。 |
+| `--apply` | `False` | 运行；不加只打印计划。 |
+
 ## `cne repair repartition`
 
 | 参数 | 默认值 | 说明 |
@@ -440,11 +471,11 @@
 |---|---|---|
 | `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
 | `--dry-run` | `False` | 只打印预览，不询问是否删除。 |
-| `--orphan-retention-days` | `7` | 预览超过这么多天、且 manifest 里没有记录的孤儿 staging。 |
-| `--snapshot-retention-days` | `14` | 预览超过这么多天的 meta/source_snapshots run_id 目录（每个数据集 / 源的最新一份始终保留）。 |
-| `--force` | `False` | 将未完成或未 compact 的 staging 也列入预览，不删除文件、不降级批次。 |
+| `--orphan-retention-days` | `7` | 预览超过这个天数的孤儿 staging，并列出同样超龄的运行锁文件供确认删除。 |
+| `--snapshot-retention-days` | `14` | 列出超过这个天数的 meta/source_snapshots run_id 目录供确认删除（每个数据集 / 来源最新的一份始终保留）。 |
+| `--force` | `False` | 把未完成或未合并的 staging 也列入预览；它们不会被询问删除。 |
 | `--keep-revision-generations` | `5` | 确认删除时，每个数据集保留最近这么多代，并保留当前版本和 hold。0 表示不处理版本。 |
-| `--log-retention-days` | `30` | 预览超过这么多天的 `logs/cne-*.log`，不删除；0 表示跳过。 |
+| `--log-retention-days` | `30` | 列出超过这个天数的 `logs/cne-*.log` 供确认删除；0 跳过。 |
 | `--reconcile-runs` | `False` | 清理前，把卡在 'running'（worker 崩溃）的 run 标成 failed。 |
 | `--reconcile-after-seconds` | `—` | 只对静默超过这么多秒的 run 做上面的对账（默认取 [orchestrator].batch_stale_seconds）。 |
 
@@ -544,6 +575,15 @@
 | `--dataset` | `—` | 必填；要包含的数据集（可重复）。快照永远是显式指定的，不会是整个湖。 |
 | `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
 | `--snapshot-root` | `—` | 快照放在哪；默认是数据根目录下的 meta/snapshots。 |
+
+## `cne snapshot delete`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `name` | `—` | 必填；位置参数 |
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `--snapshot-root` | `—` | 快照放在哪；默认是数据根目录下的 meta/snapshots。 |
+| `--yes` | `False` | 不询问确认，直接删除。 |
 
 ## `cne snapshot delta apply`
 
@@ -696,15 +736,20 @@
 | `--scope, --no-scope` | `True` | 配合 --datasets：是否做最新交易日的标的截面校验。它要读 daily_bars 的 tip 分区、instruments 和 trading_status，比单纯看水位贵；--no-scope 让这条命令回到纯元数据。 |
 | `--gate` | `False` | 按所选范围和新鲜度执行门禁；默认只报告。 |
 | `--core-only` | `False` | 配合 --datasets --gate：只有核心档数据集会让门槛失败，其余照常列出。`cne check` 使用此项。 |
+| `--json` | `False` | 与 --datasets 一起用：把表格以 JSON 输出到 stdout（freshness 为小写）；之后的检查信息输出到 stderr。退出码不变。 |
 
 ## `cne storage apply`
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
+| `args` | `—` | 位置参数 |
+
+## `cne storage catalog-retention`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
 | `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
-| `plan_id` | `—` | 必填；位置参数 |
-| `--phase` | `mark` | mark 原地标记；purge 已禁用，请转到 serve 存储运维页。 |
-| `--maintenance-window` | `False` | 兼容选项；不能绕过网页删除确认。 |
+| `--apply` | `False` | 让湖目录过期旧快照，并删除超过宽限期的文件；不加时只报告。 |
 
 ## `cne storage explain`
 
@@ -733,15 +778,24 @@
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
-| `--keep` | `5` | — |
+| `--keep` | `—` | 每个数据集保留的代数；默认取 [storage.retention].keep_generations。 |
+
+## `cne storage merge-files`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `datasets` | `—` | 位置参数 |
+| `--min-files` | `—` | 合并文件数不少于这个值的分区（默认 4）。 |
+| `--apply` | `False` | 发布合并结果；不加这个参数时只报告会合并哪些分区。 |
 
 ## `cne storage plan`
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
-| `--keep` | `5` | — |
-| `--phase` | `mark` | — |
+| `--keep` | `—` | 每个数据集保留的代数；默认取 [storage.retention].keep_generations。 |
+| `--phase` | `—` | — |
 
 ## `cne storage raw-external`
 
@@ -752,6 +806,34 @@
 | `--source` | `—` | 必填 |
 | `--root` | `—` | 必填 |
 | `--format` | `pdf` | — |
+
+## `cne storage refresh`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+
+## `cne storage release`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `object_ids` | `—` | 必填；位置参数 |
+| `--note` | `—` | 必填；为何不再需要这项保护。 |
+
+## `cne storage sync-catalog`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `--create` | `False` | 湖目录不存在时先创建；首次运行会复制全部数据集。 |
+
+## `cne storage verify-catalog`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `--dataset` | `—` | 只核对这个数据集的修订。 |
 
 ## `cne ths-official backfill`
 

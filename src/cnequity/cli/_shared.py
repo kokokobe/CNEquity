@@ -229,6 +229,9 @@ def _progress_logging(quiet: bool = False, *, take_over: bool = True) -> bool:
     )
     for noisy in ("httpx", "httpcore", "urllib3", "curl_cffi"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
+    from cnequity.progress import enable_stack_dumps
+
+    enable_stack_dumps()
     if not quiet:
         from cnequity.progress import start_heartbeat
 
@@ -302,10 +305,10 @@ def parse_date_option(value: str | None, flag: str) -> date | None:
 
 
 def attach_revision_retention(config, payload: dict) -> None:
-    """Record configured generation retention on a finished publish.
+    """Delete generations beyond ``[storage.retention].keep_generations`` after a publish.
 
-    Off by default. A failure is written onto *payload* and stderr; it does
-    not change the publish that already completed.
+    On by default (keep 5); 0 turns it off. A failure is written onto *payload*
+    and stderr; it does not change the publish that already completed.
     """
     from cnequity.storage.revisions import apply_configured_revision_retention
 
@@ -368,3 +371,29 @@ def star_hint_once(cfg) -> None:
         ).format(STAR_URL=STAR_URL),
         err=True,
     )
+
+
+def emit_json(payload, **dumps_options) -> None:
+    """Print a command's JSON result, and hand it to the dashboard job too.
+
+    Prints ``json.dumps(payload, **dumps_options)`` exactly as the command did.
+    A dashboard job sets ``CNE_RESULT_PATH``; the same payload is then written
+    there, so the job reads the result instead of scraping the last JSON object
+    out of everything the command printed. The last call wins, as the last
+    printed object did.
+    """
+    import json
+    import os
+
+    click.echo(json.dumps(payload, **dumps_options))
+    target = os.environ.get("CNE_RESULT_PATH")
+    if target:
+        from cnequity.storage.atomic import write_json_atomic
+
+        write_json_atomic(Path(target), payload, default=str, ensure_ascii=False)
+
+
+#: ``--apply`` for commands that preview by default (the repairs, ``import``).
+apply_option = click.option(
+    "--apply", is_flag=True, help=N_("Run it; without this only the plan is printed.")
+)

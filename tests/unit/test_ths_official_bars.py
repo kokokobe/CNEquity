@@ -202,7 +202,7 @@ def _joined(rows):
 
 
 def test_a_dispute_the_third_source_backs_is_switched():
-    from cnequity.steps.bars import _withhold_unbacked_disputes
+    from cnequity.steps.bars.index_history import _withhold_unbacked_disputes
 
     day = date(2010, 6, 1)
     joined = _joined(
@@ -219,7 +219,7 @@ def test_a_dispute_the_third_source_backs_is_switched():
 
 def test_a_dispute_the_third_source_contradicts_is_withheld():
     """Taking the peer blindly would import 178 known regressions."""
-    from cnequity.steps.bars import _withhold_unbacked_disputes
+    from cnequity.steps.bars.index_history import _withhold_unbacked_disputes
 
     day = date(2010, 6, 1)
     joined = _joined(
@@ -235,7 +235,7 @@ def test_a_dispute_the_third_source_contradicts_is_withheld():
 
 def test_a_dispute_with_no_third_opinion_keeps_the_existing_value():
     """Silence is not consent: an unjudged dispute is not worth a provenance win."""
-    from cnequity.steps.bars import _withhold_unbacked_disputes
+    from cnequity.steps.bars.index_history import _withhold_unbacked_disputes
 
     day = date(2010, 6, 1)
     joined = _joined(
@@ -253,7 +253,7 @@ def test_a_dispute_with_no_third_opinion_keeps_the_existing_value():
 
 
 def test_an_undisputed_row_switches_for_provenance_alone():
-    from cnequity.steps.bars import _withhold_unbacked_disputes
+    from cnequity.steps.bars.index_history import _withhold_unbacked_disputes
 
     day = date(2010, 6, 1)
     joined = _joined(
@@ -413,7 +413,7 @@ def test_a_failed_request_is_not_counted_as_the_peer_lacking_the_rows(tmp_path, 
         return curated.with_columns(pl.lit("ths").alias("source")).lazy()
 
     monkeypatch.setattr("cnequity.query.parquet_scan.scan_parquet_root", _scan)
-    monkeypatch.setattr("cnequity.query.canonical.dedupe_lazy_by_primary_key", lambda lf, ds: lf)
+    monkeypatch.setattr("cnequity.domain.canonical.dedupe_lazy_by_primary_key", lambda lf, ds: lf)
 
     out = bars_mod.repair_deep_history_ths_official(cfg, "run-1", start=day, end=day, dry_run=True)
 

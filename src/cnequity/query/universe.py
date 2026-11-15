@@ -7,6 +7,7 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.domain.market_profile import exchange_start
 from cnequity.domain.symbols import (
     CDR_PREFIXES,
@@ -15,15 +16,11 @@ from cnequity.domain.symbols import (
     PREFIX_WHITELIST,
 )
 from cnequity.domain.trading_status import risk_warning_expr
-from cnequity.query.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.query.parquet_scan import (
     collect_parquet_root,
-    coverage_start_from_partitions,
-    list_partitions,
     scan_parquet_root,
 )
 from cnequity.storage.read_context import ReadContext, read_root
-from cnequity.storage.revisions import resolve_committed_root
 
 # Statuses a tradable-universe query drops. ST no longer lives in `status`, so
 # the risk-warning test is a separate predicate (`_excluded_status_expr`) that
@@ -90,26 +87,58 @@ def _load_instruments(config: Config, read_context: ReadContext | None = None) -
         return pl.DataFrame()
 
 
-def _load_trading_status(
+def _date_bound(
     config: Config,
+    dataset: str,
+    date_col: str,
     *,
-    trade_date: date | None = None,
-) -> pl.DataFrame:
-    root = config.curated_root / "trading_status"
-    try:
-        return dedupe_by_primary_key(
-            collect_parquet_root(
-                root,
-                partition_col="trade_date",
-                start=trade_date,
-                end=trade_date,
-                dataset="trading_status",
-                meta_root=config.meta_root,
-            ),
-            "trading_status",
+    latest: bool,
+    read_context: ReadContext | None = None,
+) -> date | None:
+    """The earliest (or latest) *date_col* in the published rows of *dataset*.
+
+    Walks the published file groups from the matching end and scans one group's
+    window at a time, so the common answer reads one partition, from the catalog
+    or a generation alike. A daily bar counts only when traded: an edge partition
+    can hold nothing but zero-volume suspension placeholders.
+    """
+    from cnequity.domain.datasets import DATASETS
+    from cnequity.storage.published import published
+
+    found = published(config, dataset, read_context)
+    if not found.groups:
+        return None
+    root = read_root(config, dataset, read_context)
+    traded = dataset == "daily_bars" and date_col == "trade_date"
+    pick = pl.col(date_col).max() if latest else pl.col(date_col).min()
+
+    def scan(start: date | None = None, end: date | None = None) -> date | None:
+        frame = scan_parquet_root(
+            root,
+            partition_col=DATASETS[dataset].partition_col,
+            start=start,
+            end=end,
+            traded_only=traded,
+            dataset=dataset,
+            meta_root=config.meta_root,
+            committed=False,
         )
-    except FileNotFoundError:
-        return pl.DataFrame()
+        return frame.select(pick).collect().item()
+
+    bounded = DATASETS[dataset].partition_col == date_col and all(
+        group.low is not None and group.high is not None for group in found.groups
+    )
+    if not bounded:
+        return scan()
+    if found.from_catalog and not traded:
+        # Catalog statistics are the stored values themselves, not a period.
+        return max(g.high for g in found.groups) if latest else min(g.low for g in found.groups)
+    groups = sorted(found.groups, key=lambda group: group.high if latest else group.low)
+    for group in reversed(groups) if latest else groups:
+        value = scan(group.low, group.high)
+        if value is not None:
+            return value
+    return None
 
 
 def coverage_start_date(
@@ -118,64 +147,8 @@ def coverage_start_date(
     *,
     date_col: str = "trade_date",
 ) -> date | None:
-    """Earliest *date_col* present in curated *dataset*, if any."""
-    root = resolve_committed_root(
-        config.curated_root / dataset,
-        dataset=dataset,
-        meta_root=config.meta_root,
-    )
-    if not root.exists():
-        return None
-
-    # A day partition's directory value is the exact date it can contain. A
-    # month/year/quarter directory is only a container, though: using its
-    # theoretical start would claim coverage before the first real row. Mixed
-    # layouts and loose root-level files need the same exact scan.
-    parts = list_partitions(root, date_col, resolve=False)
-    if (
-        dataset != "daily_bars"
-        and parts
-        and all(part.start == part.end for part in parts)
-        and not list(root.glob("*.parquet"))
-    ):
-        return coverage_start_from_partitions(root, date_col)
-    if (
-        dataset == "daily_bars"
-        and date_col == "trade_date"
-        and parts
-        and all(part.start == part.end for part in parts)
-        and not list(root.glob("*.parquet"))
-    ):
-        # Day partitions bound the scan exactly. Keep walking from the front
-        # because the earliest partition can contain only zero-volume
-        # suspension placeholders, which do not establish traded coverage.
-        for part in parts:
-            scan = scan_parquet_root(
-                root,
-                partition_col=date_col,
-                start=part.start,
-                end=part.end,
-                traded_only=True,
-                dataset=dataset,
-                meta_root=config.meta_root,
-                committed=False,
-            )
-            value = scan.select(pl.col(date_col).min()).collect().item()
-            if value is not None:
-                return value
-        return None
-    try:
-        scan = scan_parquet_root(
-            root,
-            partition_col=date_col,
-            traded_only=dataset == "daily_bars" and date_col == "trade_date",
-            dataset=dataset,
-            meta_root=config.meta_root,
-            committed=False,
-        )
-        return scan.select(pl.col(date_col).min()).collect().item()
-    except FileNotFoundError:
-        return None
+    """Earliest *date_col* present in published *dataset*, if any."""
+    return _date_bound(config, dataset, date_col, latest=False)
 
 
 def coverage_end_date(
@@ -185,61 +158,12 @@ def coverage_end_date(
     date_col: str = "trade_date",
     read_context: ReadContext | None = None,
 ) -> date | None:
-    """Latest *date_col* present in curated *dataset*, if any.
+    """Latest *date_col* present in published *dataset*, if any.
 
-    Partition directory bounds are exact only for day partitions. Coarser or
-    mixed layouts must use the date stored in the row; otherwise a partial
-    current month/year can make an incomplete research window look complete.
+    A partial current month or year never stands in for its last day: the bound
+    is the date stored in the rows.
     """
-    root = read_root(config, dataset, read_context)
-    if not root.exists():
-        return None
-    parts = list_partitions(root, date_col, resolve=False)
-    if (
-        dataset != "daily_bars"
-        and parts
-        and all(part.start == part.end for part in parts)
-        and not list(root.glob("*.parquet"))
-    ):
-        return parts[-1].end
-    if (
-        dataset == "daily_bars"
-        and date_col == "trade_date"
-        and parts
-        and all(part.start == part.end for part in parts)
-        and not list(root.glob("*.parquet"))
-    ):
-        # As above, do not trust a final placeholder-only partition. In the
-        # normal lake this reads one Parquet partition instead of every
-        # historical file; the fallback remains fully row-based for mixed or
-        # loose layouts.
-        for part in reversed(parts):
-            scan = scan_parquet_root(
-                root,
-                partition_col=date_col,
-                start=part.start,
-                end=part.end,
-                traded_only=True,
-                dataset=dataset,
-                meta_root=config.meta_root,
-                committed=False,
-            )
-            value = scan.select(pl.col(date_col).max()).collect().item()
-            if value is not None:
-                return value
-        return None
-    try:
-        scan = scan_parquet_root(
-            root,
-            partition_col=date_col,
-            traded_only=dataset == "daily_bars" and date_col == "trade_date",
-            dataset=dataset,
-            meta_root=config.meta_root,
-            committed=False,
-        )
-        return scan.select(pl.col(date_col).max()).collect().item()
-    except FileNotFoundError:
-        return None
+    return _date_bound(config, dataset, date_col, latest=True, read_context=read_context)
 
 
 def trading_status_coverage_start(config: Config) -> date | None:
@@ -254,13 +178,7 @@ def st_coverage_start(config: Config) -> date | None:
     descriptive positive-label boundary; strict historical research must use a
     complete versioned ST evidence receipt instead of this minimum date.
     """
-    root = resolve_committed_root(
-        config.curated_root / "trading_status",
-        dataset="trading_status",
-        meta_root=config.meta_root,
-    )
-    if not root.exists():
-        return None
+    root = read_root(config, "trading_status", None)
     try:
         status = dedupe_lazy_by_primary_key(
             scan_parquet_root(
@@ -280,64 +198,6 @@ def st_coverage_start(config: Config) -> date | None:
         )
     except FileNotFoundError:
         return None
-
-
-def tradable_symbols_on_date(
-    config: Config,
-    trade_date: date,
-    *,
-    universe: str = "all_a",
-    strict: bool = False,
-) -> pl.DataFrame | None:
-    """Return ``symbol`` rows tradable on *trade_date* for the given universe rule.
-
-    Applies list/delist dates from ``instruments``. ST/suspended filtering uses
-    ``trading_status`` only when rows exist for *trade_date*; strict historical
-    research additionally requires a complete ST evidence receipt.
-    """
-    if universe not in SUPPORTED_UNIVERSES:
-        raise ValueError(
-            f"unsupported universe: {universe!r} "
-            f"(supported: {', '.join(sorted(SUPPORTED_UNIVERSES))})"
-        )
-
-    instruments = _load_instruments(config)
-    if instruments.is_empty():
-        if strict:
-            raise UniverseCoverageError(f"{universe} universe requires curated instruments")
-        return None
-
-    out = (
-        instruments.filter(_all_a_symbol_expr(universe=universe))
-        .with_columns(_exchange_listing_expr().alias("list_date"))
-        .filter(pl.col("list_date").is_null() | (pl.col("list_date") <= trade_date))
-        .filter(pl.col("delist_date").is_null() | (pl.col("delist_date") >= trade_date))
-        .select("symbol")
-    )
-    if out.is_empty():
-        return pl.DataFrame(schema={"symbol": pl.Utf8})
-
-    status = _load_trading_status(config, trade_date=trade_date)
-    if status.is_empty():
-        if strict:
-            raise UniverseCoverageError(
-                f"{universe} universe has no trading_status coverage for {trade_date.isoformat()}"
-            )
-        return out
-
-    if strict:
-        covered_symbols = set(status.get_column("symbol").drop_nulls().to_list())
-        missing_symbols = sorted(set(out.get_column("symbol").to_list()) - covered_symbols)
-        if missing_symbols:
-            raise UniverseCoverageError(
-                f"{universe} universe trading_status is missing {len(missing_symbols)} "
-                f"symbol(s) for {trade_date.isoformat()}, first={missing_symbols[0]}"
-            )
-
-    bad = status.filter((~pl.col("is_trading")) | _excluded_status_expr(status.columns))["symbol"]
-    if not bad.is_empty():
-        out = out.filter(~pl.col("symbol").is_in(bad))
-    return out
 
 
 def _exchange_listing_expr() -> pl.Expr:

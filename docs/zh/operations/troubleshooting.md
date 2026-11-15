@@ -63,7 +63,9 @@ cne status --datasets
 | 现象 | 原因 | 处理 |
 |------|------|------|
 | 日志 `worker pool broke (likely OOM under load); retrying … serially` | 一个子进程退出导致 worker 池不可用 | 未完成批次会串行重试；保留日志检查 OOM 和仍失败的范围，不要手工删除成功批次 |
-| macOS 上频繁 OOM / 池崩溃 | TDX 客户端非 fork-safe + `workers>1` | `cne config validate` **拒绝** Darwin 上 `workers>1`；生产用 `workers = 1`（见 runbook / `daily_pipeline.sh`） |
+| 日志 `no batch finished and no worker reported progress for …; killing the worker pool` | worker 挂住但没有退出，`[orchestrator].batch_stall_seconds`（默认 600 秒）内既没有批次完成也没有心跳 | 未完成批次已在当前进程内重跑；日志里写着卡住的批次号。反复出现时在 `[orchestrator]` 设 `tdx_daily_backend = "thread"` 并提交 issue |
+| `daily_bars` 长时间只有 `still working`，没有 `N/M batches` | 某个批次停住了 | 看 `still working` 下一行：哪个批次多久没报告进度、是哪些代码。要看调用栈，按日志提示运行 `kill -USR1 <pid>`（Linux/macOS），所有线程的栈写到 stderr；对 worker 子进程（`ps -ef --forest` 查 pid）同样有效 |
+| macOS 上频繁 OOM / 池崩溃 | TDX 客户端非 fork-safe + `workers>1` | `cne config validate` **拒绝** Darwin 上 `workers>1`；生产用 `workers = 1`（见 runbook） |
 | Windows 上 `import fcntl` / 文件锁失败 | 旧版用 Unix-only `fcntl.flock` | 升级到含 `cnequity.file_lock` 的版本；锁在 Win/POSIX 上语义一致 |
 | Windows 上 DuckDB 视图空 / 路径错 | 反斜杠进了 `read_parquet` SQL | 新版本用 `as_posix()`；确认 `data.root` 可读写后重跑 `cne init` / 刷新视图 |
 | Windows 上 PowerShell `&&` 语法错误 | PS 5.1 不支持 `&&` | 分行执行，或用 PowerShell 7+ / cmd |
@@ -72,7 +74,7 @@ cne status --datasets
 
 | 可能原因 | 检查 | 处理 |
 |----------|------|------|
-| 数据仍在 staging | `ls staging/*/run_id=*` | `cne run compact` 发布所有已结束未发布的 run，或 `cne run retry`；**先 compact 再** `cne run clean`（勿 `--force`，否则 demote 后只能重抓） |
+| 数据仍在 staging | `ls staging/*/run_id=*` | `cne run compact` 发布所有已结束未发布的 run，或 `cne run retry`；**先 compact 再** `cne run clean`（未合并的 staging 不会被删，`--force` 只把它列进预览） |
 | 分组 run 未 compact | 组 steps 是否含 `compact` | 配置修正后重跑组 |
 | compact 被 gate 跳过 | `cne status` 看 failed batch | `cne run retry --run-id <id>` |
 | 路径错误 | `config.data_root` | `cne config path` 查看实际生效的配置和数据目录 |
@@ -141,7 +143,7 @@ EOF
   uv run cne run daily --group core --trade-date 2026-07-17
   ```
 
-  全组补跑：`scripts/scheduler/daily_pipeline.sh 2026-07-17`（或 `CNE_TRADE_DATE=...`）。
+  全组补跑：`cne run daily --trade-date 2026-07-17`。
   **不要**对漏跑日随便加 `--backfill`：东财 CA 全量扫描在海外常直接失败。
   实际调度组应依据当前出口的可达性选择；未成功采集的数据保留缺口，不能仅凭地域将滞后标为正常。
 
@@ -224,7 +226,7 @@ Findings 文件：`meta/quality/findings/{run_id}.json`
 ## 症状：磁盘不足 / staging 膨胀
 
 1. `cne run compact`：自动找出并发布所有已结束、有 staging、还没有成功 compact 的 run
-2. `cne run clean` 先列出候选。交互终端里会分两次询问：第一次删超出保留数的历史版本，第二次删已经合并且不在使用中的 staging。正在使用的一代和任何仍在使用的 staging 不会自动删除。来源快照、日志、orphan 和未完成的 run 仍只列出。回补和日更默认只留每个数据集最近 5 代（[`[storage.retention].keep_generations`](../getting-started/configuration.md#storage-retention)），不碰 staging，也不删当前正在读的一代。小磁盘把这个数改小；要全部留下则设为 `0`。最近 5 代里不是当前指针的版本，到 serve 存储运维页确认删除。`cne storage inspect` 的 `exclusive_bytes` 是删掉这一代实际能腾出的字节。磁盘不够写这次发布时，命令会直接说明还差多少，不会只退出 1。
+2. `cne run clean` 先列出候选。交互终端里按类别逐一询问：超出保留数的历史版本、已经合并且不在使用中的 staging、过期日志、过期来源快照、无人持有的过期运行锁。正在使用的一代和任何仍在使用的 staging 不会自动删除。orphan 和未完成的 run 仍只列出。回补和日更默认只留每个数据集最近 5 代（[`[storage.retention].keep_generations`](../getting-started/configuration.md#storage-retention)），不碰 staging，也不删当前正在读的一代。小磁盘把这个数改小；要全部留下则设为 `0`。最近 5 代里不是当前指针的版本，到 serve 存储运维页确认删除。`cne storage inspect` 的 `exclusive_bytes` 是删掉这一代实际能腾出的字节。磁盘不够写这次发布时，命令会直接说明还差多少，不会只退出 1。
 3. incomplete / 未 compact 的失败 run 默认保留供 `cne run retry`；只有确认可丢弃时才 `--force`
 4. 压缩或归档旧 `meta/source_snapshots/`（长期会膨胀）
 5. curated 勿删；用 backfill 重采而非部分删除

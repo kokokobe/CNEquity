@@ -233,16 +233,13 @@ def compute_futures_continuous(
 
 
 def _curated(config, dataset: str) -> pl.DataFrame | None:
-    from cnequity.storage.read_context import read_root
+    from cnequity.domain.canonical import dedupe_by_primary_key
+    from cnequity.storage.published import published
 
-    root = read_root(config, dataset)
-    files = list(root.glob("**/*.parquet")) if root.exists() else []
-    if not files:
+    scan = published(config, dataset).scan()
+    if scan is None:
         return None
-    from cnequity.query.canonical import dedupe_by_primary_key
-    from cnequity.query.parquet_scan import scan_parquet_files
-
-    return dedupe_by_primary_key(scan_parquet_files(files).collect(), dataset)
+    return dedupe_by_primary_key(scan.collect(), dataset)
 
 
 def derive_futures_continuous(config) -> dict:
@@ -252,7 +249,7 @@ def derive_futures_continuous(config) -> dict:
     from each product's first session, so extending the tail alone would carry
     forward any history a backfill has since changed.
     """
-    from cnequity.domain.partitions import partition_value
+    from cnequity.domain.datasets import DATASETS
     from cnequity.domain.schemas import validate_dataframe, with_provenance
     from cnequity.file_lock import lake_mutation_lock
     from cnequity.storage.parquet import CuratedWriter
@@ -288,13 +285,13 @@ def derive_futures_continuous(config) -> dict:
         for (period,), group in (
             frame.with_columns(
                 pl.col("trade_date")
-                .map_elements(lambda d: partition_value(d, "month"), return_dtype=pl.Utf8)
+                .map_elements(DATASETS["futures_continuous"].partition_for, return_dtype=pl.Utf8)
                 .alias("_p")
             )
             .partition_by("_p", as_dict=True)
             .items()
         ):
-            keep.add(f"trade_date={period}")
+            keep.add(f"{DATASETS['futures_continuous'].partition_col}={period}")
             writer.write_partition(
                 "futures_continuous", "trade_date", period, group.drop("_p"), "part-000.parquet"
             )

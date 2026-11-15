@@ -11,6 +11,9 @@ column, so a ``trade_date=2024`` directory next to a Date column raises
 
 from __future__ import annotations
 
+import os
+import threading
+import time
 from datetime import date
 from pathlib import Path
 
@@ -21,6 +24,7 @@ from cnequity.domain.datasets import granularity_for_dataset
 from cnequity.domain.partitions import (
     Partition,
     parse_partition,
+    partition_value,
 )
 from cnequity.storage.revisions import resolve_committed_root
 
@@ -59,7 +63,11 @@ def dataset_has_parquet(
         if committed
         else Path(root)
     )
-    return resolved.exists() and any(resolved.rglob("*.parquet"))
+    if resolved.exists() and any(resolved.rglob("*.parquet")):
+        return True
+    # A published revision the lake catalog holds has data whether or not its
+    # generation directory is on disk.
+    return _scan_catalog_files(resolved, config_root=meta_root) is not None
 
 
 def parquet_glob(root: Path) -> str:
@@ -105,17 +113,66 @@ def list_partitions(
     """
     if resolve:
         root = _resolved_root(root)
-    if not root.exists():
+    try:
+        mtime_ns = os.stat(root).st_mtime_ns
+    except FileNotFoundError:
+        # A revision published only into the lake catalog has no directories;
+        # its partitions are the dataset's own periods that hold rows.
+        return _catalog_partitions(Path(root), partition_col)
+    return list(_cached_partitions(str(root), partition_col, mtime_ns))
+
+
+def _catalog_partitions(root: Path, partition_col: str) -> list[Partition]:
+    from cnequity.query.catalog_read import catalog_partition_values, generation_identity
+
+    identity = generation_identity(root)
+    if identity is None:
         return []
+    meta = root.parents[3]
+    values = catalog_partition_values(_ConfigRoots(meta), *identity, column=partition_col)
+    parts = [part for part in map(parse_partition, values or []) if part is not None]
+    return sorted(parts, key=lambda p: p.start)
+
+
+# A directory's mtime changes whenever an entry is added, removed or renamed,
+# so it keys the listing safely for both committed generations (immutable) and
+# legacy mutable roots. Day-partitioned datasets hold ~8k directories; listing
+# them once per process instead of several times per read is most of a
+# single-symbol load.
+#
+# Only once the mtime is old enough, though. Linux stamps directories from a
+# coarse clock (a few milliseconds), so two partitions created within one tick
+# leave the mtime where the first one put it, and a listing cached in between
+# would hide the second. Within this window the directory is listed afresh and
+# nothing is cached — git's answer to the same "racy" timestamps.
+_PARTITION_CACHE: dict[tuple[str, str], tuple[int, tuple[Partition, ...]]] = {}
+_PARTITION_CACHE_MAX = 256
+_RACY_NS = 2_000_000_000
+
+
+def _cached_partitions(root: str, partition_col: str, mtime_ns: int) -> tuple[Partition, ...]:
+    key = (root, partition_col)
+    settled = time.time_ns() - mtime_ns >= _RACY_NS
+    hit = _PARTITION_CACHE.get(key)
+    if settled and hit is not None and hit[0] == mtime_ns:
+        return hit[1]
     prefix = f"{partition_col}="
     out: list[Partition] = []
-    for entry in root.iterdir():
-        if not entry.is_dir() or not entry.name.startswith(prefix):
-            continue
-        part = parse_partition(entry.name[len(prefix) :])
-        if part is not None:
-            out.append(part)
-    return sorted(out, key=lambda p: p.start)
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if not entry.name.startswith(prefix) or not entry.is_dir():
+                continue
+            part = parse_partition(entry.name[len(prefix) :])
+            if part is not None:
+                out.append(part)
+    parts = tuple(sorted(out, key=lambda p: p.start))
+    if not settled:
+        _PARTITION_CACHE.pop(key, None)
+        return parts
+    if len(_PARTITION_CACHE) >= _PARTITION_CACHE_MAX:
+        _PARTITION_CACHE.clear()
+    _PARTITION_CACHE[key] = (mtime_ns, parts)
+    return parts
 
 
 def partition_dir(root: Path, partition_col: str, value: str) -> Path:
@@ -177,6 +234,49 @@ def partition_files_in_range(
     return files
 
 
+# Footer schemas by file identity. Reading 11k footers was ~1 s of every
+# daily_bars history read. A committed generation's files are never rewritten
+# in place (new generations link or copy), and the key includes inode, size and
+# mtime, so a replaced or edited file is a miss rather than a stale hit.
+_SCHEMA_CACHE: dict[tuple[str, int, int, int], pl.Schema] = {}
+_SCHEMA_CACHE_MAX = 250_000
+_SCHEMA_CACHE_LOCK = threading.Lock()
+
+
+def _footer_schema(path: str) -> pl.Schema:
+    stat = os.stat(path)
+    key = (path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    with _SCHEMA_CACHE_LOCK:
+        hit = _SCHEMA_CACHE.get(key)
+    if hit is not None:
+        return hit
+    schema = pl.read_parquet_schema(path)
+    with _SCHEMA_CACHE_LOCK:
+        if len(_SCHEMA_CACHE) >= _SCHEMA_CACHE_MAX:
+            _SCHEMA_CACHE.clear()
+        _SCHEMA_CACHE[key] = schema
+    return schema
+
+
+def _additive_union(schemas: list[pl.Schema]) -> pl.Schema | None:
+    """The columns of every schema, in first-seen order, when no dtype conflicts.
+
+    First-seen order is the order ``pl.concat(how="diagonal_relaxed")`` gives
+    across files in this order, so a scan against this schema returns the same
+    columns in the same places. A column whose dtype differs between files
+    needs ``diagonal_relaxed``'s supertype, so then there is no union: None.
+    """
+    union: dict[str, pl.DataType] = {}
+    for schema in schemas:
+        for name, dtype in schema.items():
+            seen = union.get(name)
+            if seen is None:
+                union[name] = dtype
+            elif seen != dtype:
+                return None
+    return pl.Schema(union)
+
+
 def _scan_parquet_paths(
     files: list[Path],
     *,
@@ -196,7 +296,7 @@ def _scan_parquet_paths(
     if not paths:
         raise FileNotFoundError("no parquet files to scan")
     try:
-        schemas = [pl.read_parquet_schema(path) for path in paths]
+        schemas = [_footer_schema(path) for path in paths]
     except Exception:
         # Keep construction lazy when a file is corrupt. Dataset audit first
         # identifies and removes unreadable files before collecting the frame;
@@ -209,6 +309,16 @@ def _scan_parquet_paths(
         )
     if all(schema == schemas[0] for schema in schemas[1:]):
         return pl.scan_parquet(paths, hive_partitioning=hive)
+    union = _additive_union(schemas)
+    if union is not None:
+        # The files differ only by columns some of them lack (daily_bars before
+        # ``pre_close``). One scan against the union schema inserts the nulls
+        # itself. The diagonal union below built one scan per run of equal
+        # schemas, and the two daily_bars schemas interleave by date into
+        # ~4,000 runs: a one-symbol history read spent ~1.7 s just planning.
+        return pl.scan_parquet(
+            paths, hive_partitioning=hive, schema=union, missing_columns="insert"
+        )
     scans: list[pl.LazyFrame] = []
     # Preserve file order (canonical tie-breaking depends on it), while
     # avoiding thousands of optimizer branches for a mostly uniform history.
@@ -260,6 +370,18 @@ def scan_parquet_root(
         msg = f"no parquet data under {root}"
         raise FileNotFoundError(msg)
 
+    lf = _scan_catalog_files(root, config_root=meta_root)
+    if lf is not None:
+        return _filter_scan(
+            lf,
+            partition_col=partition_col,
+            start=start,
+            end=end,
+            symbols=symbols,
+            traded_only=traded_only,
+            logical_dataset=logical_dataset,
+        )
+
     partitioned = uses_hive_partitions(root, partition_col, resolve=False)
     use_hive = (
         (partitioned and _all_day_partitions(root, partition_col, resolve=False))
@@ -305,12 +427,41 @@ def scan_parquet_root(
 
     # Still filter on the column: a coarse partition covers days outside the
     # window, and pruning alone would over-return at the period edges.
+    return _filter_scan(
+        lf,
+        partition_col=partition_col,
+        start=start,
+        end=end,
+        symbols=symbols,
+        traded_only=traded_only,
+        logical_dataset=logical_dataset,
+    )
+
+
+def _filter_scan(
+    lf: pl.LazyFrame,
+    *,
+    partition_col: str | None,
+    start: date | None,
+    end: date | None,
+    symbols: list[str] | None,
+    traded_only: bool,
+    logical_dataset: str,
+) -> pl.LazyFrame:
     if partition_col and (start is not None or end is not None):
-        if partition_col in lf.collect_schema().names():
-            if start is not None:
-                lf = lf.filter(pl.col(partition_col) >= start)
-            if end is not None:
-                lf = lf.filter(pl.col(partition_col) <= end)
+        schema = lf.collect_schema()
+        if partition_col in schema.names():
+            low, high = start, end
+            if schema[partition_col] == pl.String:
+                # A report period is stored as its directory label (``2026Q3``),
+                # and labels sort as text. Comparing the column to a date raised.
+                granularity = granularity_for_dataset(logical_dataset)
+                low = partition_value(start, granularity) if start is not None else None
+                high = partition_value(end, granularity) if end is not None else None
+            if low is not None:
+                lf = lf.filter(pl.col(partition_col) >= low)
+            if high is not None:
+                lf = lf.filter(pl.col(partition_col) <= high)
     if symbols and "symbol" in lf.collect_schema().names():
         lf = lf.filter(pl.col("symbol").is_in(symbols))
     if traded_only:
@@ -325,6 +476,45 @@ def scan_parquet_root(
         if "volume" in columns:
             lf = lf.filter((pl.col("volume") > 0) | pl.col("volume").is_null())
     return lf
+
+
+def _scan_catalog_files(root: Path, *, config_root: Path | None) -> pl.LazyFrame | None:
+    """Scan the lake catalog's files for this generation, when the catalog holds it.
+
+    The catalog's files carry exactly the generation's rows (checked by the
+    sync and by ``Catalog.data_files``), sorted by key, so a filtered scan
+    skips row groups the generation's per-partition files could not.
+    """
+    from cnequity.query.catalog_read import generation_identity, published_files
+
+    identity = generation_identity(Path(root))
+    meta = Path(config_root) if config_root is not None else None
+    if identity is None:
+        return None
+    if meta is None:
+        # ``<data>/meta/revisions/data/<dataset>/<revision>``
+        meta = Path(root).parents[3]
+    found = published_files(_ConfigRoots(meta), *identity)
+    if found is None:
+        return None
+    files, schema = found
+    return pl.scan_parquet(
+        files,
+        schema=schema,
+        hive_partitioning=False,
+        missing_columns="insert",
+        extra_columns="ignore",
+    )
+
+
+class _ConfigRoots:
+    """The roots the catalog reader needs, derived from a metadata root."""
+
+    def __init__(self, meta_root: Path):
+        self.meta_root = meta_root
+        self.data_root = meta_root.parent
+        self.curated_root = self.data_root / "curated"
+        self.derived_root = self.data_root / "derived"
 
 
 def scan_parquet_files(

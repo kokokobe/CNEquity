@@ -71,6 +71,7 @@ Derived paths (computed automatically in code, no config needed):
 | `max_retries` | 3 | Batch-level retry count |
 | `retry_backoff_seconds` | 5 | Retry backoff |
 | `batch_stale_seconds` | 3600 | A running batch with no heartbeat times out → stale → failed; the compact gate skips unfinished datasets. **Crashed runs are not bound by this window**: a run holds a lock throughout, and once the process dies it is reclaimed within 60 seconds |
+| `batch_stall_seconds` | 600 | Linux process pool for `daily_bars` only: when no batch finishes and no worker heartbeats for this long, the workers are killed and the unfinished batches are retried in-process, with the stuck batch ids in the log. Workers heartbeat before every symbol and each symbol request is capped at 30 seconds, so a healthy sweep never comes close. `0` turns it off |
 
 ## `[tdx_protocol]`
 
@@ -110,7 +111,7 @@ Main sources and request channels in the template:
 | `ths_official` | **THS official API (keyed)**, see [`cne ths-official`](../reference/cli.md#cne-ths-official) |
 | `sw` / `cni` | Shenwan historical industry and CNI historical constituent files; default interval 1 second, a single request in flight |
 | `futures_exchange` | Futures exchange files, with per-host rate limiting and caching |
-| `tushare` | Optional Tushare Pro: BJ historical ST evidence (`stock_st`). Requires a token: the environment variable `TUSHARE_TOKEN` or `token_file`; do not put credentials in the config |
+| `tushare` | Optional Tushare Pro: BJ historical ST evidence (`stock_st`) and `broker_forecasts` (`report_rc`). Requires your own token: the environment variable `TUSHARE_TOKEN` or `token_file`; do not put credentials in the config. Without a token no request is sent. `api_url` defaults to `https://api.tushare.pro`; set it only for another compatible server. Tushare datasets filled only by `cne backfill` and absent from the daily schedule are not stale, and `cne serve` does not prompt for them |
 
 
 | Key | Description |
@@ -120,6 +121,7 @@ Main sources and request channels in the template:
 | `js_runtime` (ths) | Optional. Path to Deno used to generate the THS `hexin-v` token; if unset, it searches `PATH` and common install locations. The token script runs in Deno **with no permissions at all** (no file read/write, no network, no environment variables). Without Deno, the THS fund-flow fallback fails and is logged, without affecting other data |
 | `ths_data` (rate-limit channel) | THS data center pages (fund-flow fallback) default to 3 seconds per page and share 1 concurrency slot with other THS pages; adjust with `[sources.ths_data] min_interval_seconds` |
 | `proxy` (eastmoney) | Optional HTTP(S) proxy URL, applied to all EastMoney hosts. Set it according to your own network conditions; if unset, `HTTPS_PROXY` still works. A rotating proxy must not be used in place of cooldowns |
+| `proxy_hosts` (eastmoney) | Optional. Only these hosts use `proxy` (a host name also covers its subdomains); the other EastMoney hosts connect directly and ignore `HTTPS_PROXY`. For example `["push2.eastmoney.com", "push2his.eastmoney.com", "push2delay.eastmoney.com"]` keeps the datacenter and announcements reachable while the proxy is down, when they answer directly. If unset, every EastMoney host uses the proxy |
 | `push2_paused` (eastmoney) | Off by default, i.e. requests are allowed. When on, push2 / push2his / push2delay requests fail locally and are never sent; use it to stop requests and cool down when the egress IP is banned. datacenter and other EastMoney hosts are unaffected. The environment variable `CNE_PUSH2_PAUSED=1` has the same effect; both the daily update and the evening catch-up honor the local config and this environment variable, and the catch-up never turns push2 back on by itself |
 | `push2_breaker` (eastmoney) | On by default. After the first push2-family rejection (403 / 429 / 5xx, connection dropped, timeout), no push2 host is requested for the rest of the day (local time, until midnight), and it does not switch to a backup host |
 | `push2_daily_budget` (eastmoney) | Default 150. Daily (local time) request cap for the push2 family, accumulated across processes; it stops when exhausted. 0 means unlimited. Set the cap from this machine's ledger; do not borrow another lake's allowance |
@@ -135,7 +137,7 @@ Main sources and request channels in the template:
 | `backfill` (ths_official) | **Off** by default. It changes the lake's contents, so it must be turned on explicitly. Holding credentials, enabling the source and allowing it to modify data are three separate decisions |
 | `api_key` / `api_key_file` (ths_official) | Prefer the environment variable `HITHINK_FINANCE_API_KEY` or `api_key_file` over writing it into the config |
 
-The fetch settings in `cne serve` only change `enabled` for TDX, the local QMT bridge, EastMoney, Sina daily bars, Baostock, the BSE website, THS pages and CNINFO, plus EastMoney's `push2_paused`. The minute-bar, trade-tick and futures switches and `[universe] ingest` / `ingest_listed_funds` / `ingest_eligible_etfs` are on that page too. Before confirming, it lists the differences, and it backs up before writing; intervals, budgets, breakers and credentials are left untouched. The environment variable `CNE_PUSH2_PAUSED=1` still takes precedence over the pause switch in the config.
+The fetch settings in `cne serve` change `enabled` for TDX, the local QMT bridge, EastMoney, Sina daily bars, Baostock, the BSE website, THS pages and CNINFO, plus EastMoney's `push2_paused`. Tushare and the THS official API are under Paid sources, off by default, and the page changes only each one's `enabled`. Each shows whether its key is configured and the last check result; a check sends one small request and records only a short digest of the key in `meta/sources/key-checks.json`. A Tushare key whose last check was rejected takes its datasets off the stale list. The minute-bar, trade-tick and futures switches and `[universe] ingest` / `ingest_listed_funds` / `ingest_eligible_etfs` are on that page too. Before confirming, it lists the differences, and it backs up before writing; intervals, budgets, breakers and credentials are left untouched. The environment variable `CNE_PUSH2_PAUSED=1` still takes precedence over the pause switch in the config.
 
 `cne serve` keeps using the lake it started with. If you edit the config file and change `data.root`, restart serve to switch; until then, every console page shows the new directory from the file next to the one still in use, with the restart command. If the config file cannot be read, the notice gives the line and column of the error. In both cases you can keep browsing the original lake, but the console will not start jobs or change fetch settings or schedules, because a job would read the file and work on the other lake.
 
@@ -344,8 +346,8 @@ a different task family — `cne run events`. There are only two differences, bo
 | `news_wire` | 21:00 | `news_headlines`, `flash_news_wire` | A single real-time page; for intraday freshness, run this group alone at high frequency |
 
 `cne run events` runs each group in the order listed in the config file (each publishing with its own `compact`),
-and `--group <name>` runs just one. `cne run daily` without arguments also runs all event-stream groups after the daily update groups. For the timer, see
-[`scripts/scheduler/events_pipeline.sh`](../operations/scripts.md) and the `com.cnequity.events` agent.
+and `--group <name>` runs just one. `cne run daily` without arguments also runs all event-stream groups after the daily update groups. For scheduled runs, see
+[`[[job.events.schedules]]`](#event-schedules) and `cne schedule install --events`.
 
 `validate_config` enforces two rules here: a group may only contain **calendar-day** datasets
 (`DatasetSpec.session_scope = "calendar"`), and the same step must not appear in both `[job.daily]`
@@ -463,6 +465,12 @@ cne storage raw-external --dataset financial_statement_items --source cninfo \
 By default only new PDF payloads go to the external folder; other responses stay local. The lake stores the registration in `meta/raw_storage.json`, which all archive readers recognize automatically. Historical `payload_path` values stay unchanged and no symlinks are used. Registration does not migrate existing files. Copy them under the external root at their original `payload_path`, verify bytes and hashes, and confirm cloud upload before removing local payloads. Keep the local `.json` source sidecars.
 
 Replay requires the external folder to be available; cloud files may need downloading first. An unavailable folder fails explicitly rather than being recreated empty or fetching the provider again. Portable snapshots materialize external payloads without machine-specific locations, which may download cloud files. macOS manages iCloud synchronization and Remove Download; registration alone does not confirm upload.
+
+## `[storage]` {#storage}
+
+| Key | Default | Description |
+|----|------|------|
+| `publish` | `"generation"` | Experimental. With `"catalog"`, compaction checks out of the lake catalog (`lake/`) only the partitions a run changes, merges into them, and replaces them in one catalog transaction together with the revision records; every dataset of the run publishes in one snapshot and no generation directory is written. A dataset whose published revision the catalog is behind on still publishes as a generation. For now this needs `[quality].publication_gate = "off"` and no `revision_gate`; the first run with it records in `meta/storage.json` that the lake publishes to its catalog, and from then on derivations and repairs publish there too: they still write into the working tree, but publish only from a tree verified at the current revision (rebuilt from the catalog otherwise), and only the partitions they declare. Setting it back to `"generation"` does not move datasets already in the catalog back to generations |
 
 ## `[storage.retention]` {#storage-retention}
 

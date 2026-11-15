@@ -39,7 +39,7 @@ import polars as pl
 from cnequity.config import Config
 from cnequity.file_lock import lake_mutation_lock
 from cnequity.query.parquet_scan import scan_parquet_root
-from cnequity.storage.repairs.orphan_symbols import _publish
+from cnequity.storage.repairs.publish import publish_repair
 from cnequity.storage.revisions import RevisionStore
 
 DATASET = "daily_bars"
@@ -72,7 +72,11 @@ def _default_tdx(names: list[str], lo: date, hi: date, config: Config) -> pl.Dat
 def _default_qmt(names: list[str], lo: date, hi: date, config: Config) -> pl.DataFrame:
     from cnequity.adapters.qmt_bridge import fetch_daily_bars_qmt
 
-    return fetch_daily_bars_qmt(names, lo, hi, config=config)
+    try:
+        return fetch_daily_bars_qmt(names, lo, hi, config=config)
+    except Exception as exc:  # noqa: BLE001 — no bridge is absence evidence, not an outage
+        print(f"QMT bridge unavailable for phantom-bar check: {exc}")
+        return pl.DataFrame()
 
 
 def _first_hand_suspended_keys(status_base, symbols: list[str]) -> set[tuple[str, date]]:
@@ -89,7 +93,7 @@ def _first_hand_suspended_keys(status_base, symbols: list[str]) -> set[tuple[str
         .collect()
     )
     return set(
-        zip(frame.get_column("symbol").to_list(), frame.get_column("trade_date").to_list())
+        zip(frame.get_column("symbol").to_list(), frame.get_column("trade_date").to_list(), strict=False)
     )
 
 
@@ -180,6 +184,7 @@ def repair_phantom_bars(
                 zip(
                     tdx_frame.get_column("symbol").to_list(),
                     tdx_frame.get_column("trade_date").to_list(),
+                    strict=False,
                 )
             )
         qmt_frame = fetch_qmt(names, lo, hi, config=config)
@@ -189,6 +194,7 @@ def repair_phantom_bars(
                 zip(
                     qmt_frame.get_column("symbol").to_list(),
                     qmt_frame.get_column("trade_date").to_list(),
+                    strict=False,
                 )
             )
 
@@ -305,7 +311,7 @@ def repair_phantom_bars(
             return flagged.filter(pl.col("_phantom").fill_null(False).not_()).drop("_phantom")
 
         report.update(
-            _publish(
+            publish_repair(
                 config,
                 store,
                 DATASET,

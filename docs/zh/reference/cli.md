@@ -28,7 +28,7 @@
 | [`cne run retry`](#cne-run-retry) | 重试一个 run，或每个 daily 分组最新的失败 run |
 | [`cne run compact`](#cne-run-compact) | 把已结束、未发布的 staging 合进 curated |
 | [`cne run clean`](#cne-run-clean) | 预览过期 staging、快照、日志与历史版本；交互终端可接着确认删除 |
-| [`cne storage`](#cne-storage) | 版本保留登记、清理计划与原地待删除标记 |
+| [`cne storage`](#cne-storage) | 版本保留登记、引用，以及预览自动清理会删除什么 |
 | [`cne backfill`](#cne-backfill-dataset) | 回填一个数据集 |
 | [`cne derive`](#cne-derive-name) | 派生计算数据集 |
 | [`cne import shfe-archive`](#cne-import-shfe-archive) | 离线导入上期所官方年度包 |
@@ -105,7 +105,7 @@ Error: `cne retry` 已改名，请改用 `cne run retry`。
 
 **命令名不区分大小写**：`cne STATUS`、`cne run DAILY`、`cne config CREATE` 与小写等价（Click 的 `token_normalize_func`）。`-h` 是 `--help` 的短写法。**不做前缀匹配**——`cne stat` 会被拒绝并提示 `stats` / `status`，而不是猜一个执行。
 
-**每个命令都有过程日志。** 管线自己的 INFO 记录统一在命令树根部接到 stderr，所以 stdout 上的 JSON 契约不受影响。耗时的采集和维护命令另外把日志 tee 进 `{data.root}/logs/cne-<命令>-<时间戳>.log`（`cne run clean --log-retention-days` 可预览过期日志）。`cne mcp` 与 `cne serve` 自管日志——前者 stdout 是 JSON-RPC 线路，stderr 必须压在 WARNING；后者交给 uvicorn。交互终端上显示的是简短视图：只留时分秒，警告和错误前加标记，不带日志器名，步骤、心跳和进度按显示语言输出；输出被重定向（管道、调度器捕获、CI）时仍是完整格式，日志文件始终是完整的英文格式，方便检索和贴进 issue。
+**每个命令都有过程日志。** 管线自己的 INFO 记录统一在命令树根部接到 stderr，所以 stdout 上的 JSON 契约不受影响。耗时的采集和维护命令另外把日志 tee 进 `{data.root}/logs/cne-<命令>-<时间戳>.log`（过期日志由 `cne run clean --log-retention-days` 预览，交互终端确认后删除）。`cne mcp` 与 `cne serve` 自管日志——前者 stdout 是 JSON-RPC 线路，stderr 必须压在 WARNING；后者交给 uvicorn。交互终端上显示的是简短视图：只留时分秒，警告和错误前加标记，不带日志器名，步骤、心跳和进度按显示语言输出；输出被重定向（管道、调度器捕获、CI）时仍是完整格式，日志文件始终是完整的英文格式，方便检索和贴进 issue。
 
 **显示语言。** 帮助、提示、报错和结束摘要支持中文和英文，依次取环境变量 `CNE_LANG`（`en` 或 `zh_CN`，也接受 `zh-CN` 等写法）、系统语言（`LC_ALL` / `LC_MESSAGES` / `LANG`，Windows 读界面语言），都没有时用英文；繁体中文系统落到英文。系统是英文、想看中文时：`export CNE_LANG=zh_CN`（PowerShell：`$env:CNE_LANG = "zh_CN"`）。不随语言变化的：`--json` 等 JSON 输出（其中的说明文字一律英文）、`HEALTHY` / `STALE` 等标记词、退出码、数据文件和日志文件。`cne serve` 控制台按页面所选语言显示，没选过时跟随浏览器；定时任务沿用安装时的语言。
 
@@ -246,6 +246,7 @@ cne config upgrade
 - 示例配置同名组里有、你的任何组都没有的 step，追加到你的同名组；
 - 你没有的日更 / 事件流调度组，连同注释整段追加到文件末尾；
 - 只在示例 wave 里的 step，追加到你的同名 wave。
+- 改了名的配置项改成现名：`[orchestrator] tdx_daily_executor` → `tdx_daily_backend`，`[derive] workers` → `[orchestrator] derive_workers`，`[sources.<名>]` 里的 `concurrency` / `max_in_flight` / `workers` → `max_concurrency`。现名已经写了时，旧名本来就不起作用，直接删掉。旧名仍能读取，加载时会提示运行这条命令。
 
 改动前把原文件备份为 `cnequity.toml.bak-时间戳`，写完后校验配置。其余设置（时间、并发、凭证、开关）不动；缺少的配置项本来就用内置默认值，不写入文件，以免把当前默认值固定下来。`--dry-run` 只列出改动。内联表或点号键写法的组无法自动编辑，命令会列出需要手动加入的 step 并返回 1。
 
@@ -346,7 +347,7 @@ diff 会把删列、改类型、改主键、单位/PIT/历史语义变化识别�
 
 ## cne run maintain
 
-日更之后的维护，`cne schedule install` 安装的定时任务每个交易日在日更后运行一次：运行审计（`[job.maintenance] full_audit_weekday` 那天改为全湖审计）、新鲜度门禁、源探针与 SLO、最近 20 个交易日的运行证据、元数据备份（manifest 数据库、收据、质量结论，不含 curated Parquet，按 `[job.maintenance]` 的保留期轮换），以及 `cne run clean` 的预览。定时任务没有终端，不会进入删除确认。
+日更之后的维护，`cne schedule install` 安装的定时任务每个交易日在日更后运行一次：运行审计（`[job.maintenance] full_audit_weekday` 那天改为全湖审计）、新鲜度门禁、源探针与 SLO、最近 20 个交易日的运行证据、清理中断的提交留下的东西（临时副本、指针从未指向的未发布代、与指针不符的状态文件；没有收据的代只列出不删）、元数据备份（manifest 数据库、收据、质量结论，不含 curated Parquet，按 `[job.maintenance]` 的保留期轮换），以及 `cne run clean` 的预览。定时任务没有终端，不会进入删除确认。
 
 | 选项 | 说明 |
 |------|------|
@@ -613,9 +614,9 @@ cne repair layout futures_bars --apply
 | `--quality-only` | 配合 `--full`：只对质量 error 设门禁；调度新鲜度另用 `cne status` 单独查 |
 | `--research-start YYYY-MM-DD` | 与 `--full` 合用；严格验证所选历史宇宙，未通过时退出 1 |
 | `--research-end YYYY-MM-DD` | 研究窗口末日；默认取 `daily_bars` 最新分区 |
-| `--research-universe all_a\|all_a_sh_sz` | 历史研究口径；默认 `all_a`，`all_a_sh_sz` 排除 BJ 的来源能力缺口 |
+| `--universe-profile <画像名>` | 判定哪个 universe 画像的历史有效性（`cne profile list`）；默认 `legacy_all_a`，即原来的 `all_a` 口径。`cn_a_sh_sz_research_v1` 或 `legacy_all_a_sh_sz` 排除 BJ 的来源能力缺口。旧写法 `--research-universe all_a\|all_a_sh_sz` 仍可用，对应 `legacy_all_a` / `legacy_all_a_sh_sz`，并提示已弃用 |
 
-`--full` 且 UNHEALTHY 退出 1。显式传 `--research-start` 后，研究宇宙未通过也退出 1；此时末行会显示 `HEALTHY (operational; research BLOCKED)`，表示湖的运营健康与研究可用性是两个独立门禁。未显式传 `--research-start` 时，历史宇宙状态仍写入 health 与 `historical-validity-latest.json`，但不会改变运维健康的退出码。快照同时记录 `historical_universe`，避免把 scoped 结果误读成全 A。
+`--full` 且 UNHEALTHY 退出 1。显式传 `--research-start` 后，研究宇宙未通过也退出 1；此时末行会显示 `HEALTHY (operational; research BLOCKED)`，表示湖的运营健康与研究可用性是两个独立门禁。未显式传 `--research-start` 时，历史宇宙状态仍写入 health 与 `historical-validity-latest.json`，但不会改变运维健康的退出码。快照同时记录 `historical_universe` 和 `historical_universe_profile`，避免把 scoped 结果误读成全 A。
 
 ## cne verify
 
@@ -714,7 +715,7 @@ cne verify --derivatives --dataset futures_bars --start 2026-09-01 --end 2026-09
 一条命令验收整个湖，依次给出：
 
 1. **新鲜度与覆盖**：与 `cne status --datasets --gate` 相同，含最新交易日截面核对和未完成的 init；
-2. **数据质量**：最近一次 run 的审计和最近的全湖审计快照及其年龄，两者的 error 都会列出并计入退出码；
+2. **数据质量**：最近一次 run 的审计和最近的全湖审计快照及其年龄。核心数据集的 error 会列出并计入退出码，缺数据一类的覆盖 error 也算；核心之外的 error 只报条数，由 `cne audit` 列出。`cne audit` 对整个湖用的是同一条规则；
 3. **规模**：数据集、行数和体积，统计表过期时先自动重算。
 
 | 选项 | 说明 |
@@ -727,7 +728,8 @@ cne verify --derivatives --dataset futures_bars --start 2026-09-01 --end 2026-09
 
 | 选项 | 说明 |
 |------|------|
-| `--datasets` | 逐数据集新鲜度表（dataset / layer / freshness / 覆盖区间 / watermark）；加 `--gate` 时有 STALE 退出 1。freshness 取值：`fresh` / `STALE` / `empty`（还没抓过）/ `no source`（源已下线且无替代）/ `retired`（源已下线但湖已抓到最后一天，如 `northbound_flows`）/ `removed`（配置用 `steps_remove` 或 `enabled = false` 有意移出调度、没有别的组再跑它；保留真实的最后日期，不判落后，`cne check`、审计和门禁都不计入）/ `n/a`（配置里关闭，或不按日判新鲜度） |
+| `--datasets` | 逐数据集新鲜度表（dataset / layer / freshness / 覆盖区间 / watermark）；加 `--gate` 时有 STALE 退出 1。freshness 取值：`fresh` / `STALE` / `empty`（还没抓过）/ `no source`（源已下线且无替代）/ `retired`（源已下线但湖已抓到最后一天，如 `northbound_flows`）/ `removed`（配置用 `steps_remove` 或 `enabled = false` 有意移出调度、没有别的组再跑它；保留真实的最后日期，不判落后，`cne check`、审计和门禁都不计入）/ `sample`（样例湖的合成数据，日期不计）/ `n/a`（配置里关闭，或不按日判新鲜度）。基准日是最近一个已收盘的交易日；当天要等定时日更开始或跑完才算，网页控制台用同一规则 |
+| `--json` | 与 `--datasets` 一起用：把表格以 JSON 输出到 stdout（`last_trading_day`、`datasets`，freshness 为小写，`folded` 为 `--hide-empty` 折叠掉的数据集）；之后的截面核对和门禁说明改走 stderr，退出码不变 |
 | `--gate` | 显式质量验收：失败 / 新鲜度不合格返回 1，覆盖不足或降级返回 2；普通只读查询成功返回 0 |
 | `--all-columns` | 配合 `--datasets`：打印 `list_datasets` 的全部列（契约指纹、revision、PIT 存储列等），而非仅新鲜度 |
 | `--groups` | 配合 `--datasets`：在 `--gate` 模式下只对这些调度组拥有的数据集判失败（空格或逗号分隔）。其它组的数据集照常列出、照常报为调度缺口，但不触发退出 1。只调度 `core` 的主机应指定这个范围，避免未安排采集的可选组持续触发门禁。无人调度的数据集（`(unscheduled)`）仍然判失败，须明确处理 |
@@ -756,59 +758,57 @@ init 不属于任何调度组，因此不受 `--groups` 豁免；截面校验则
 
 ## cne run clean
 
-预览已 compact 的终态 run staging、超龄 orphan、来源快照、日志和历史版本。交互终端在预览后分两次确认：先是历史版本，再是已合并且不在使用中的 staging。正在使用的数据和 staging 不会自动删除。定时脚本没有终端，仍然只预览。
+预览已 compact 的终态 run staging、超龄 orphan、来源快照、日志、过期运行锁和历史版本。交互终端在预览后按类别逐一确认：历史版本、已合并且不在使用中的 staging、运行日志、来源快照、无人持有的过期运行锁。正在使用的数据和 staging 不会自动删除。定时脚本没有终端，仍然只预览。
 
 回补和日更结束时会按 [`[storage.retention].keep_generations`](../getting-started/configuration.md#storage-retention) 丢掉更老的代，默认 5。这个命令在确认后按 `--keep-revision-generations` 删，默认也是 5。设为 `0` 则不处理版本。
 
 | 选项 | 说明 |
 |------|------|
 | `--dry-run` | 只打印预览，不提问；不能与会修改运行状态的 `--reconcile-runs` 同用 |
-| `--orphan-retention-days` | 无 manifest 的 orphan staging 保留天数（默认 7） |
+| `--orphan-retention-days` | 无 manifest 的 orphan staging 与运行锁文件的保留天数（默认 7） |
 | `--snapshot-retention-days` | 来源快照保留天数（默认 14）；每个 dataset/source 的最新一份保留 |
 | `--keep-revision-generations` | 确认删除时每个数据集保留最近 5 代，另保护 current 和 hold；`0` 跳过版本 |
-| `--log-retention-days` | 预览超过指定天数的 `logs/cne-*.log`（默认 30）；`0` 跳过 |
+| `--log-retention-days` | 超过指定天数的 `logs/cne-*.log` 列入预览并在确认后删除（默认 30）；`0` 跳过 |
 | `--reconcile-runs` | 显式把符合静默条件的孤儿 running 跑次标记为 failed，仍会修改运行状态 |
 | `--reconcile-after-seconds` | 覆盖对账静默窗口，默认取 `[orchestrator].batch_stale_seconds` |
-| `--force` | 将未 cleanup-ready 的 staging 也列入预览，不删除、不降级批次 |
+| `--force` | 将未 cleanup-ready 的 staging 也列入预览；它们不会被询问删除 |
 
-先输出预览：`dry_run: true`。实际删除字段仍为空或 0，`bytes_freed` 为 0；候选见 `candidate_run_ids`、`candidate_run_dirs`、`candidates`，账面大小见 `logical_bytes_selected`。交互终端在预览后会分两次提问，默认都不删。第一次只针对超出 `--keep-revision-generations` 的历史版本；正在使用的一代、hold 和收据不能用的代不删。第二次只针对已经成功 compact、没有未完成批次、也没有被锁住或保留的 staging。正在运行、被锁住、未合并、orphan 或 hold 的 staging 即使回答是也不删。来源快照和日志不删。回补和日更不会删 staging，也不会删当前正在使用的一代。`--dry-run`、管道和定时任务不提问。`confirmation_required` 为 `interactive` 或 `none`。删除前重新核验运行锁、引用保留、运行状态和逐文件指纹，并保留可恢复的删除收据。存储页仍可勾选最近 5 代里不是当前指针的版本。
+先输出预览：`dry_run: true`。实际删除字段仍为空或 0，`bytes_freed` 为 0；候选见 `candidate_run_ids`、`candidate_run_dirs`、`candidates`，账面大小见 `logical_bytes_selected`。交互终端在预览后按类别提问，没有候选的类别不问，默认都不删。历史版本只针对超出 `--keep-revision-generations` 的历史版本；正在使用的一代、hold 和收据不能用的代不删。staging 只针对已经成功 compact、没有未完成批次、也没有被锁住或保留的运行。正在运行、被锁住、未合并、orphan 或 hold 的 staging 即使回答是也不删。日志只删超过 `--log-retention-days` 的 `cne-*.log`；来源快照每个数据集和来源的最新一份及 hold 的不删；运行锁只删超过 `--orphan-retention-days` 且没有进程持有的。预览新增 `stale_run_locks.candidates`。回补和日更不会删 staging，也不会删当前正在使用的一代。`--dry-run`、管道和定时任务不提问。`confirmation_required` 为 `interactive` 或 `none`。删除前重新核验运行锁、引用保留、运行状态和逐文件指纹，并保留可恢复的删除收据。存储页仍可勾选最近 5 代里不是当前指针的版本。
 
 预览另返回 `staging_inventory`、`staging_run_count` 和 `skipped_reasons`，逐运行列出状态、大小、年龄、未完成批次和候选/保留原因。正在重试的运行由运行锁保护；`--force` 不绕过运行锁或 hold。未完成批次不会仅因年老或存在更新的成功运行而自动淘汰。
 
 ## cne storage
 
-版本生命周期包括引用登记、不可变计划、原地观察期和维护窗口下的物理回收。满 7 天不会自动删除。回补和日更会按 [`[storage.retention].keep_generations`](../getting-started/configuration.md#storage-retention)（默认 5）删掉没有保留的更老代，不碰 staging，也不删当前正在使用的一代。交互终端里的 `cne run clean` 在预览后分两次确认，同样不等观察期。这些删除都不经过网页确认。设为 `0` 则回补和日更不删。外部读取须由操作者停止。
+版本只有一种保留规则：每个数据集保留最近 [`[storage.retention].keep_generations`](../getting-started/configuration.md#storage-retention) 代（默认 5），回补和日更结束时删掉更老的代，不碰 staging，也不删当前正在使用的一代、`hold` 保住的版本和仍被引用的版本。只合并文件、行内容不变的版本（`storage merge-files` 发布的）不占名额：它夹在保留的代之间时一起保留，随它们一起过期。设为 `0` 则回补和日更不删。要提前删除选定的历史，在 `cne serve` 的存储页勾选并确认；交互终端里的 `cne run clean` 也会在预览后询问。外部读取须由操作者停止。
 
 | 命令 | 行为 |
 |---|---|
-| `inspect --keep 5` | 只读列出仍存在的版本和保留原因。`logical_bytes` 是文件大小合计；`exclusive_bytes` 是删掉这一代能腾出的字节，和其他代硬链接共享的文件不计。APFS 上的克隆是独立文件，仍会计入，不能当成腾出空间的承诺。未导入引用时仅为初筛 |
+| `inspect [--keep N]` | 只读列出仍存在的版本和保留原因。`logical_bytes` 是文件大小合计；`exclusive_bytes` 是删掉这一代能腾出的字节，和其他代硬链接共享的文件不计。APFS 上的克隆是独立文件，仍会计入，不能当成腾出空间的承诺。未导入引用时仅为初筛 |
 | `explain OBJECT_ID` | 显示版本的 current/recent/hold 等依据 |
 | `import --manifest FILE` | 校验并合并已审核的本地引用清单；不会自动解除已有保护 |
-| `hold OBJECT_ID --reason TEXT` | 新增版本或清理资源的保留理由，取消相应待删除标记 |
-| `plan --keep 5 --phase mark` | 校验引用源后保存内容寻址的标记计划，返回 `plan_id` |
-| `plan --keep 5 --phase purge` | 只选择观察期已满且内容未变的候选，逐文件核对 SHA-256；输出 `purge_ids` 和 `logical_bytes_to_purge` |
-| `apply PLAN_ID --phase mark` | 再次校验指针、引用、登记和文件身份，开始至少 7 天的原地观察期 |
-| `apply PLAN_ID --phase purge` | 已禁用；必须转到 serve 存储运维页重新检查并确认 |
+| `hold OBJECT_ID --reason TEXT` | 新增版本或清理资源的保留理由；自动清理不再删除它 |
+| `plan [--keep N]` | 只读预览：按当前保护，自动清理现在会删除哪些代，输出 `candidate_ids` 和 `logical_bytes_selected` |
+| `merge-files [DATASET...] [--min-files N] [--apply]` | 合并写入后分成多个文件的分区（默认文件数不少于 4）。不加 `--apply` 只报告会合并哪些分区；加上后像修复一样发布新版本，行内容不变。`cne run maintain` 每天自动执行 |
 
 每个子命令接受 `--config`。版本 `OBJECT_ID` 为当前湖内的 `revision/<dataset>/<revision_id>`；计划另外绑定湖身份及 metadata 根，不能直接在另一个湖使用。被引用但暂时缺失的版本也可通过清单登记保护，以便恢复后继续受到保护。
 
-引用清单 schema 为 `schema_version: 1`，包含绝对 `meta_root`、`holds`（对象 ID 到非空理由列表）、`reference_roots`（绝对目录及可选的相对 `exclude` 列表）、`reference_fingerprint` 和可选 `experiments`。集成程序可用 `cnequity.storage.lifecycle.reference_files()` 枚举引用源，分类后生成 holds，并用 `reference_fingerprint()` 计算文件集合及 SHA-256 的指纹；两者都传 `meta_root=` 湖的 `meta` 目录。以该目录为根时，湖每次运行都会改写的内容（来源缓存、`state`、`checkpoints`、`quality`、`source_snapshots`、衍生品抓取记录等，完整列表见 `RUNTIME_META_PATHS`）不计入引用，否则任何一次运行都会让导入失效，清理随即拒绝执行。导入只校验清单是否仍对应这些文件，不代替引用语义审核；排除项和外部未登记消费者需由操作者核实。
+引用清单 schema 为 `schema_version: 1`，包含绝对 `meta_root`、`holds`（对象 ID 到非空理由列表）、`reference_roots`（绝对目录及可选的相对 `exclude` 列表） 和 `reference_fingerprint`。集成程序可用 `cnequity.storage.lifecycle.reference_files()` 枚举引用源，分类后生成 holds，并用 `reference_fingerprint()` 计算文件集合及 SHA-256 的指纹；两者都传 `meta_root=` 湖的 `meta` 目录。以该目录为根时，湖每次运行都会改写的内容（来源缓存、`state`、`checkpoints`、`quality`、`source_snapshots`、衍生品抓取记录等，完整列表见 `RUNTIME_META_PATHS`）不计入引用，否则任何一次运行都会让导入失效，清理随即拒绝执行。导入只校验清单是否仍对应这些文件，不代替引用语义审核；排除项和外部未登记消费者需由操作者核实。
 
-新增、删除或修改引用文件都会阻止旧计划继续标记，须重新审核并导入。重复导入保留已有 hold。当前没有自动解除 hold 的命令；改变保留承诺需要单独审核。无收据、缺少完整文件清单或缺少当前指针的目录不会成为清理候选。
+新增、删除或修改引用文件后，回补和日更会先重新扫描引用、补上保留再清理；网页上的旧删除计划失效，须重新审核。重复导入保留已有 hold。当前没有自动解除 hold 的命令；改变保留承诺需要单独审核。无收据、缺少完整文件清单或缺少当前指针的目录不会成为清理候选。
 
-引用清单还可携带 `cases`：每项具有不可变 `case_id`、`roots`（对象 ID 列表）、`dependencies`（`from`、`to`、`kind`）。`requires_bytes` 从根递归产生 hold；`provenance` 仅记录来源，不递归保留字节。循环依赖只计算一次。通过 Python `LifecycleStore.register_case()` 可单独增加案例，需提供 `evidence`（绝对 `path` 及 `sha256`）；此操作只增加保护，取消受影响对象的待删除标记，不解除旧 hold，也不证明完整重放已可用。
+引用清单还可携带 `cases`：每项具有不可变 `case_id`、`roots`（对象 ID 列表）、`dependencies`（`from`、`to`、`kind`）。`requires_bytes` 从根递归产生 hold；`provenance` 仅记录来源，不递归保留字节。循环依赖只计算一次。通过 Python `LifecycleStore.register_case()` 可单独增加案例，需提供 `evidence`（绝对 `path` 及 `sha256`）；此操作只增加保护，不解除旧 hold，也不证明完整重放已可用。
 
 **物理删除需要网页确认和维护窗口。** 操作者须在网页确认新的调度、其他服务及所有外部查询已停止，并等待延迟读取结束。面板只会暂停本实例的数据请求并等待后台扫描结束，不会自动停止外部进程。执行器还会尝试取得发布锁，并拒绝 manifest 中仍有 running 跑次的情况。只暂停采集但仍保留外部 LazyFrame 读取，不满足该条件。
 
 所有候选在删除前重新验证。执行器先记录意图，再把单个 generation 原子移入同文件系统的 `meta/lifecycle/trash/<plan-id>/`，随后删除内容。receipt 保留；指定旧版本读取会明确失败。遇到错误不会静默跳过或扩大范围，操作记录位于 `meta/lifecycle/purges/<plan-id>.json`。在保护条件未变时，在网页“未完成的删除记录”重新审核、确认原清单后，会核验残留文件并继续原计划；已完成计划只返回原结果，不再次删除。若期间新增 hold、引用或发布，重试会停止，需先人工核查和恢复受影响的残留内容，不能用新计划绕过未完成操作。
 
-`logical_bytes_deleted` 仅累计已完整删除的版本；部分失败的字节不计入，并报告 `partial_deletion_possible`。文件系统可用空间另记录前后值，可能受到其他系统活动影响。待删除标记和删除收据都不能替代备份。
+`logical_bytes_deleted` 仅累计已完整删除的版本；部分失败的字节不计入，并报告 `partial_deletion_possible`。文件系统可用空间另记录前后值，可能受到其他系统活动影响。删除收据不能替代备份。
 
-`logical_bytes_selected` 来自版本文件清单，不是实际磁盘释放量；APFS 克隆和系统快照可使两者相差很大。标记阶段所有字节保持原位。
+`logical_bytes_selected` 来自版本文件清单，不是实际磁盘释放量；APFS 克隆和系统快照可使两者相差很大。
 
 现有其他清理器共享 hold：`staging/<run_id>`、`source_snapshot/<dataset>/source=<source>/data_version=<version>/run_id=<run>`、`log/<cne-*.log文件名>`。可通过 `storage hold` 保护已存在对象，或由 case 的 `requires_bytes` 提供保护。年龄、compact/readiness 和每类最新快照规则继续有效；`--force` 不绕过 hold。登记后的引用源发生变化或不可读时，这些清理器也停止并要求刷新清单。
 
-完整快照保存生命周期保留依据与外部对象清单，标记 `external_bytes_materialized: false`。这不会把外部工件和全部历史版本打包进快照。恢复后须重新绑定、审核引用源并导入；导入会继承保存的 holds/cases，创建新湖身份，不继承待删除状态或本机删除计划。含生命周期登记的湖暂不支持增量包，创建和应用会明确拒绝；使用完整快照保留这些依赖。
+完整快照保存生命周期保留依据与外部对象清单，标记 `external_bytes_materialized: false`。这不会把外部工件和全部历史版本打包进快照。恢复后须重新绑定、审核引用源并导入；导入会继承保存的 holds/cases，创建新湖身份，不继承本机删除计划。含生命周期登记的湖暂不支持增量包，创建和应用会明确拒绝；使用完整快照保留这些依赖。
 
 ## cne serve
 
@@ -828,9 +828,9 @@ cne serve
 
 页面在 `/`，单数据集在 `#/dataset/<name>`（状态 / 元数据 / 数据 三个 tab），操作在 `#/ops`，跑批在 `#/runs`（含实时甘特，每页 100 条，可翻到清单里的全部 run），质量在 `#/quality`，OpenAPI 在 `/api/docs`（由 handler 生成，不会与实现漂移）。侧栏可以在中文和 English 之间切换。数据集在页面上显示中文或英文名称，名称下保留注册标识；命令和接口仍使用该标识。选择会记在本机浏览器里。跑批列表和运行详情直接写出每个失败 batch 的原因，例如来源状态码或冷却说明；run 上的 “one or more core steps failed” 不再代替这些原因。降级 run 没有 run 级错误时，同样显示 batch 上的原因。数据集列表在有落后数据时直接去补抓；单个数据集页把可执行的回填、补抓或重算放在标题旁。初始化没跑完时，该 run 的主按钮是继续初始化。跑批页可以手跑会留下一条 run 的命令：今天的日更、一个调度组、补落后数据、事件流、回填一个数据集、重算一个派生。点开的是操作页同一张表单，先预览再确认，同一时间只跑一个。今天不是交易日且没有待跑会话时，不提供「跑今天」。列表按全部、运行中、需要处理和成功筛选，每页仍是 100 条。需要处理只计入仍要处理的 run：同一任务后来已经成功或正在重跑、更早的失败已经被新的一次替换，都不再计数；跳过的非交易日不会销掉前面的失败。初始化缺的步骤后来已经做成时也不再计入。已经重试成功或已过时的 batch 不再算进失败原因。列表和运行详情对这次 run 打开同一张表单：重试、重试失败的日更组、发布 staging，或继续没跑完的初始化。体检、备份、巡检和取数设置仍在操作页。
 
-**操作页按任务分块，启动的仍是对应的 `cne` 命令。** 四块是初始化、日更、手动更新和常用命令。初始化在空湖或未完成时放在最上面，完成后收成一行状态，不再把「再初始化一次」当作主按钮。日更是平时的主操作，显示今天是否交易日、定时时间和这次会话有没有跑过。今天是交易日时，主按钮是现在跑今天；今天不是交易日时不提供跑今天，若还有未跑的定时会话则改为跑该交易日。事件流和收尾补抓仍然可用。手动更新、常用命令、定时设置、取数和备份默认收起。手动更新先选范围：研究包或一个调度组配一个交易日，事件流配一个自然日，一个数据集或一个派生配起止日期，或只补仍落后的数据。一次只启动一条命令，不能在一个任务里勾选多个数据集各回填一段。常用命令列出同一白名单的命令模板（不含本机配置路径），点「用这个」打开对应表单；`cne repair`、`cne query`、配置写入和退市工程脚本只在终端运行。每次都先预览命令行再确认。同一时间只跑一个；任务在单独的进程里，关掉浏览器或停掉 `cne serve` 都不会停掉它。进度写在 `{data.root}/logs/cne-serve-job-*.log`，关联的 run 在跑批页。取消在 POSIX 上相当于 Ctrl-C，Windows 上结束进程树。日更只有一个交易日。要补一段日线，把手动更新的范围改成一个数据集并选择 `daily_bars`，填写起点和终点；日线按标的请求，即使只补一天也会扫该范围的市场。交易状态这类快照漏掉当天，改一个旧日期补不回来。手跑一个调度组或一次回填，不会把那天记成定时日更已完成。
+**操作页先给出今天的状况，再给出要做的事，启动的仍是对应的 `cne` 命令。** 顶部四张状态卡分别是日更、定时任务、数据源和执行槽，每张带一个状态灯；今天是否交易日、定时会话有没有跑过只写在日更卡里。下面分三个标签：今日、巡检，以及定时、数据源与备份。「今日」从上到下是：初始化（空湖或未完成时放在最上面，完成后收成一行状态）、「要做什么」、任务时间线、落后的数据集、近 14 个交易日的日更矩阵和最近的任务。「要做什么」只有三个主按钮：跑日更、补一段历史、补抓落后；一个调度组、事件流和重算派生收在「更多」里。今天是交易日时主按钮是现在跑今天；今天不是交易日时不提供跑今天，若还有未跑的定时会话则改为跑该交易日。任务时间线按北京时间画出今天（或昨天）每个任务的起止和结果，并标出定时日更、收尾补抓和备份的时间。落后的数据集按落后天数排列：按日期的数据集给出预填好起止日期的回填，快照数据集给出补抓落后，并注明漏掉的日子补不回来。当天定时日更时间之前，落后仍按上一个交易日判断，当天日更已经跑完则按当天判断；只由 `cne backfill` 采集的 Tushare 数据集不算落后。日更矩阵每格是一个调度组在一个交易日的最后一次尝试，颜色表示成功、降级或失败，点开进入那次运行。最近的任务把同一天的事件流合成一行，写明成功、部分交付的次数和常缺的数据集；日更任务写明哪些组失败或降级，其他任务写明它的运行里哪些数据集失败及原因；每条带耗时、写入行数和到运行的链接，可以按日更、补数、事件流、巡检和有问题筛选。点任何操作都在右侧抽屉里打开表单，表单上方写明这项操作能做和不能做的事，填写时当场检查：起点晚于终点或交易日晚于今天时不预览，给快照数据集填旧起点、终点晚于今天时给出提醒；每次都先预览命令行，执行计划默认折叠，确认后才启动。「巡检」把常用检查列成卡片，写明上次结果，没有参数也不改数据的直接运行；完整的命令模板（不含本机配置路径）和只能在终端运行的 `cne repair`、`cne query`、配置写入、退市工程脚本收在「命令参考」里。「定时、数据源与备份」里每个数据源开关旁标出它今天是开启、关闭、暂停、熔断还是缺少密钥，并写明东财各主机的今日请求数和预算，以及主源为它的数据集今天失败了几批。付费数据源 Tushare 和同花顺官方接口单列一组，标出是否配置了密钥和上次检测的结果；「检测密钥」只发一次小请求，不改湖里的数据。同一时间只跑一个；任务在单独的进程里，关掉浏览器或停掉 `cne serve` 都不会停掉它。进度写在 `{data.root}/logs/cne-serve-job-*.log`，关联的 run 在跑批页。取消在 POSIX 上相当于 Ctrl-C，Windows 上结束进程树。日更只有一个交易日；要补一段日线，用「补一段历史」选择 `daily_bars` 并填写起点和终点，日线按标的请求，即使只补一天也会扫该范围的市场。交易状态这类快照漏掉当天，改一个旧日期补不回来。手跑一个调度组或一次回填，不会把那天记成定时日更已完成。
 
-**取数设置写回当前配置，不启动命令。** 可改的只有：暂停 push2（`[sources.eastmoney] push2_paused`）、通达信、QMT 本地桥、东财、新浪日线、Baostock、北交所官网、同花顺页面和巨潮的 `enabled`、分钟线、分笔、期货、期货分钟线，以及 `[universe] ingest` 和 `ingest_eligible_etfs`。页面先列出将改的键，确认后才写入，并在同目录留下带时间的备份。其余键、注释、间隔、预算和凭据不动。标的列表、频率和交易所只显示、不编辑。`CNE_PUSH2_PAUSED=1` 仍优先于配置。保存后，定时日更、收尾补抓和之后的命令都按新值执行。`--read-only` 不提供写入；远程修改同样需要 `--allow-remote-ops`。
+**取数设置写回当前配置，不启动命令。** 可改的只有：暂停 push2（`[sources.eastmoney] push2_paused`）、通达信、QMT 本地桥、东财、新浪日线、Baostock、北交所官网、同花顺页面和巨潮的 `enabled`、Tushare 与同花顺官方接口的 `enabled`（默认关闭）、分钟线、分笔、期货、期货分钟线，以及 `[universe] ingest` 和 `ingest_eligible_etfs`。页面先列出将改的键，确认后才写入，并在同目录留下带时间的备份。其余键、注释、间隔、预算和凭据不动。标的列表、频率和交易所只显示、不编辑。`CNE_PUSH2_PAUSED=1` 仍优先于配置。保存后，定时日更、收尾补抓和之后的命令都按新值执行。`--read-only` 不提供写入；远程修改同样需要 `--allow-remote-ops`。
 
 **定时任务在日更块里管理。** 可选择自动日更、收尾补抓、每日数据备份及独立事件流，预览系统任务定义和范围后确认启用；取消勾选后预览并确认暂停。页面注册当前用户的 launchd（macOS）、crontab（Linux）或任务计划程序（Windows），每分钟检查一次。日更执行全部配置的日更组和事件流，收尾补抓只处理落后的快照并等待当日日更已执行，每个交易日各尝试一次。备份选择已发布数据集、目录及北京时间，每个自然日到点后尝试一次，不自动删除旧备份。独立事件流选择事件组，按 1–1440 分钟间隔运行，包含周末和节假日；失败也从尝试开始时计算间隔，占用时等待，恢复后不累积补跑。失败时从任务记录检查并手动重试。这里只管理页面创建的系统任务；已有脚本调度应先核对，避免重复运行。
 
@@ -842,15 +842,15 @@ cne serve
 
 任务日志和回填预览统一使用 UTF-8，无需为 Windows 终端另外设置编码。Windows 取消会核对 PID 与进程创建时间；记录缺少身份信息（例如更新前已启动的任务）或无法核对时，页面拒绝发送终止信号，请通过系统任务管理器处理。强制取消后，可从关联 run 检查已发布数据并重试未完成的工作。
 
-找不到配置、而且没有显式 `--config` / `CNE_CONFIG` 时，面板进入首次配置：填写数据目录、看 `cne doctor`、再启动 `cne init`。体检结束前不能开始初始化。页面先显示将执行的命令，确认后才启动。目录里已经有数据湖时，先说明会接管且不会清空。显式指向一个不存在的文件仍然报错，不会自动生成。湖里还没有 curated 数据时，日更和手动更新收在次要位置，主操作是初始化。没跑完、而且之后的运行还没成功做过所缺步骤的初始化，可以直接续跑。缺的步骤后来已经成功做过时，页面不再提示继续初始化。已到点但还没跑的定时日更会写明那个交易日。日更表单会说明今天是不是交易日、待跑会话，以及这次手跑算不算那次定时。初始化或日更结束后，页面给出总览或重试入口。
+找不到配置、而且没有显式 `--config` / `CNE_CONFIG` 时，面板进入首次配置：填写数据目录、看 `cne doctor`、再启动 `cne init`。体检结束前不能开始初始化。页面先显示将执行的命令，确认后才启动。目录里已经有数据湖时，先说明会接管且不会清空。显式指向一个不存在的文件仍然报错，不会自动生成。湖里还没有 curated 数据时，「要做什么」收在次要位置，主操作是初始化。没跑完、而且之后的运行还没成功做过所缺步骤的初始化，可以直接续跑。缺的步骤后来已经成功做过时，页面不再提示继续初始化。已到点但还没跑的定时日更会写明那个交易日。日更表单会说明今天是不是交易日、待跑会话，以及这次手跑算不算那次定时。初始化或日更结束后，页面给出总览或重试入口。
 
 从别的机器打开（`--host` 不是回环地址）时，浏览和存储清理沿用 `--token`；操作页默认不能启动命令，需要同时给 `--allow-remote-ops`。首次配置始终只接受本机。
 
-**存储运维在 `#/storage`。** 打开后先看到可以删除的历史版本，按数据集汇总，账面大的排在前面。正在使用和受保护的版本在另外两个计数里，不能勾选。所有大小均为账面值，APFS 克隆下不能据此承诺释放空间。浏览、刷新、观察期到期均不执行删除。
+**存储运维在 `#/storage`。** 页头写明回补和日更保留最近几代。打开后先看到可以删除的历史版本，按数据集汇总，账面大的排在前面。正在使用和受保护的版本在另外两个计数里，不能勾选。所有大小均为账面值，APFS 克隆下不能据此承诺释放空间。浏览和刷新不执行删除。
 
-勾选数据集或单个版本后点「删除所选」。确认单列出将要删除的项目；勾选不可撤销和外部任务已停止，再点「永久删除」才会核验并删除。一次超过 200 项会分批核验。可以选择观察期内尚未到期的历史版本，以及最近 5 代里不是当前指针的版本。当前版本、仍被引用、人工保留、仍在使用的试验，以及缺少收据或归档的项目不能选。删除完成后，页面列出删掉的版本、账面大小，以及删除前后的磁盘可用空间；可用空间没有增加时会直接说明，不能把账面大小当成实际腾出的空间。
+勾选数据集或单个版本后点「删除所选」。确认单列出将要删除的项目；勾选不可撤销和外部任务已停止，再点「永久删除」才会核验并删除。一次超过 200 项会分批核验。可以选择超出保留代数的历史版本（自动清理开着时标为「下次回补或日更时删除」），以及保留代数内不是当前指针的版本。当前版本、仍被引用、人工保留、仍在使用的试验，以及缺少收据或归档的项目不能选。删除完成后，页面列出删掉的版本、账面大小，以及删除前后的磁盘可用空间；可用空间没有增加时会直接说明，不能把账面大小当成实际腾出的空间。
 
-也可以按范围点击“检查到期项目”，只针对已经到期的项目生成清单。等待完整性与引用核验后核对清单。只有勾选不可撤销确认、外部读写停止确认，并点击“永久删除”才执行；确认凭据 10 分钟后失效，服务重启后也失效。执行前再次检查保护条件和文件摘要。未标记对象可先“检查待标记项目”，确认后开始至少 7 天观察期，标记不释放空间。失败可能留下部分已删内容，须重新审核未完成记录，不能自动重试删除。
+确认凭据 10 分钟后失效，服务重启后也失效。执行前再次检查保护条件和文件摘要。失败可能留下部分已删内容，须在「未完成的删除」里重新审核原清单，不能自动重试删除。
 
 操作和存储清理都只接受当前页面的同源请求和页面确认凭据。匿名访问使用 localhost / 回环 IP；远程访问须配置令牌。`meta/stats` 仍会在后台按需重建。健康页只展示已经写好的探测报告，不会因为打开页面去请求第三方主机。
 

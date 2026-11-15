@@ -274,6 +274,7 @@ def test_normal_write_routes_are_exactly_the_whitelist(config):
         ("/api/ops/schedule/apply", "POST"),
         ("/api/ops/settings/preview", "POST"),
         ("/api/ops/settings/apply", "POST"),
+        ("/api/ops/sources/{source}/check-key", "POST"),
         ("/api/setup/config", "POST"),
     }
 
@@ -917,7 +918,9 @@ def test_job_record_write_retries_transient_windows_replace_denial(tmp_path, mon
             raise PermissionError(5, "Access is denied")
         real_replace(src, dst)
 
-    monkeypatch.setattr(atomic, "_REPLACE_BACKOFF_SEC", 0.0)
+    import cnequity.file_replace as file_replace
+
+    monkeypatch.setattr(file_replace, "_REPLACE_BACKOFF_SEC", 0.0)
     monkeypatch.setattr(atomic.os, "replace", _flaky_replace)
     path = tmp_path / "jobs" / f"{'a' * 32}.json"
     atomic_write(path, {"job_id": "a" * 32, "state": "starting", "label": "日线"})
@@ -928,3 +931,157 @@ def test_job_record_write_retries_transient_windows_replace_denial(tmp_path, mon
     assert read_record(path)["state"] == "running"
     assert "日线" in path.read_text(encoding="utf-8")
     assert not list(path.parent.glob("*.tmp"))
+
+
+def test_job_list_filters_by_time_and_operation(config):
+    from cnequity.serve.ops.records import atomic_write, jobs_dir
+
+    stamps = {
+        "a" * 32: ("events.run", "2026-11-08T21:00:00+00:00"),
+        "b" * 32: ("daily.full", "2026-11-08T09:30:00+00:00"),
+        "c" * 32: ("events.run", "2026-11-08T08:00:00+00:00"),
+        "d" * 32: ("check.status", "2026-11-07T08:00:00+00:00"),
+    }
+    for job_id, (op, created) in stamps.items():
+        atomic_write(
+            jobs_dir(config) / f"{job_id}.json",
+            {"job_id": job_id, "op": op, "state": "complete", "created_at": created},
+        )
+    client = _client(config)
+    since = client.get(
+        "/api/ops/jobs", params={"since": "2026-11-08T00:00:00+00:00", "limit": 500}
+    ).json()
+    assert [job["job_id"] for job in since] == ["a" * 32, "b" * 32, "c" * 32]
+    quiet = client.get("/api/ops/jobs", params={"exclude_op": "events.run"}).json()
+    assert [job["op"] for job in quiet] == ["daily.full", "check.status"]
+    only = client.get("/api/ops/jobs", params={"op": "check.status,daily.full", "limit": 1}).json()
+    assert [job["op"] for job in only] == ["daily.full"]
+
+
+def test_job_list_carries_rows_written_and_failed_datasets(config):
+    from cnequity.orchestrator.manifest import Manifest
+    from cnequity.serve.ops.records import atomic_write, jobs_dir
+
+    manifest = Manifest(config.manifest_path)
+    run_id = manifest.start_run("daily:stale")
+    manifest.start_batch(run_id, "b1", "task", "hot_rank")
+    manifest.finish_batch(
+        run_id, "b1", "failed", error_message="403", reason_code="source_transient"
+    )
+    manifest.start_batch(run_id, "b2", "task", "valuation_metrics")
+    manifest.finish_batch(run_id, "b2", "success", rows_written=7)
+    manifest.finish_run(run_id, "failed", rows_written=7)
+    job_id = "e" * 32
+    atomic_write(
+        jobs_dir(config) / f"{job_id}.json",
+        {
+            "job_id": job_id,
+            "op": "daily.stale",
+            "state": "failed",
+            "created_at": "2026-11-08T21:00:00+00:00",
+            "result": {"status": "failed", "run_ids": [run_id]},
+        },
+    )
+    job = _client(config).get("/api/ops/jobs").json()[0]
+    assert job["rows_written"] == 7
+    assert job["failed_datasets"] == [{"dataset": "hot_rank", "reason_codes": ["source_transient"]}]
+
+
+def test_source_status_counts_requests_keys_and_todays_failures(config, monkeypatch):
+    from cnequity.orchestrator.manifest import Manifest
+    from cnequity.serve.ops.preflight import source_status
+
+    manifest = Manifest(config.manifest_path)
+    run_id = manifest.start_run("events:news_wire")
+    manifest.start_batch(run_id, "b1", "task", "news_headlines")
+    manifest.finish_batch(run_id, "b1", "failed", error_message="proxy down")
+    manifest.finish_run(run_id, "failed")
+    monkeypatch.setattr(config, "tushare_token", None, raising=False)
+    shown = source_status(config)
+    assert shown["keys"]["tushare"] is False
+    assert shown["failures"]["eastmoney"] == {"batches": 1, "datasets": ["news_headlines"]}
+    assert "push2" in shown["requests"]
+
+
+def test_a_key_check_probes_once_and_reports_the_verdict(config, monkeypatch):
+    import cnequity.serve.ops.keys as keys
+    from cnequity.adapters.tushare.client import TushareRefused
+
+    monkeypatch.delenv("HITHINK_FINANCE_API_KEY", raising=False)
+    config.tushare_token = "test-token"
+    config.ths_official_api_key = None
+    client = _client(config)
+    headers = _csrf(client)
+    assert client.post("/api/ops/sources/eastmoney/check-key", headers=headers).status_code == 404
+    assert (
+        client.post("/api/ops/sources/ths_official/check-key", headers=headers).status_code == 422
+    )
+
+    calls = []
+
+    def refuse(cfg):
+        calls.append(cfg)
+        return "rejected", str(TushareRefused("trade_cal", 40101, "token 不对"))
+
+    monkeypatch.setitem(keys._PROBES, "tushare", refuse)
+    response = client.post("/api/ops/sources/tushare/check-key", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "rejected"
+    assert "test-token" not in response.text
+    assert (
+        client.get("/api/ops").json()["occupancy"]["sources"]["key_checks"]["tushare"]["state"]
+        == "rejected"
+    )
+    assert len(calls) == 1
+    assert client.post("/api/ops/sources/tushare/check-key").status_code in (400, 403)
+    assert len(calls) == 1
+
+
+def test_the_tushare_probe_sorts_refusals_and_turns_the_source_on_only_for_itself(
+    config, monkeypatch
+):
+    import cnequity.adapters.tushare.client as client_mod
+    from cnequity.serve.ops.keys import _probe_tushare
+
+    config.tushare_token = "test-token"
+    config.sources = {**config.sources, "tushare": False}
+    replies = iter(
+        [
+            client_mod.TusharePermissionDenied("trade_cal", 40203, "积分不足"),
+            client_mod.TushareRefused("trade_cal", 40101, "token 不对"),
+            None,
+        ]
+    )
+
+    def fake_rows(self, api, params=None, fields=""):
+        reply = next(replies)
+        if reply is not None:
+            raise reply
+        return ["cal_date"], [["20261109"]]
+
+    monkeypatch.setattr(client_mod.TushareClient, "rows", fake_rows)
+    assert _probe_tushare(config)[0] == "limited"
+    assert _probe_tushare(config)[0] == "rejected"
+    assert _probe_tushare(config) == ("ok", "")
+    assert config.sources["tushare"] is False
+
+
+def test_the_freshness_anchor_waits_for_todays_daily_update(config):
+    from datetime import date, datetime
+    from datetime import time as clock
+    from zoneinfo import ZoneInfo
+
+    from cnequity.orchestrator.run_window import current_anchor, mark_done
+
+    monday = date(2026, 11, 9)
+    config.daily_run_at = "17:30"
+
+    def anchor_at(hour, minute):
+        now = datetime.combine(monday, clock(hour, minute), tzinfo=ZoneInfo("Asia/Shanghai"))
+        return current_anchor(config, now)
+
+    assert anchor_at(14, 0) == date(2026, 11, 6), "the session is not final yet"
+    assert anchor_at(16, 0) == date(2026, 11, 6), "before 17:30 Friday is still the anchor"
+    assert anchor_at(17, 30) == monday
+    mark_done(config.meta_root, "daily", monday)
+    assert anchor_at(16, 0) == monday, "a finished daily update counts at once"

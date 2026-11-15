@@ -63,7 +63,9 @@ Long tasks (baostock backfill) are kept alive by a **batch heartbeat** and are n
 | Observation | Cause | Fix |
 |------|------|------|
 | Log line `worker pool broke (likely OOM under load); retrying … serially` | One child process exited, making the worker pool unusable | Unfinished batches are retried serially; keep the logs to check for OOM and the ranges that still fail, and do not delete successful batches by hand |
-| Frequent OOM / pool crashes on macOS | The TDX client is not fork-safe + `workers>1` | `cne config validate` **rejects** `workers>1` on Darwin; use `workers = 1` in production (see runbook / `daily_pipeline.sh`) |
+| Log line `no batch finished and no worker reported progress for …; killing the worker pool` | A worker hung without exiting: no batch finished and no heartbeat arrived within `[orchestrator].batch_stall_seconds` (600 by default) | Unfinished batches have been retried in-process; the log names the stuck batches. If it recurs, set `tdx_daily_backend = "thread"` under `[orchestrator]` and open an issue |
+| `daily_bars` shows only `still working` for a long time, with no `N/M batches` | A batch has stopped moving | Read the line after `still working`: which batch has been quiet for how long, and which symbols it holds. For stacks, run `kill -USR1 <pid>` as the log suggests (Linux/macOS); every thread's stack goes to stderr. It works on worker processes too (`ps -ef --forest` for their pids) |
+| Frequent OOM / pool crashes on macOS | The TDX client is not fork-safe + `workers>1` | `cne config validate` **rejects** `workers>1` on Darwin; use `workers = 1` in production (see runbook) |
 | `import fcntl` / file lock fails on Windows | Old versions used the Unix-only `fcntl.flock` | Upgrade to a version that includes `cnequity.file_lock`; locks have the same semantics on Win/POSIX |
 | DuckDB views empty / wrong paths on Windows | Backslashes ended up in the `read_parquet` SQL | New versions use `as_posix()`; confirm `data.root` is readable and writable, then rerun `cne init` / refresh the views |
 | PowerShell `&&` syntax error on Windows | PS 5.1 does not support `&&` | Run the commands on separate lines, or use PowerShell 7+ / cmd |
@@ -72,7 +74,7 @@ Long tasks (baostock backfill) are kept alive by a **batch heartbeat** and are n
 
 | Possible cause | Check | Fix |
 |----------|------|------|
-| Data is still in staging | `ls staging/*/run_id=*` | `cne run compact` publishes all finished but unpublished runs, or use `cne run retry`; **compact first, then** `cne run clean` (no `--force`, otherwise after demotion the data can only be refetched) |
+| Data is still in staging | `ls staging/*/run_id=*` | `cne run compact` publishes all finished but unpublished runs, or use `cne run retry`; **compact first, then** `cne run clean` (uncompacted staging is never deleted; `--force` only lists it in the preview) |
 | Group run was not compacted | Do the group's steps include `compact`? | Fix the configuration and rerun the group |
 | compact was skipped by a gate | Check failed batches in `cne status` | `cne run retry --run-id <id>` |
 | Wrong path | `config.data_root` | `cne config path` shows the config in effect and its data root |
@@ -141,7 +143,7 @@ and are not requested again within the TTL; the gate only errors on keys still m
   uv run cne run daily --group core --trade-date 2026-07-17
   ```
 
-  To catch up all groups: `scripts/scheduler/daily_pipeline.sh 2026-07-17` (or `CNE_TRADE_DATE=...`).
+  To catch up all groups: `cne run daily --trade-date 2026-07-17`.
   **Do not** casually add `--backfill` for a missed day: the EastMoney CA full scan often fails outright from overseas.
   Choose the schedule groups to run based on reachability from the current egress; data that was not collected successfully keeps its gap, and lag cannot be marked normal on the basis of geography alone.
 
@@ -224,7 +226,7 @@ The scheduler scripts and the operations page share a different lock, whose dire
 ## Symptom: low disk space / staging bloat
 
 1. `cne run compact`: automatically finds and publishes all finished runs that have staging data and have not been successfully compacted
-2. `cne run clean` lists the candidates first. An interactive terminal asks twice: first to delete historical generations beyond the retention count, then to delete compacted staging that is not in use. The generation currently in use and any staging still in use are never deleted automatically. Source snapshots, logs, orphans and unfinished runs are still only listed. Backfill and the daily run keep the newest 5 generations per dataset ([`[storage.retention].keep_generations`](../getting-started/configuration.md#storage-retention)), leave staging untouched, and do not delete the generation currently being read. Lower that number on a small disk, or set it to `0` to keep every generation. A generation inside the newest 5 that is not the current pointer is confirmed for deletion on the serve storage page. `exclusive_bytes` in `cne storage inspect` is the space deleting that generation would actually release. When a publish does not fit, the command says how much space is short instead of only exiting 1.
+2. `cne run clean` lists the candidates first. An interactive terminal asks about each kind in turn: historical generations beyond the retention count, compacted staging that is not in use, expired logs, expired source snapshots, and stale run locks no process holds. The generation currently in use and any staging still in use are never deleted automatically. Orphans and unfinished runs are still only listed. Backfill and the daily run keep the newest 5 generations per dataset ([`[storage.retention].keep_generations`](../getting-started/configuration.md#storage-retention)), leave staging untouched, and do not delete the generation currently being read. Lower that number on a small disk, or set it to `0` to keep every generation. A generation inside the newest 5 that is not the current pointer is confirmed for deletion on the serve storage page. `exclusive_bytes` in `cne storage inspect` is the space deleting that generation would actually release. When a publish does not fit, the command says how much space is short instead of only exiting 1.
 3. Incomplete / uncompacted failed runs are kept by default for `cne run retry`; use `--force` only when you have confirmed they can be discarded
 4. Compress or archive old `meta/source_snapshots/` (it grows over time)
 5. Do not delete curated data; recollect with backfill rather than deleting parts of it

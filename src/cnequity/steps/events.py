@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 
@@ -48,6 +49,7 @@ from cnequity.quality.failover import (
     snapshot_corporate_actions_backup,
     snapshot_corporate_actions_tdx_backup,
 )
+from cnequity.run_scope import backfill_of, run_flags_of, set_backfill
 from cnequity.steps.common import (
     fetch_incremental_daily,
     incremental_trade_dates,
@@ -87,6 +89,39 @@ def _cninfo_checkpoint(config: Config, dataset: str, start: date, end: date):
     return (
         config.meta_root / "checkpoints" / dataset / f"{start.isoformat()}_{end.isoformat()}.json"
     )
+
+
+def prune_expired_cninfo_checkpoints(config: Config) -> int:
+    """Delete CNINFO checkpoints no run can use any more; return how many.
+
+    A completed slice is reused only within the checkpoint TTL (and only on an
+    explicit resume), and a running slice is resumed only within it, so a file
+    last written before the TTL is dead weight: these ledgers hold every
+    normalized page and had reached 7.2 GB. Nothing is pruned when the TTL is
+    disabled, since then any checkpoint may still be resumed. Temp files an
+    interrupted write left behind go with them.
+    """
+    ttl = getattr(config, "cninfo_checkpoint_ttl_days", _CNINFO_CHECKPOINT_TTL_DAYS)
+    root = getattr(config, "meta_root", None)
+    if ttl is None or root is None:
+        return 0
+    base = root / "checkpoints"
+    if not base.is_dir():
+        return 0
+    # One day of margin past the TTL: an update stamped inside the payload can
+    # trail the file's mtime by the length of one write.
+    cutoff = time.time() - (int(ttl) + 1) * 86400
+    removed = 0
+    for path in base.glob("*/*"):
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except FileNotFoundError:
+            continue
+    if removed:
+        logger.info("cninfo: removed %d checkpoint file(s) past their %d-day TTL", removed, ttl)
+    return removed
 
 
 def _record_cninfo_metrics(
@@ -180,29 +215,28 @@ def _cninfo_range_backfill(
     floor: date,
     batch_id: str | None = None,
 ) -> dict:
-    """Use bounded range-aware CNINFO walks behind the normal day-stage helper.
+    """Walk a CNINFO window one calendar day at a time, publishing each day.
 
     CNINFO's pagination is not a durable cursor: broad ``seDate`` requests
     have returned the same page again at a deep offset (and occasionally
-    failed at a much shallower one).  Running the complete historical window
-    through one request would make the whole backfill depend on that single
-    page walk and would also retain every row until the final compact.  The
-    registry therefore gives these feeds a small calendar chunk.  Each chunk
-    gets its own source capture and checkpoint identity, while the adapter's
-    recursive split remains the last line of defence for an unusually busy
-    window/day.
+    failed at a much shallower one).  The registry therefore bounds each run
+    to a small calendar chunk, and inside it every day is its own request:
+    its own source capture, receipt and checkpoint identity, the same shape
+    the daily step uses.  The adapter's recursive split remains the last line
+    of defence for an unusually busy day.
 
-    A chunk is published at most once (the registry value is below
-    ``walk_day_backfill``'s 60-day flush boundary), which is important for the
-    exact-wire capture receipt: consuming one receipt per chunk cannot make a
-    later flush fail with "capture already consumed".  The caller's private
-    backfill bounds are restored even when a page walk raises, so a failed
-    chunk can be resumed with the same persisted checkpoint on the next run.
+    A day is staged as soon as its walk completes, so an interrupted backfill
+    loses at most the day in flight: the next run recovers the staged days
+    and skips them.  Fetching a whole month first kept every row out of the
+    lake until the month finished, and the exact-wire receipt cannot adopt
+    pages a killed run observed, so a stop cost hours of busy-month pages.
+    Each day's receipt is consumed by exactly one publish.  The caller's
+    private backfill bounds are restored even when a page walk raises.
     """
     from cnequity.steps.common import walk_day_backfill
 
-    requested_start = getattr(config, "_backfill_start", None) or floor
-    requested_end = min(getattr(config, "_backfill_end", None) or trade_date, trade_date)
+    requested_start = backfill_of(config).start or floor
+    requested_end = min(backfill_of(config).end or trade_date, trade_date)
     if requested_start > requested_end:
         return {
             "rows_read": 0,
@@ -222,10 +256,8 @@ def _cninfo_range_backfill(
     if chunk_days < 1:
         raise RuntimeError(f"{dataset}: CNINFO backfill chunk size must be a positive integer")
 
-    original_start_present = hasattr(config, "_backfill_start")
-    original_end_present = hasattr(config, "_backfill_end")
-    original_start = getattr(config, "_backfill_start", None)
-    original_end = getattr(config, "_backfill_end", None)
+    # Slices narrow the window in place; the caller's window comes back after.
+    original_window = backfill_of(config)
     slices: list[dict] = []
     total_rows_read = 0
     total_rows_written = 0
@@ -237,59 +269,65 @@ def _cninfo_range_backfill(
     all_metrics: list[dict] = []
     label = "announcement" if dataset == "announcement_index" else "regulatory"
 
+    def day_scope(day: date) -> str:
+        return f"range:{label}:{day.isoformat()}:{day.isoformat()}"
+
     def run_slice(start: date, end: date) -> dict:
-        """Fetch and stage one bounded date window."""
-        metrics: dict = {
-            "run_id": run_id,
-            "slice_start": start.isoformat(),
-            "slice_end": end.isoformat(),
-        }
-        # Register before fetching so a failing later slice participates in
-        # the run-level retry total as well as successful earlier slices.
-        all_metrics.append(metrics)
-        cached: dict[str, pl.DataFrame] = {}
-        request_scope = f"range:{label}:{start.isoformat()}:{end.isoformat()}"
+        """Fetch and stage one bounded window, one calendar day per request."""
 
         def fetch_one(day: date) -> pl.DataFrame:
-            if "frame" not in cached:
-                # Keep the source observation tied to this run even when a
-                # lightweight range adapter accepts an explicit run_id instead
-                # of reading it from the metrics object. Signature filtering
-                # preserves narrow offline doubles for archive-disabled tests.
-                options = {
-                    "config": config,
-                    "metrics": metrics,
-                    "run_id": run_id,
-                    "request_scope": request_scope,
-                }
-                options.update(_cninfo_checkpoint_options(config, dataset, start, end))
-                try:
-                    parameters = inspect.signature(fetch_range).parameters
-                except (TypeError, ValueError):
-                    parameters = {}
-                accepts_var_kwargs = any(
-                    parameter.kind is inspect.Parameter.VAR_KEYWORD
-                    for parameter in parameters.values()
-                )
-                if not accepts_var_kwargs:
-                    options = {key: value for key, value in options.items() if key in parameters}
-                try:
-                    cached["frame"] = fetch_range(start, end, **options)
-                except Exception:
-                    # The adapter persists its page checkpoint before
-                    # propagating a transport/contract failure. Preserve the
-                    # matching per-slice metrics as well; the next run can
-                    # identify the exact bounded window that needs a retry.
-                    metrics["status"] = "failed"
-                    _record_cninfo_metrics(config, run_id, dataset, metrics, batch_id=batch_id)
-                    raise
+            metrics: dict = {
+                "run_id": run_id,
+                "slice_start": day.isoformat(),
+                "slice_end": day.isoformat(),
+            }
+            # Register before fetching so a failing later day participates in
+            # the run-level retry total as well as successful earlier days.
+            all_metrics.append(metrics)
+            # Keep the source observation tied to this run even when a
+            # lightweight range adapter accepts an explicit run_id instead of
+            # reading it from the metrics object. Signature filtering
+            # preserves narrow offline doubles for archive-disabled tests.
+            options = {
+                "config": config,
+                "metrics": metrics,
+                "run_id": run_id,
+                "request_scope": day_scope(day),
+            }
+            options.update(_cninfo_checkpoint_options(config, dataset, day, day))
+            try:
+                parameters = inspect.signature(fetch_range).parameters
+            except (TypeError, ValueError):
+                parameters = {}
+            accepts_var_kwargs = any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+            )
+            if not accepts_var_kwargs:
+                options = {key: value for key, value in options.items() if key in parameters}
+            try:
+                frame = fetch_range(day, day, **options)
+            except Exception:
+                # The adapter persists its page checkpoint before propagating
+                # a transport/contract failure. Preserve the matching metrics
+                # as well so the next run can identify the day that failed.
+                metrics["status"] = "failed"
                 _record_cninfo_metrics(config, run_id, dataset, metrics, batch_id=batch_id)
-            frame = cached["frame"]
+                raise
+            _record_cninfo_metrics(config, run_id, dataset, metrics, batch_id=batch_id)
             if frame.is_empty() or date_col not in frame.columns:
                 return pl.DataFrame()
             return frame.filter(pl.col(date_col) == day)
 
-        def publish(part: pl.DataFrame, batch_id: str) -> object:
+        def publish(part: pl.DataFrame, part_batch_id: str) -> object:
+            # ``flush_days=1`` below hands over exactly one day per part, so
+            # the part maps to one capture. A multi-day part would need
+            # several receipts; refuse it rather than verify only one.
+            days = part.get_column(date_col).cast(pl.Date).unique().to_list()
+            if len(days) != 1:
+                raise RuntimeError(
+                    f"{dataset}: a CNINFO publish must cover one day, got {len(days)}"
+                )
+            day = days[0]
             # CNINFO range adapters archive each POST response before returning
             # their normalized frame. Verification happens immediately before
             # the writer boundary; a missing/captureless receipt therefore
@@ -300,7 +338,7 @@ def _cninfo_range_backfill(
                     dataset,
                     run_id,
                     source="cninfo",
-                    request_scope=request_scope,
+                    request_scope=day_scope(day),
                 )
                 if config.should_archive_raw(dataset)
                 else None
@@ -312,16 +350,16 @@ def _cninfo_range_backfill(
                 part,
                 source="cninfo",
                 # ``walk_day_backfill`` numbers parts from zero on every
-                # invocation. Include the slice in the staging key so a later
-                # slice cannot replace an earlier ``bf-0000`` in this run.
-                batch_id=f"{start.isoformat()}_{end.isoformat()}-{batch_id}",
+                # invocation. Include the day in the staging key so a later
+                # walk cannot replace an earlier ``bf-0000`` in this run.
+                batch_id=f"{day.isoformat()}-{part_batch_id}",
                 raw_archive_evidence=evidence,
             )
 
         # ``walk_day_backfill`` reads these private bounds to decide its date
         # list. They are set by the outer loop and restored in the caller's
         # finally block.
-        result = walk_day_backfill(
+        return walk_day_backfill(
             config,
             end,
             run_id,
@@ -330,15 +368,16 @@ def _cninfo_range_backfill(
             source="cninfo",
             date_col=date_col,
             floor=start,
+            # Stage every day as soon as it is fetched: a kill then costs only
+            # the day in flight, and each part consumes one day's receipt.
+            flush_days=1,
             calendar_days=True,
-            # CNINFO returns a fully bounded range response. A missing day in
-            # that successful response is a valid negative observation for
-            # sparse announcements/regulatory events, not a fetch failure.
+            # CNINFO returns a fully bounded day response. A day with no rows
+            # is a valid negative observation for sparse announcements, not a
+            # fetch failure.
             allow_empty_days=True,
             publish_fn=publish,
         )
-        result["metrics"] = metrics
-        return result
 
     def aggregate_cninfo_metrics() -> dict:
         return {
@@ -356,8 +395,7 @@ def _cninfo_range_backfill(
         cursor = requested_start
         while cursor <= requested_end:
             slice_end = min(cursor + timedelta(days=chunk_days - 1), requested_end)
-            config._backfill_start = cursor
-            config._backfill_end = slice_end
+            set_backfill(config, start=cursor, end=slice_end)
             result = run_slice(cursor, slice_end)
             rows_read = int(result.get("rows_read", 0) or 0)
             rows_written = int(result.get("rows_written", 0) or 0)
@@ -401,20 +439,7 @@ def _cninfo_range_backfill(
         )
         raise
     finally:
-        if original_start_present:
-            config._backfill_start = original_start
-        else:
-            try:
-                delattr(config, "_backfill_start")
-            except AttributeError:
-                pass
-        if original_end_present:
-            config._backfill_end = original_end
-        else:
-            try:
-                delattr(config, "_backfill_end")
-            except AttributeError:
-                pass
+        set_backfill(config, start=original_window.start, end=original_window.end)
 
     # Persist one aggregate performance document. Per-slice metrics remain in
     # the document so operators can identify the exact date window that was
@@ -915,7 +940,7 @@ def _sweep_unswept_fund_history(
     if not _funds_ingested(config) or not config.sources.get("tdx_protocol", True):
         return 0, None
     try:
-        from cnequity.steps.bars import _daily_fund_bar_symbols
+        from cnequity.steps.bars.bar_scope import _daily_fund_bar_symbols
 
         scope = _daily_fund_bar_symbols(config, trade_date) or []
         owed = sorted(set(scope) - _swept_symbols(config))
@@ -1079,12 +1104,12 @@ _XDXR_MAX_LANES = 4
 
 @register_step("corporate_actions", group="core", depends_on=["instruments"])
 def step_corporate_actions(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    if getattr(config, "_corporate_actions_payment_repair", False):
+    if run_flags_of(config).ca_payment_repair:
         from cnequity.steps.payment_dates import repair_payment_dates
 
         return repair_payment_dates(config, trade_date, run_id, context)
     rl = config.tdx_rate_limit_spec()
-    backfill = getattr(config, "_backfill", False)
+    backfill = backfill_of(config).active
     findings: list[dict] = []
     failed_symbols: list[str] = []
     heal_written = 0
@@ -1096,12 +1121,10 @@ def step_corporate_actions(config: Config, trade_date: date, run_id: str, contex
     if backfill:
         symbols = list(
             context.get("_retry_symbols")
-            or getattr(config, "_backfill_symbols", None)
+            or backfill_of(config).symbol_list()
             or _sweep_universe(config)
         )
-        if getattr(config, "_corporate_actions_eastmoney_date_repair", None) and not getattr(
-            config, "_backfill_symbols", None
-        ):
+        if run_flags_of(config).ca_eastmoney_date_repair and not backfill_of(config).symbols:
             # The repair asks EastMoney for named ex-dates. Sweeping every
             # symbol through TDX on the way would cost hours and answer a
             # different question, so an unscoped date repair runs alone.
@@ -1153,8 +1176,8 @@ def step_corporate_actions(config: Config, trade_date: date, run_id: str, contex
                     type(exc).__name__,
                     exc,
                 )
-        backfill_start = getattr(config, "_backfill_start", None)
-        backfill_end = getattr(config, "_backfill_end", None)
+        backfill_start = backfill_of(config).start
+        backfill_end = backfill_of(config).end
         chunk_window_start = backfill_start.isoformat() if backfill_start else None
         chunk_window_end = backfill_end.isoformat() if backfill_end else trade_date.isoformat()
 
@@ -1201,6 +1224,10 @@ def step_corporate_actions(config: Config, trade_date: date, run_id: str, contex
             remaining_symbols[index : index + batch_size]
             for index in range(0, len(remaining_symbols), batch_size)
         ]
+        backfill_start = backfill_of(config).start
+        backfill_end = backfill_of(config).end
+        chunk_window_start = backfill_start.isoformat() if backfill_start else None
+        chunk_window_end = backfill_end.isoformat() if backfill_end else trade_date.isoformat()
         # How big the sweep was, recorded on the parent batch before the first
         # request. A chunk nobody reached leaves no receipt, so the ledger alone
         # could not tell an interrupted sweep from a short one: two successful
@@ -1345,15 +1372,13 @@ def step_corporate_actions(config: Config, trade_date: date, run_id: str, contex
         if not df.is_empty():
             df = with_provenance(df, source=_CANONICAL_BACKFILL, data_version="v1")
 
-        if getattr(config, "_corporate_actions_baostock_repair", False):
+        if run_flags_of(config).ca_baostock_repair:
             if not config.sources.get("baostock", False):
                 raise RuntimeError(
                     "corporate_actions: the Baostock delisted-actions repair requires the baostock source"
                 )
-            repair_start = (
-                getattr(config, "_backfill_start", None) or CORPORATE_ACTIONS_BACKFILL_START
-            )
-            repair_end = getattr(config, "_backfill_end", None) or trade_date
+            repair_start = backfill_of(config).start or CORPORATE_ACTIONS_BACKFILL_START
+            repair_end = backfill_of(config).end or trade_date
             repair_windows = _delisted_sh_sz_windows(
                 config,
                 symbols,
@@ -1424,15 +1449,13 @@ def step_corporate_actions(config: Config, trade_date: date, run_id: str, contex
                     if df.is_empty()
                     else pl.concat([df, repair_df], how="diagonal_relaxed")
                 )
-        if getattr(config, "_corporate_actions_ths_repair", False):
+        if run_flags_of(config).ca_ths_repair:
             if not config.sources.get("ths_bonus", False):
                 raise RuntimeError(
                     "corporate_actions: the THS delisted-actions repair requires the ths_bonus source"
                 )
-            repair_start = (
-                getattr(config, "_backfill_start", None) or CORPORATE_ACTIONS_BACKFILL_START
-            )
-            repair_end = getattr(config, "_backfill_end", None) or trade_date
+            repair_start = backfill_of(config).start or CORPORATE_ACTIONS_BACKFILL_START
+            repair_end = backfill_of(config).end or trade_date
             repair_windows = _delisted_bj_windows(config, symbols, repair_start, repair_end)
             repair_symbols = sorted(repair_windows)
             repair_scope = f"repair:ths:{repair_start.isoformat()}:{repair_end.isoformat()}"
@@ -1498,16 +1521,14 @@ def step_corporate_actions(config: Config, trade_date: date, run_id: str, contex
                     if df.is_empty()
                     else pl.concat([df, repair_df], how="diagonal_relaxed")
                 )
-        repair_dates = list(getattr(config, "_corporate_actions_eastmoney_date_repair", None) or [])
+        repair_dates = list(run_flags_of(config).ca_eastmoney_date_repair or [])
         if repair_dates:
             if not config.sources.get("eastmoney", False):
                 raise RuntimeError(
                     "corporate_actions: the ex-dates repair requires the eastmoney source"
                 )
-            repair_start = (
-                getattr(config, "_backfill_start", None) or CORPORATE_ACTIONS_BACKFILL_START
-            )
-            repair_end = getattr(config, "_backfill_end", None) or trade_date
+            repair_start = backfill_of(config).start or CORPORATE_ACTIONS_BACKFILL_START
+            repair_end = backfill_of(config).end or trade_date
             outside = [d for d in repair_dates if d < repair_start or d > repair_end]
             if outside:
                 raise RuntimeError(
@@ -1590,13 +1611,13 @@ def step_corporate_actions(config: Config, trade_date: date, run_id: str, contex
                 len(symbols),
             )
         swept = set(symbols) | completed_symbols
-        scoped = context.get("_retry_symbols") or getattr(config, "_backfill_symbols", None)
+        scoped = context.get("_retry_symbols") or backfill_of(config).symbol_list()
         # A `--symbols` sweep answers for those names only; it counts as a look
         # at the lake when, with this run's earlier chunks, it covered them all.
         if swept and not failed_symbols and (not scoped or swept >= set(_sweep_universe(config))):
             observed = (
-                getattr(config, "_backfill_start", None),
-                min(getattr(config, "_backfill_end", None) or trade_date, trade_date),
+                backfill_of(config).start,
+                min(backfill_of(config).end or trade_date, trade_date),
             )
         canonical_source = "qmt_bridge" if qmt_backfill_used else _CANONICAL_BACKFILL
     else:
@@ -1768,8 +1789,8 @@ def step_corporate_actions(config: Config, trade_date: date, run_id: str, contex
             findings.append(fund_finding)
 
     if backfill and not df.is_empty():
-        start = getattr(config, "_backfill_start", None) or CORPORATE_ACTIONS_BACKFILL_START
-        end = getattr(config, "_backfill_end", None) or trade_date
+        start = backfill_of(config).start or CORPORATE_ACTIONS_BACKFILL_START
+        end = backfill_of(config).end or trade_date
         if "ex_date" not in df.columns:
             raise SourcePayloadError("corporate_actions: backfill response has no ex_date column")
         parsed_dates = df.get_column("ex_date").cast(pl.Date, strict=False)
@@ -1885,6 +1906,7 @@ _SWEEP_CHUNK = 200
     "corporate_actions_sweep",
     group="actions_sweep",
     depends_on=["instruments"],
+    outputs=("corporate_actions",),
     description="Re-read every symbol's TDX ex-rights records for the last month",
 )
 def step_corporate_actions_sweep(
@@ -1993,7 +2015,7 @@ def step_earnings_disclosure_schedule(
         )
     # Period-keyed like financial_statement_items (watermark=False): daily runs
     # refresh the open disclosure windows; backfill walks every period 2016+.
-    backfill = getattr(config, "_backfill", False)
+    backfill = backfill_of(config).active
     df = _validate_earnings_schedule_snapshot(
         fetch_earnings_disclosure_schedule(trade_date, backfill=backfill, config=config)
     )
@@ -2003,8 +2025,8 @@ def step_earnings_disclosure_schedule(
             f"{period[:4]}Q{(int(period[5:7]) - 1) // 3 + 1}"
             for period in _backfill_report_dates(
                 trade_date,
-                start=getattr(config, "_backfill_start", None),
-                end=getattr(config, "_backfill_end", None),
+                start=backfill_of(config).start,
+                end=backfill_of(config).end,
             )
         }
         observed = (
@@ -2047,7 +2069,8 @@ def step_earnings_disclosure_schedule(
 def step_announcement_index(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     if not config.sources.get("cninfo", True):
         raise SourceUnavailableError("announcement_index: cninfo source disabled in config")
-    if getattr(config, "_backfill", False):
+    prune_expired_cninfo_checkpoints(config)
+    if backfill_of(config).active:
         return _cninfo_range_backfill(
             config,
             trade_date,

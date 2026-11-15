@@ -40,15 +40,9 @@ DERIVATIVE_BAR_CONTRACTS = {
 
 
 def _scan(config: Config, dataset: str) -> pl.LazyFrame | None:
-    from cnequity.storage.read_context import read_root
+    from cnequity.storage.published import published
 
-    root = read_root(config, dataset)
-    files = list(root.glob("**/*.parquet")) if root.exists() else []
-    if not files:
-        return None
-    from cnequity.query.parquet_scan import scan_parquet_files
-
-    return scan_parquet_files(files)
+    return published(config, dataset).scan()
 
 
 def _last_trade_dates(config: Config, bars_dataset: str) -> dict[str, date]:
@@ -351,7 +345,11 @@ def spec_findings(config: Config, dataset: str = "futures_bars") -> list[dict]:
     kind = "future" if dataset == "futures_bars" else "option"
     parse = parse_future_code if kind == "future" else parse_option_code
     findings: list[dict] = []
+    from cnequity.domain.derivatives import EXCHANGES
+
     for (exchange, product), group in recent.group_by(["exchange", "product"]):
+        if exchange not in EXCHANGES:
+            continue  # SSE/SZSE ETF options: terms come from the exchange list, not this table
         sample = group.row(0, named=True)
         contract = parse(sample["exchange_code"], exchange, sample["trade_date"])
         series = contract if kind == "future" else contract.series

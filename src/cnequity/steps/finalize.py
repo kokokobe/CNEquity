@@ -10,9 +10,13 @@ from pathlib import Path
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.derive.adj_factors import INPUTS as ADJ_FACTOR_INPUTS
+from cnequity.derive.minute_resample import INPUTS as MINUTE_RESAMPLE_INPUTS
+from cnequity.derive.option_greeks import INPUTS as OPTION_GREEK_INPUTS
 from cnequity.domain.datasets import PARTITION_COLS, RESAMPLED_MINUTE_DATASETS, WATERMARK_SKIP
 from cnequity.orchestrator.registry import register_step
 from cnequity.progress import sweep_progress
+from cnequity.steps.compact_hooks import hooks_for
 from cnequity.storage import StagingWriter, compact_dataset
 from cnequity.storage.instruments import compact_instruments
 from cnequity.storage.observation import commit_observation
@@ -132,11 +136,11 @@ def _layer_file_identity(root: Path) -> dict[str, tuple[int, str]]:
 
 
 DERIVE_INPUTS = {
-    "adj_factors": ("daily_bars", "corporate_actions", "instruments"),
+    "adj_factors": ADJ_FACTOR_INPUTS,
     "industry_index": ("daily_bars", "industry_members", "adj_factors", "trading_calendar"),
     "futures_continuous": ("futures_bars", "futures_contracts"),
-    "option_greeks": ("option_bars", "futures_bars", "option_contracts", "macro_indicators"),
-    **{name: ("minute_bars", "minute_bars_5m") for name in RESAMPLED_MINUTE_DATASETS},
+    "option_greeks": OPTION_GREEK_INPUTS,
+    **{name: MINUTE_RESAMPLE_INPUTS for name in RESAMPLED_MINUTE_DATASETS},
 }
 
 
@@ -320,6 +324,8 @@ def _update_watermarks(
     config: Config,
     datasets: frozenset[str] | None,
     trade_date: date,
+    *,
+    reconcile_no_print: bool = True,
 ) -> None:
     """Advance each compacted dataset's watermark to the freshest date it holds.
 
@@ -332,6 +338,11 @@ def _update_watermarks(
     it had zero rows, and the missed days never showed up as coverage gaps.
     Snapshot fetching only ever requests trade_date, so a truthful (possibly
     older) watermark cannot trigger a re-fetch storm — it just surfaces the hole.
+
+    ``reconcile_no_print=False`` skips replaying the fund no-print proofs. They
+    depend only on published daily_bars / instruments and the proof files, so
+    a compact that republished neither has nothing new to check; the replay
+    verifies every archived payload and costs ~3.4 s on a full lake.
     """
     state = StateStore(config.meta_root)
     from cnequity.domain.datasets import fetch_semantics
@@ -340,9 +351,10 @@ def _update_watermarks(
         if datasets is not None and dataset not in datasets:
             continue
         if dataset == "daily_bars":
-            from cnequity.storage.fund_no_print import reconcile_no_print_coverage
+            if reconcile_no_print:
+                from cnequity.storage.fund_no_print import reconcile_no_print_coverage
 
-            reconcile_no_print_coverage(config)
+                reconcile_no_print_coverage(config)
             from cnequity.storage.coverage import (
                 resolved_bj_session_dates,
                 resolved_prelisting_keys,
@@ -468,6 +480,56 @@ def _reconcile_watermarks(config: Config) -> list[dict]:
     return findings
 
 
+def _settle_published_datasets(
+    config: Config,
+    datasets: set[str],
+    *,
+    run_id: str,
+    trade_date: date,
+    fully_selected: set[str],
+    resolved_keys: dict[str, set[tuple[str, str]]],
+    reconcile_no_print: bool = True,
+) -> None:
+    """Advance the coverage ledgers and watermarks of datasets compact published.
+
+    Runs once per compact after every revision commit, and — when a later
+    commit fails — for the datasets committed before it, so a dataset whose
+    generation is already current never keeps reporting its published days
+    as missing.
+    """
+    for published_dataset in datasets:
+        published_state = StateStore(config.meta_root)
+        if published_dataset in fully_selected:
+            published_state.commit_staged_request_days(published_dataset, run_id)
+            published_state.commit_staged_units(published_dataset, run_id)
+            commit_observation(config, published_dataset, run_id)
+            if published_dataset == "sector_bars":
+                from cnequity.steps.rotation import commit_sector_bars_staged
+
+                commit_sector_bars_staged(config, run_id)
+        if resolved_keys.get(published_dataset):
+            published_state.clear_outstanding_keys(
+                published_dataset, resolved_keys[published_dataset]
+            )
+        # Committing staged request days marks them covered; a partially
+        # accepted batch must leave its rejected dates in the missing ledger.
+        writer = StagingWriter(config.staging_root)
+        for report in writer.quality_receipts(published_dataset, run_id):
+            if report.get("rows_rejected"):
+                published_state.record_missing_dates(
+                    published_dataset,
+                    [date.fromisoformat(day) for day in report.get("rejected_dates", [])],
+                    reason="quarantined_rows",
+                )
+    if datasets:
+        _update_watermarks(
+            config,
+            frozenset(datasets),
+            trade_date,
+            reconcile_no_print=reconcile_no_print,
+        )
+
+
 @register_step("compact", group="finalize", parallelizable=False)
 def step_compact(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     from cnequity.orchestrator.run_lock import run_lock
@@ -479,6 +541,41 @@ def step_compact(config: Config, trade_date: date, run_id: str, context: dict) -
 
 
 def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
+    lake_write = _open_lake_write(config, run_id)
+    if lake_write is None:
+        return _compact_datasets(config, trade_date, run_id, context, None)
+    try:
+        result = _compact_datasets(config, trade_date, run_id, context, lake_write)
+    except BaseException:
+        lake_write.close(keep=True)
+        raise
+    lake_write.close()
+    return result
+
+
+def _open_lake_write(config: Config, run_id: str):
+    """The run's catalog write when ``[storage].publish = "catalog"`` and the lake has a catalog."""
+    if getattr(config, "storage_publish", "generation") != "catalog":
+        return None
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import CATALOG_FILE
+
+    if not (lake_root(config) / CATALOG_FILE).exists():
+        return None
+    from cnequity.storage.atomic import write_json_atomic
+    from cnequity.storage.lake_write import LakeWrite
+
+    # How the lake stores revisions belongs to the lake, so every writer (also
+    # derivations and repairs, through RevisionStore.commit) follows it.
+    setting = config.meta_root / "storage.json"
+    if not setting.exists():
+        write_json_atomic(setting, {"publish": "catalog"}, indent=2)
+    return LakeWrite(config, run_id)
+
+
+def _compact_datasets(
+    config: Config, trade_date: date, run_id: str, context: dict, lake_write
+) -> dict:
     from cnequity.domain.canonical import canonical_policy
     from cnequity.domain.contracts import contract_fingerprint, dataset_contract
     from cnequity.orchestrator.compact_gate import compact_allowed, publication_files
@@ -565,10 +662,22 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
         # generation. A previous process may have died after replacing only
         # some mutable partitions; it must never become the next compact's
         # implicit base.
-        committed_root = revisions.ensure_current(ds)
-        # Candidate audits must see the same base that commit will publish.
-        # Discard only the disposable compatibility copy of an interrupted run.
-        revisions.materialize_current(ds)
+        checkout = (
+            lake_write.checkout_staged(ds, selected_files) if lake_write is not None else None
+        )
+        if checkout is None:
+            committed_root = revisions.ensure_current(ds)
+            # Candidate audits must see the same base that commit will publish.
+            # Discard only the disposable compatibility copy of an interrupted run.
+            revisions.materialize_current(ds)
+            merge_base, out_root, candidate_root = committed_root, None, config.curated_root / ds
+        else:
+            # The partitions this run changes, checked out of the catalog: the
+            # merge reads and writes them in place, and only they publish.
+            from cnequity.storage.read_context import read_root
+
+            committed_root = read_root(config, ds)
+            merge_base, out_root, candidate_root = checkout.root, checkout.layer_root, checkout.root
         if ds == "instruments":
             rows, inst_findings = compact_instruments(
                 config.staging_root,
@@ -576,9 +685,10 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
                 run_id,
                 trade_date,
                 changed_files=changed_files,
-                base_root=committed_root,
+                base_root=merge_base,
                 staging_files=selected_files,
                 allow_delist_inference="partial" not in dataset_coverage,
+                out_root=out_root,
             )
             if rows:
                 compacted.add(ds)
@@ -593,58 +703,21 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
                     previous = collect_parquet_root(committed_root, hive=False, committed=False)
                 except FileNotFoundError:
                     previous = pl.DataFrame()
-                current = collect_parquet_root(
-                    config.curated_root / ds, hive=False, committed=False
-                )
+                current = collect_parquet_root(candidate_root, hive=False, committed=False)
                 change_log.append({"partition": None, **summarize_changes(previous, current, ds)})
         else:
-            if ds == "daily_bars":
-                # Rules that need the previous close or the corporate actions
-                # can only be checked where staged rows meet the committed lake.
-                from cnequity.storage.staged_contracts import enforce_daily_bar_contracts
-
-                staged_action_files = publication_files(
-                    manifest, run_id, "corporate_actions", config.staging_root
+            hooks = hooks_for(ds)
+            if hooks.before_merge is not None:
+                checked = hooks.before_merge(
+                    config,
+                    run_id,
+                    lambda name: publication_files(manifest, run_id, name, config.staging_root),
+                    revisions,
+                    committed_root,
+                    selected_files,
                 )
-                staged_status_files = publication_files(
-                    manifest, run_id, "trading_status", config.staging_root
-                )
-                audit_findings.extend(
-                    enforce_daily_bar_contracts(
-                        config,
-                        run_id,
-                        selected_files,
-                        committed_root=committed_root,
-                        actions_root=revisions.current_root("corporate_actions"),
-                        instruments_root=revisions.current_root("instruments"),
-                        status_root=revisions.current_root("trading_status"),
-                        staged_status=(
-                            pl.concat(
-                                [
-                                    pl.read_parquet(f).select(
-                                        "symbol", "trade_date", "status", "source"
-                                    )
-                                    for f in staged_status_files
-                                ],
-                                how="vertical_relaxed",
-                            )
-                            if staged_status_files
-                            else None
-                        ),
-                        staged_actions=(
-                            pl.concat(
-                                [
-                                    pl.read_parquet(f).select("symbol", "ex_date")
-                                    for f in staged_action_files
-                                ],
-                                how="vertical_relaxed",
-                            )
-                            if staged_action_files
-                            else None
-                        ),
-                    )
-                )
-                selected_files = [f for f in selected_files if f.exists()]
+                audit_findings.extend(checked.findings)
+                selected_files = checked.files
                 if any(finding.get("rows_rejected") for finding in audit_findings):
                     partial_datasets.add(ds)
                 if not selected_files:
@@ -656,33 +729,16 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
                 run_id,
                 partition_col=pcol,
                 changed_files=changed_files,
-                base_root=committed_root,
+                base_root=merge_base,
                 change_log=change_log,
                 staging_files=selected_files,
+                out_root=out_root,
             )
             if rows:
                 compacted.add(ds)
             total += rows
-            if ds == "daily_bars" and selected_files:
-                from cnequity.research.preview import retire_preview_symbols
-
-                try:
-                    published_symbols = (
-                        pl.concat(
-                            [
-                                pl.read_parquet(path, columns=["symbol"])
-                                for path in selected_files
-                                if path.exists()
-                            ],
-                            how="vertical_relaxed",
-                        )
-                        .get_column("symbol")
-                        .unique()
-                        .to_list()
-                    )
-                except (OSError, ValueError, pl.exceptions.PolarsError):
-                    published_symbols = []
-                retire_preview_symbols(config, [str(symbol) for symbol in published_symbols])
+            if hooks.after_merge is not None:
+                hooks.after_merge(config, selected_files)
 
         _record_dataset_result(
             config,
@@ -696,7 +752,7 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
 
         payload = StateStore(config.meta_root).get_payload(ds)
         resolved_keys[ds] = resolved_outstanding_keys(
-            ds, config.curated_root / ds, payload.get("outstanding_keys", []), committed=False
+            ds, candidate_root, payload.get("outstanding_keys", []), committed=False
         )
         remaining = candidate_gaps(payload, run_id, resolved_keys[ds], full_staging=full_staging)
         is_partial = (
@@ -751,14 +807,16 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
                     config,
                     gate_spec,
                     trade_date=trade_date,
-                    candidate_root=config.curated_root / ds,
+                    candidate_root=candidate_root,
                 )
                 audit_findings.extend(gate_findings)
                 if source_diff_blocks_revision(gate_findings):
-                    quarantine = revisions.quarantine_candidate(
-                        ds,
-                        run_id=run_id,
-                        reason="source_diff_gate",
+                    quarantine = (
+                        lake_write.discard(ds)
+                        if checkout is not None
+                        else revisions.quarantine_candidate(
+                            ds, run_id=run_id, reason="source_diff_gate"
+                        )
                     )
                     compacted.discard(ds)
                     skipped.append(
@@ -797,8 +855,10 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
         for ds, _pcol, rows, *_ in pending:
             if ds not in blocked_datasets:
                 continue
-            quarantine = revisions.quarantine_candidate(
-                ds, run_id=run_id, reason="publication_gate"
+            quarantine = (
+                lake_write.discard(ds)
+                if lake_write is not None and lake_write.has(ds)
+                else revisions.quarantine_candidate(ds, run_id=run_id, reason="publication_gate")
             )
             compacted.discard(ds)
             skipped.append(
@@ -821,47 +881,88 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
             )
         audit_findings.extend(publication["new_errors"])
         pending = [item for item in pending if item[0] not in blocked_datasets]
-    for ds, pcol, rows, changed_files, change_log, gate_spec in pending:
+
+    def _revision_metadata(ds, pcol, rows, change_log, gate_spec) -> dict:
+        return {
+            "trade_date": trade_date.isoformat(),
+            "partition_col": pcol,
+            "rows_written": rows,
+            "canonical_policy": canonical_policy(ds),
+            "changes": change_log,
+            "publication_audit": {
+                "mode": publication.get("mode"),
+                "blocked": False,
+                "report_path": publication.get("report_path"),
+            },
+            "validation": {
+                "schema": "passed",
+                "staging_seals": "passed"
+                if all(
+                    writer.is_sealed(f, ds, run_id)
+                    for f in publication_files(manifest, run_id, ds, config.staging_root)
+                )
+                else "legacy_batch_gate",
+                "batch_completeness": "partial" if ds in partial_datasets else "passed",
+                "source_diff_gate": "passed" if gate_spec is not None else "not_configured",
+            },
+            "coverage": coverage_by_dataset[ds],
+            **lineage,
+        }
+
+    catalog_revisions: dict = {}
+    catalog_pending = [
+        item for item in pending if lake_write is not None and lake_write.has(item[0])
+    ]
+    if catalog_pending:
+        from cnequity.storage.lake_write import DatasetPublish
+
+        try:
+            catalog_revisions = lake_write.publish(
+                {
+                    ds: DatasetPublish(
+                        schema_version=int(dataset_contract(ds)["schema_version"]),
+                        contract_fingerprint=contract_fingerprint(dataset_contract(ds)),
+                        metadata=_revision_metadata(ds, pcol, rows, change_log, gate_spec),
+                    )
+                    for ds, pcol, rows, _files, change_log, gate_spec in catalog_pending
+                },
+                message=f"compact run {run_id}",
+            )
+        except Exception as exc:
+            # One catalog transaction: none of these datasets was published.
+            for ds, _pcol, rows, *_ in catalog_pending:
+                _record_dataset_result(
+                    config,
+                    run_id,
+                    ds,
+                    "publish_revision",
+                    "failed",
+                    criticality=_dataset_criticality(ds),
+                    rows_written=rows,
+                    error_code=type(exc).__name__,
+                    error_message=str(exc),
+                )
+            raise
+    for index, (ds, pcol, rows, changed_files, change_log, gate_spec) in enumerate(pending):
         try:
             contract = dataset_contract(ds)
-            revision = revisions.commit(
-                ds,
-                run_id=run_id,
-                changed_files=changed_files,
-                schema_version=int(contract["schema_version"]),
-                contract_fingerprint=contract_fingerprint(contract),
-                metadata={
-                    "trade_date": trade_date.isoformat(),
-                    "partition_col": pcol,
-                    "rows_written": rows,
-                    "canonical_policy": canonical_policy(ds),
-                    "changes": change_log,
-                    "publication_audit": {
-                        "mode": publication.get("mode"),
-                        "blocked": False,
-                        "report_path": publication.get("report_path"),
-                    },
-                    "validation": {
-                        "schema": "passed",
-                        "staging_seals": "passed"
-                        if all(
-                            writer.is_sealed(f, ds, run_id)
-                            for f in publication_files(manifest, run_id, ds, config.staging_root)
-                        )
-                        else "legacy_batch_gate",
-                        "batch_completeness": "partial" if ds in partial_datasets else "passed",
-                        "source_diff_gate": "passed" if gate_spec is not None else "not_configured",
-                    },
-                    "coverage": coverage_by_dataset[ds],
-                    **lineage,
-                },
-                # ``_compact_locked`` already holds the shared compact
-                # run lock, whose path is intentionally the same as the
-                # low-level lake mutation lock.  Re-entering it would
-                # deadlock on POSIX; direct RevisionStore callers still
-                # acquire the lock through the default path.
-                _locked=True,
-            )
+            if lake_write is not None and lake_write.has(ds):
+                revision = catalog_revisions.get(ds)
+            else:
+                revision = revisions.commit(
+                    ds,
+                    run_id=run_id,
+                    changed_files=changed_files,
+                    schema_version=int(contract["schema_version"]),
+                    contract_fingerprint=contract_fingerprint(contract),
+                    metadata=_revision_metadata(ds, pcol, rows, change_log, gate_spec),
+                    # ``_compact_locked`` already holds the shared compact
+                    # run lock, whose path is intentionally the same as the
+                    # low-level lake mutation lock.  Re-entering it would
+                    # deadlock on POSIX; direct RevisionStore callers still
+                    # acquire the lock through the default path.
+                    _locked=True,
+                )
         except Exception as exc:
             _record_dataset_result(
                 config,
@@ -874,11 +975,33 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
                 error_code=type(exc).__name__,
                 error_message=str(exc),
             )
+            # Every dataset before this one already has its revision on disk:
+            # current.json names it and readers see it. Leaving their coverage
+            # ledgers and watermarks behind would keep reporting those
+            # published days as missing — and, once this run's staging is
+            # cleaned, nothing would ever settle them. Settle exactly the
+            # datasets whose publication is final, then fail as before.
+            unpublished = {item[0] for item in pending[index:]}
+            try:
+                _settle_published_datasets(
+                    config,
+                    compacted - unpublished,
+                    run_id=run_id,
+                    trade_date=trade_date,
+                    fully_selected=fully_selected,
+                    resolved_keys=resolved_keys,
+                    reconcile_no_print=bool(
+                        {"daily_bars", "instruments"} & set(committed_revisions)
+                    ),
+                )
+            except Exception:  # noqa: BLE001 — never mask the commit failure
+                logger.exception(
+                    "compact: could not settle ledgers of datasets published before %s", ds
+                )
             raise
-        if ds in {"futures_bars", "option_bars"}:
-            from cnequity.storage.derivative_evidence import confirm_receipts
-
-            confirm_receipts(config, ds)
+        after_commit = hooks_for(ds).after_commit
+        if after_commit is not None:
+            after_commit(config, ds)
         if revision is not None:
             committed_revisions[ds] = {
                 "revision": revision.revision,
@@ -908,28 +1031,21 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
                 criticality=_dataset_criticality(ds),
                 rows_written=rows,
             )
-    for published_dataset in compacted:
-        published_state = StateStore(config.meta_root)
-        if published_dataset in fully_selected:
-            published_state.commit_staged_request_days(published_dataset, run_id)
-            published_state.commit_staged_units(published_dataset, run_id)
-            commit_observation(config, published_dataset, run_id)
-        if resolved_keys.get(published_dataset):
-            published_state.clear_outstanding_keys(
-                published_dataset, resolved_keys[published_dataset]
-            )
-        # Committing staged request days marks them covered; a partially
-        # accepted batch must leave its rejected dates in the missing ledger.
-        writer = StagingWriter(config.staging_root)
-        for report in writer.quality_receipts(published_dataset, run_id):
-            if report.get("rows_rejected"):
-                published_state.record_missing_dates(
-                    published_dataset,
-                    [date.fromisoformat(day) for day in report.get("rejected_dates", [])],
-                    reason="quarantined_rows",
-                )
-    if compacted:
-        _update_watermarks(config, frozenset(compacted), trade_date)
+    # A dataset can compact rows without publishing anything: a backfill that
+    # refetches what the lake already holds rewrites nothing. The no-print
+    # replay reads only published content, so it then has nothing new to check.
+    # The watermark reconcile still runs: it exists for runs that publish
+    # nothing because a source went dark.
+    published = frozenset(committed_revisions)
+    _settle_published_datasets(
+        config,
+        compacted,
+        run_id=run_id,
+        trade_date=trade_date,
+        fully_selected=fully_selected,
+        resolved_keys=resolved_keys,
+        reconcile_no_print=bool({"daily_bars", "instruments"} & published),
+    )
     audit_findings.extend(_reconcile_watermarks(config))
 
     from cnequity.query.views import ensure_duckdb_views
@@ -983,12 +1099,13 @@ def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict
     parallelizable=False,
     depends_on=["daily_bars", "compact"],
     input_datasets=("daily_bars",),
+    outputs=("adj_factors",),
 )
 def step_derive_adj_factors(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     from cnequity.derive.adj_factors import AdjFactorsDeriveError, compute_adj_factors
 
     rebackfill = list(context.get("symbols_to_rebackfill") or [])
-    from cnequity.derive.factor_arbitration import settle_recent_unstepped_factors
+    from cnequity.storage.repairs.adj_factors import settle_recent_unstepped_factors
 
     # Before the audit gate. A price-proven miss switches onto Baostock and is
     # refreshed below; a miss Baostock cannot repair stays a warning.
@@ -1150,6 +1267,7 @@ def _fill_traded_status(config: Config, trade_date: date) -> dict | None:
     group="finalize",
     parallelizable=False,
     depends_on=["compact"],
+    outputs=("futures_continuous",),
 )
 def step_derive_futures_continuous(
     config: Config, trade_date: date, run_id: str, context: dict
@@ -1188,6 +1306,7 @@ def step_derive_futures_continuous(
     group="finalize",
     parallelizable=False,
     depends_on=["compact"],
+    outputs=("option_greeks",),
 )
 def step_derive_option_greeks(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     """The lake's own IV and Greeks for new option settlements."""
@@ -1225,6 +1344,7 @@ def step_derive_option_greeks(config: Config, trade_date: date, run_id: str, con
     parallelizable=False,
     depends_on=["derive_adj_factors"],
     input_datasets=("daily_bars", "industry_members"),
+    outputs=("industry_index",),
 )
 def step_derive_industry_index(
     config: Config, trade_date: date, run_id: str, context: dict
@@ -1322,15 +1442,17 @@ def step_derive_industry_index(
 )
 def step_audit(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     from cnequity.quality.audit import run_audit
-    from cnequity.quality.factor_policy import factor_advisory
-    from cnequity.quality.publication import coverage_only
+    from cnequity.quality.gate import coverage_only, is_contradiction
 
     findings = run_audit(config, run_id, trade_date, context)
     by_severity = context.get("audit_by_severity", {}) if isinstance(context, dict) else {}
+    error_findings = context.get("audit_error_findings", [])
+    # A run's status asks whether what it wrote is right, so only
+    # contradictions count (see `cnequity.quality.gate`); a coverage gap
+    # marks it a warning.
     errors = int(by_severity.get("error", 0))
-    coverage_errors = sum(coverage_only(item) for item in context.get("audit_error_findings", []))
-    errors -= coverage_errors
-    errors -= sum(factor_advisory(item) for item in context.get("audit_error_findings", []))
+    errors -= sum(not is_contradiction(item) for item in error_findings)
+    coverage_errors = sum(coverage_only(item) for item in error_findings)
 
     # This step depends on `compact`, so by the time it runs the rows are
     # already in curated: the audit has never been able to *prevent* anything,
@@ -1428,7 +1550,7 @@ def step_ths_official_snapshot(
     source all return a skipped result — an absent second opinion is not a
     reason to fail a day's ingestion.
     """
-    from cnequity.steps.bars import snapshot_daily_bars_ths_official
+    from cnequity.steps.bars.ths_official import snapshot_daily_bars_ths_official
     from cnequity.steps.capital import snapshot_valuations_ths_official
     from cnequity.steps.fundamentals import snapshot_corporate_actions_ths_official
 

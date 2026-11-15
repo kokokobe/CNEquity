@@ -19,7 +19,11 @@ from cnequity.domain.market_time import shanghai_today
 from cnequity.domain.request_meter import request_meter_scope
 from cnequity.i18n import N_, NP_, Message
 from cnequity.orchestrator.backfill_scope import capture_backfill_scope, restore_backfill_scope
-from cnequity.orchestrator.deps import step_execution_levels, validate_steps_registered
+from cnequity.orchestrator.deps import (
+    committed_reads_in_run,
+    step_execution_levels,
+    validate_steps_registered,
+)
 from cnequity.orchestrator.init_phases import (
     FACTOR_PREFETCH_PHASES,
     FACTOR_PREFETCH_STOP_PHASE,
@@ -43,6 +47,8 @@ from cnequity.orchestrator.init_phases import (
 from cnequity.orchestrator.init_phases import expected_steps as init_expected_steps
 from cnequity.orchestrator.manifest import QUEUED_BATCH_STATUS, Manifest
 from cnequity.orchestrator.outcomes import (
+    COMPLETION_FLAGS,
+    PARTIAL_FAILURE_KEYS,
     SOURCE_LIMIT_REASONS,
     CapabilityLimitError,
     InputUnavailableError,
@@ -50,7 +56,7 @@ from cnequity.orchestrator.outcomes import (
     result_is_usable,
     step_outcome,
 )
-from cnequity.orchestrator.registry import get_step
+from cnequity.orchestrator.registry import get_step, receipt_dataset
 from cnequity.orchestrator.run_lock import (
     DAILY_INGESTION_LOCK,
     EVENTS_INGESTION_LOCK,
@@ -60,6 +66,7 @@ from cnequity.orchestrator.run_lock import (
     run_lock,
 )
 from cnequity.progress import step_scope
+from cnequity.run_scope import backfill_of, set_backfill
 from cnequity.steps.common import is_trading_day
 
 logger = logging.getLogger(__name__)
@@ -99,14 +106,23 @@ def _has_partial_failures(result: dict[str, Any]) -> bool:
     being recorded as successful merely because it staged some rows.  Some
     resumable sweeps instead expose an explicit ``complete`` flag, so a false
     completion flag must use the same warning path.
+
+    The recognised keys are ``outcomes.PARTIAL_FAILURE_KEYS`` and
+    ``outcomes.COMPLETION_FLAGS``. An unlisted ``failed*`` key is still read
+    as a partial failure, as the prefix rule always did, but it is logged so
+    the contract list can be brought up to date.
     """
     for key, value in result.items():
-        if key in {"complete", "coverage_complete"}:
+        if key in COMPLETION_FLAGS:
             if value is False:
                 return True
             continue
-        if not (key.startswith("failed") or key in {"aborted", "empty_days", "days_empty"}):
-            continue
+        if key not in PARTIAL_FAILURE_KEYS:
+            if not key.startswith("failed"):
+                continue
+            logger.warning(
+                "step result key %r is not in PARTIAL_FAILURE_KEYS; treating it as one", key
+            )
         if isinstance(value, bool):
             if value:
                 return True
@@ -192,7 +208,7 @@ class JobEngine:
         finalize_run: bool = True,
     ) -> dict[str, Any]:
         trade_date = trade_date or shanghai_today()
-        self.config._backfill = backfill
+        set_backfill(self.config, active=backfill)
         # Here as well as at `cne` start-up: callers such as
         # scripts/run_catchup.py, run by another project's launchd agent at a
         # 256-descriptor limit, drive the engine without either entry point.
@@ -235,6 +251,13 @@ class JobEngine:
             wave_list = [WaveConfig(name="targeted", parallel=True, steps=steps)]
         all_steps = [name for wave in wave_list for name in wave.steps]
         validate_steps_registered(all_steps)
+        for consumer, dataset, producer in committed_reads_in_run(list(dict.fromkeys(all_steps))):
+            logger.info(
+                "Plan: %s reads committed %s; this run's %s rows reach it only after compact",
+                consumer,
+                dataset,
+                producer,
+            )
 
         metadata = {"trade_date": trade_date.isoformat(), "backfill": backfill}
         if backfill:
@@ -247,6 +270,9 @@ class JobEngine:
             # both refuse, never both run.
             if family != "init":
                 refuse_overlap_with_init(self.config.meta_root)
+            # A caller that passes no run id cannot close the run if this
+            # raises: it never learns the id.
+            started_here = not run_id
             if not run_id:
                 # Pin the plan to the run. A retry days later must know what
                 # this run set out to do even if the process died before
@@ -360,6 +386,15 @@ class JobEngine:
                     error_message="interrupted by operator",
                 )
                 raise
+            except Exception as exc:
+                # `cne backfill` runs with finalize_run=False and no run id, so
+                # a crash after the waves (an audit write, say) used to leave
+                # the run `running` until the orphan grace expired.
+                if finalize_run or started_here:
+                    self.manifest.interrupt_run(
+                        run_id, error_message=f"run failed: {type(exc).__name__}: {exc}"
+                    )
+                raise
             finally:
                 if finalize_run and not finalized:
                     self.manifest.interrupt_run(
@@ -464,12 +499,7 @@ class JobEngine:
         explicit = out.get("dataset")
         if isinstance(explicit, str) and explicit:
             return explicit
-        return {
-            "derive_adj_factors": "adj_factors",
-            "derive_industry_index": "industry_index",
-            "derive_futures_continuous": "futures_continuous",
-            "derive_option_greeks": "option_greeks",
-        }.get(name, name)
+        return receipt_dataset(name)
 
     # These steps write their own dataset receipt (in ``steps/finalize.py``)
     # with finer detail than the engine has here — partial-fetch ratios and
@@ -600,25 +630,6 @@ class JobEngine:
         if fallback in {"success", "failed", "degraded"}:
             return fallback
         return fallback
-
-    def _finish_run_overall(
-        self,
-        run_id: str,
-        fallback: str,
-        *,
-        rows_read: int = 0,
-        rows_written: int = 0,
-        error_message: str | None = None,
-    ) -> str:
-        status = self._overall_status(run_id, fallback)
-        self.manifest.finish_run(
-            run_id,
-            status,
-            rows_read=rows_read,
-            rows_written=rows_written,
-            error_message=error_message if status == "failed" else None,
-        )
-        return status
 
     @contextlib.contextmanager
     def _optional_job_lock(self, lock_name: str | None):
@@ -940,15 +951,15 @@ class JobEngine:
     def _backfill_source_scope(self, name: str, trade_date: date) -> tuple[Config, dict | None]:
         """Retain the requested scope while avoiding known unservable history."""
         spec = DATASETS.get(name)
-        if not getattr(self.config, "_backfill", False) or spec is None:
+        if not backfill_of(self.config).active or spec is None:
             return self.config, None
-        if history_mode_for(spec) == "snapshot_only":
+        if history_mode_for(spec, self.config) == "snapshot_only":
             raise CapabilityLimitError(
                 f"{name}: snapshot source has no historical replay; retained observations "
                 "remain readable, and daily collection can accumulate future snapshots"
             )
-        start = getattr(self.config, "_backfill_start", None)
-        end = getattr(self.config, "_backfill_end", None) or trade_date
+        start = backfill_of(self.config).start
+        end = backfill_of(self.config).end or trade_date
         floor = spec.earliest_available(shanghai_today())
         ceiling = spec.source_retired_date
         lo = max(start, floor) if start and floor else start
@@ -961,7 +972,7 @@ class JobEngine:
         if lo == start and hi == end:
             return self.config, None
         config = copy(self.config)
-        config._backfill_start, config._backfill_end = lo, hi
+        set_backfill(config, start=lo, end=hi)
         requested = {"start": start.isoformat() if start else None, "end": end.isoformat()}
         effective = {"start": lo.isoformat() if lo else None, "end": hi.isoformat()}
         finding = {
@@ -1041,7 +1052,7 @@ class JobEngine:
         has reached curated storage. Partial recovery remains durable, while
         unresolved targets remain durable coverage findings in the parent.
         """
-        from cnequity.steps.bars import in_ingest_universe_symbol
+        from cnequity.steps.bars.admission import in_ingest_universe_symbol
         from cnequity.steps.common import BACKFILL_START
         from cnequity.steps.delisted import (
             backfill_delisted_bars,
@@ -1053,12 +1064,10 @@ class JobEngine:
         start = (
             min(s for _, _, s, _ in specs)
             if specs
-            else getattr(self.config, "_backfill_start", None) or BACKFILL_START
+            else backfill_of(self.config).start or BACKFILL_START
         )
         end = (
-            max(e for _, _, _, e in specs)
-            if specs
-            else getattr(self.config, "_backfill_end", None) or trade_date
+            max(e for _, _, _, e in specs) if specs else backfill_of(self.config).end or trade_date
         )
         scope = {
             "start": start.isoformat(),
@@ -1592,7 +1601,7 @@ class JobEngine:
         stored_trade_date = run_meta.get("trade_date")
         if stored_trade_date:
             trade_date = date.fromisoformat(stored_trade_date)
-        self.config._backfill = bool(run_meta.get("backfill"))
+        set_backfill(self.config, active=bool(run_meta.get("backfill")))
         scope = run_meta.get("backfill_scope") or {}
         restore_backfill_scope(self.config, scope)
         timeout = self.manifest.advance_batch_timeouts(
@@ -1701,19 +1710,19 @@ class JobEngine:
 
         for step_name, worker_batches in worker_batches_by_step.items():
             context["_retry_batch_specs"] = self._worker_batch_specs(worker_batches, trade_date)
-            previous_backfill = self.config._backfill
+            previous_backfill = backfill_of(self.config).active
             if init_phases:
-                self.config._backfill = step_backfill(step_name, init_phases)
+                set_backfill(self.config, active=step_backfill(step_name, init_phases))
             try:
                 results.append(self._run_step(step_name, trade_date, run_id, context))
             finally:
-                self.config._backfill = previous_backfill
+                set_backfill(self.config, active=previous_backfill)
                 context.pop("_retry_batch_specs", None)
 
         for step_name, batches in step_batches_by_step.items():
-            previous_backfill = self.config._backfill
+            previous_backfill = backfill_of(self.config).active
             if init_phases:
-                self.config._backfill = step_backfill(step_name, init_phases)
+                set_backfill(self.config, active=step_backfill(step_name, init_phases))
             if step_name == "corporate_actions":
                 retry_symbols: list[str] = []
                 for batch in batches:
@@ -1731,7 +1740,7 @@ class JobEngine:
                     )
                 )
             finally:
-                self.config._backfill = previous_backfill
+                set_backfill(self.config, active=previous_backfill)
                 context.pop("_retry_symbols", None)
 
         ran_missing: list[str] = []
@@ -1747,13 +1756,13 @@ class JobEngine:
                 run_id, missing, in_run=in_run, init_phases=init_phases
             )
             for step in ran_missing:
-                prev_backfill = self.config._backfill
+                prev_backfill = backfill_of(self.config).active
                 if init_phases:
-                    self.config._backfill = step_backfill(step, init_phases)
+                    set_backfill(self.config, active=step_backfill(step, init_phases))
                 try:
                     results.append(self._run_step(step, trade_date, run_id, context))
                 finally:
-                    self.config._backfill = prev_backfill
+                    set_backfill(self.config, active=prev_backfill)
             retried += len(ran_missing)
             if blocked_missing:
                 logger.warning(
@@ -1999,10 +2008,10 @@ class JobEngine:
         # named one, so the resumed phases fetch the same depth as the ones that
         # already ran rather than a lake with two different floors.
         recorded = meta.get("history_start")
-        requested = getattr(self.config, "_backfill_start", None)
+        requested = backfill_of(self.config).start
         if recorded and not requested:
-            self.config._backfill_start = date.fromisoformat(str(recorded))
-            requested = self.config._backfill_start
+            set_backfill(self.config, start=date.fromisoformat(str(recorded)))
+            requested = backfill_of(self.config).start
 
         def _mark_resumed(current: dict[str, Any]) -> None:
             current["resumed_at"] = shanghai_today().isoformat()
@@ -2168,7 +2177,7 @@ class JobEngine:
         # config. A resume days later runs from a fresh CLI invocation, and
         # without this it would silently pick the default depth and spend hours
         # fetching years the operator chose not to have.
-        history_start = getattr(self.config, "_backfill_start", None)
+        history_start = backfill_of(self.config).start
         if history_start:
             metadata["history_start"] = history_start.isoformat()
         run_id = self.manifest.start_run("init", metadata)

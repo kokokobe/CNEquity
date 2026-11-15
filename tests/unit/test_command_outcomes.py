@@ -26,6 +26,7 @@ from cnequity.orchestrator.outcomes import (
     step_outcome,
 )
 from cnequity.orchestrator.registry import StepEntry
+from cnequity.run_scope import set_backfill
 from cnequity.storage.parquet import StagingWriter
 from cnequity.storage.revisions import RevisionStore
 from cnequity.storage.state import StateStore
@@ -78,6 +79,23 @@ def test_result_axes_do_not_infer_coverage_from_success(status, out, execution, 
 def test_unknown_errors_are_not_source_outages():
     assert error_kind(RuntimeError("network timeout in my buggy computation")) == "execution_error"
     assert error_kind(OSError("disk full")) == "storage_failure"
+
+
+def test_network_errors_that_subclass_oserror_are_source_transient():
+    import socket
+    import ssl
+
+    from curl_cffi.requests.exceptions import DNSError, Timeout
+
+    for exc in (
+        socket.gaierror(8, "nodename nor servname provided"),
+        ssl.SSLError("record layer failure"),
+        ssl.SSLCertVerificationError("unable to get local issuer certificate"),
+        DNSError("could not resolve host"),
+        Timeout("operation timed out"),
+    ):
+        assert error_kind(exc) == "source_transient", exc
+    assert error_kind(PermissionError("read-only lake")) == "storage_failure"
     assert step_outcome("failed", error=InputUnavailableError()).execution_status == "skipped"
     assert execution_exit_code("degraded") == 0
     assert execution_exit_code("failed") == 1
@@ -111,8 +129,7 @@ def test_source_cooling_defers_unswept_days_without_failed_request_counts(tmp_pa
     from cnequity.steps.common import walk_day_backfill
 
     cfg = _config(tmp_path)
-    cfg._backfill_start = date(2024, 6, 24)
-    cfg._backfill_end = DAY
+    set_backfill(cfg, start=date(2024, 6, 24), end=DAY)
     calls = []
 
     def fetch(day):
@@ -567,3 +584,45 @@ def test_monthly_repair_does_not_count_other_scopes_as_attempted(tmp_path):
     rows = {row["trade_date"]: row for row in state.get_outstanding_keys("daily_bars")}
     assert rows[DAY.isoformat()]["attempts"] == 1
     assert rows["2024-05-28"].get("attempts", 0) == 0
+
+
+def test_share_structure_change_blocks_adj_factors_publication(tmp_path):
+    """The share-reform step reads share_structure, so publication must pin it."""
+    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
+    from cnequity.steps.finalize import _capture_derive_inputs, _publish_derived_revision
+
+    cfg = _config(tmp_path)
+    root = cfg.curated_root / "share_structure"
+    root.mkdir(parents=True)
+    path = root / "part.parquet"
+    pl.DataFrame({"symbol": ["600000.SH"], "float_a_shares": [1.0]}).write_parquet(path)
+    inputs = _capture_derive_inputs(cfg, "adj_factors")
+    assert "share_structure" in inputs
+    pl.DataFrame({"symbol": ["600000.SH"], "float_a_shares": [2.0]}).write_parquet(path)
+    contract = dataset_contract("share_structure")
+    store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
+    store.commit(
+        "share_structure",
+        run_id="new-input",
+        changed_files=[path],
+        schema_version=contract["schema_version"],
+        contract_fingerprint=contract_fingerprint(contract),
+    )
+    target = cfg.derived_root / "adj_factors"
+    target.mkdir(parents=True)
+    _factor_frame().write_parquet(target / "part.parquet")
+    with pytest.raises(InputUnavailableError, match="share_structure changed"):
+        _publish_derived_revision(cfg, "adj_factors", "derive", DAY, {}, input_revisions=inputs)
+    assert store.current_pointer("adj_factors") is None
+
+
+def test_derive_publication_pins_the_inputs_each_derive_reads():
+    """Publication guards must use the derive's own input list, not a copy."""
+    from cnequity.derive import adj_factors, minute_resample, option_greeks
+    from cnequity.domain.datasets import RESAMPLED_MINUTE_DATASETS
+    from cnequity.steps.finalize import DERIVE_INPUTS
+
+    assert DERIVE_INPUTS["adj_factors"] is adj_factors.INPUTS
+    assert DERIVE_INPUTS["option_greeks"] is option_greeks.INPUTS
+    for name in RESAMPLED_MINUTE_DATASETS:
+        assert DERIVE_INPUTS[name] is minute_resample.INPUTS

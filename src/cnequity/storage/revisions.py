@@ -16,7 +16,7 @@ import shutil
 import stat
 import tempfile
 import uuid
-from contextlib import nullcontext
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +26,7 @@ from cnequity.domain.datasets import DATASETS
 from cnequity.file_lock import lake_mutation_lock
 from cnequity.i18n import _
 from cnequity.storage.atomic import (
+    LINK_UNSUPPORTED_ERRNOS,
     fsync_dir,
     replace_with_retry,
     swap_with_backup,
@@ -35,6 +36,8 @@ from cnequity.storage.file_copy import copy2_isolated
 from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
+
+#: ``storage`` of a revision published into the lake catalog instead of a generation.
 
 
 class DiskSpaceError(RuntimeError):
@@ -56,11 +59,21 @@ class RevisionConsistencyError(RuntimeError):
 
 
 _POINTER_SCHEMA_VERSION = 1
+#: A revision whose rows only the lake catalog holds: its generation path is never created.
+STORAGE_CATALOG = "catalog"
 _LEGACY_REVISION_ID = "legacy"
 # Room for the receipt and the directory entries around the new files. The
 # receipt no longer carries the whole gap index, so this is a bound, not a
 # measurement of that old payload.
 _RECEIPT_ALLOWANCE_BYTES = 1024 * 1024
+
+
+#: Receipt metadata a new revision inherits from the previous one when its
+#: writer does not restate it. ``adj_factors``' reviewed source overrides and
+#: event proofs describe the dataset, not one derive run.
+_CARRIED_RECEIPT_METADATA: dict[str, tuple[str, ...]] = {
+    "adj_factors": ("factor_source_overrides", "factor_event_proofs"),
+}
 
 
 def _reject_symlink_path(path: Path, *, label: str = "path") -> None:
@@ -151,20 +164,10 @@ def _link_generation_file(source: Path, target: Path) -> bool:
     try:
         os.link(source, target)
     except OSError as exc:
-        if exc.errno in _LINK_UNSUPPORTED:
+        if exc.errno in LINK_UNSUPPORTED_ERRNOS:
             return False
         raise
     return True
-
-
-_LINK_UNSUPPORTED = {
-    errno.EXDEV,
-    errno.EPERM,
-    errno.EMLINK,
-    errno.ENOTSUP,
-    errno.EOPNOTSUPP,
-    errno.ENOSYS,
-}
 
 
 def _publish_space_message(dataset: str, required: int, free: int) -> str:
@@ -212,6 +215,20 @@ def _free_bytes(path: Path) -> int | None:
         return None
 
 
+def _same_file_stamp(left: Path, right: Path) -> bool:
+    """Same size and modification time: a materialized copy of the same bytes.
+
+    Every copy into or out of the mutable tree preserves mtime (`copy2`
+    semantics), and every write replaces a file atomically under a new mtime,
+    so a matching stamp means nobody has rewritten the file since.
+    """
+    try:
+        a, b = left.stat(), right.stat()
+    except FileNotFoundError:
+        return False
+    return a.st_size == b.st_size and a.st_mtime_ns == b.st_mtime_ns
+
+
 def _partition_of(relative: Path) -> str:
     """Top-level partition directory of a dataset-relative file ('' for root files)."""
     return relative.parts[0] if len(relative.parts) > 1 else ""
@@ -244,6 +261,15 @@ def layout_violations(dataset: str, relatives: list[Path]) -> list[str]:
         if column != spec.partition_col or parse_partition(value) is None:
             problems.append(f"{relative}: not a {spec.partition_col} partition")
     return problems
+
+
+class CatalogOnlyDatasetError(RevisionConsistencyError):
+    """A generation-based writer met a dataset only the lake catalog holds.
+
+    Its revisions have no generation directory, so a generation built from
+    "the current one" would silently drop every partition the writer did not
+    touch. The writer must move to ``storage.lake_write`` first.
+    """
 
 
 class RevisionStore:
@@ -409,7 +435,7 @@ class RevisionStore:
             raise RevisionConsistencyError(
                 f"revision generation escapes meta root: {path}"
             ) from exc
-        if not generation.is_dir():
+        if not generation.is_dir() and payload.get("storage") != STORAGE_CATALOG:
             raise RevisionConsistencyError(f"revision generation is missing: {generation}")
 
         receipt_raw = payload.get("receipt")
@@ -531,11 +557,21 @@ class RevisionStore:
                 wanted_id is not None and payload.get("revision_id") != wanted_id
             ):
                 continue
+            number = payload.get("revision")
+            published = pointer.get("revision")
+            if isinstance(number, int) and isinstance(published, int) and number > published:
+                # Newer than current.json: a publish that stopped after its receipt.
+                raise RevisionConsistencyError(
+                    f"revision {revision!r} of {dataset} was never published"
+                )
             raw = payload.get("generation_path")
             if not isinstance(raw, str) or not raw:
                 raise RevisionConsistencyError(f"receipt {receipt_path} has no retained generation")
             generation = self._safe_meta_path(self._safe_relative(raw), label="generation")
-            if not generation.is_dir():
+            if (
+                not generation.is_dir()
+                and payload.get("metadata", {}).get("storage") != STORAGE_CATALOG
+            ):
                 raise RevisionConsistencyError(f"revision generation is missing: {generation}")
             return generation
         raise RevisionConsistencyError(f"unknown retained revision {revision!r} for {dataset}")
@@ -607,9 +643,24 @@ class RevisionStore:
                     for relative, path in mutable.items()
                     if _partition_of(relative) in declared
                 )
-                for relative in mutable:
-                    if _partition_of(relative) in declared:
-                        inherited.pop(relative, None)
+                written = {Path(path).resolve().relative_to(source) for path in changed_files}
+                recorded = self._generation_records(dataset, base) if base is not None else {}
+                for relative, path in mutable.items():
+                    if _partition_of(relative) not in declared:
+                        continue
+                    inherited.pop(relative, None)
+                    # A partition can now change by gaining one file beside
+                    # files the write never opened. Those are still the
+                    # committed bytes (materialized with their size and
+                    # mtime), so link them like an untouched partition rather
+                    # than copying and re-hashing the whole partition.
+                    committed_file = committed.get(relative)
+                    if relative in written or committed_file is None:
+                        continue
+                    if not _same_file_stamp(path, committed_file):
+                        continue
+                    selected[relative] = committed_file
+                    inherited[relative] = recorded.get((Path(dataset) / relative).as_posix())
                 # Legacy baselines are adopted as they are; a new publication
                 # must match the registered layout.
                 problems = layout_violations(dataset, list(selected))
@@ -709,6 +760,11 @@ class RevisionStore:
         repair. A legacy lake that has data is registered only with
         ``register=True``; a preview reads its mutable tree as it stands.
         """
+        pointer = self._read_pointer(dataset)
+        if pointer is not None and pointer.get("storage") == STORAGE_CATALOG:
+            self._materialize_from_catalog(dataset, pointer)
+            tree = self._layer_root(dataset) / dataset
+            return tree if any(tree.rglob("*.parquet")) else None
         current = self.current_root(dataset)
         if current is None:
             mutable = self._layer_root(dataset) / dataset
@@ -726,11 +782,17 @@ class RevisionStore:
         append-only derive would write only its new partition and the next COW
         generation would silently lose the retained history.
         """
+        pointer = self._read_pointer(dataset)
+        if pointer is not None and pointer.get("storage") == STORAGE_CATALOG:
+            return self._materialize_from_catalog(dataset, pointer)
 
         current = self.current_root(dataset)
         if current is None:
             return None
         target = self._layer_root(dataset) / dataset
+        if self._sync_mutable(current, target):
+            self.record_working_tree(dataset)
+            return current
         target_parent = target.parent
         target_parent.mkdir(parents=True, exist_ok=True)
         temporary = Path(tempfile.mkdtemp(prefix=f".{dataset}-materialize-", dir=target_parent))
@@ -752,9 +814,254 @@ class RevisionStore:
                 shutil.rmtree(backup, ignore_errors=True)
             else:
                 replace_with_retry(staged, target)
+            self.record_working_tree(dataset)
             return current
         finally:
             shutil.rmtree(temporary, ignore_errors=True)
+
+    # --- the working tree of a catalog revision: a cache the store verifies ----
+
+    def publishes_to_catalog(self) -> bool:
+        """Whether this lake publishes new revisions into its catalog (``meta/storage.json``)."""
+        try:
+            setting = json.loads((self.meta_root / "storage.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(setting, dict) and setting.get("publish") == STORAGE_CATALOG
+
+    def _working_record_path(self, dataset: str) -> Path:
+        return self.meta_root / "working_trees" / f"{dataset}.json"
+
+    def _working_stamps(self, dataset: str) -> dict[str, list[int]]:
+        target = self._layer_root(dataset) / dataset
+        return {
+            path.relative_to(target).as_posix(): [path.stat().st_size, path.stat().st_mtime_ns]
+            for path in self._walk_files(target)
+        }
+
+    def record_working_tree(self, dataset: str) -> None:
+        """Remember that the working tree now holds *dataset*'s published revision, file by file."""
+        pointer = self._read_pointer(dataset)
+        if pointer is None:
+            return
+        write_json_atomic(
+            self._working_record_path(dataset),
+            {"revision_id": pointer.get("revision_id"), "files": self._working_stamps(dataset)},
+            indent=2,
+        )
+
+    def _working_tree_is_current(self, dataset: str, pointer: dict) -> bool:
+        try:
+            record = json.loads(self._working_record_path(dataset).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return record.get("revision_id") == pointer.get("revision_id") and record.get(
+            "files"
+        ) == self._working_stamps(dataset)
+
+    def _tree_matches(self, dataset: str, revision_id: str | None) -> bool:
+        """Whether the working tree holds exactly revision *revision_id*, file by file."""
+        if not revision_id:
+            return False
+        try:
+            record = json.loads(self._working_record_path(dataset).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        stamps = self._working_stamps(dataset)
+        if record is not None and record.get("revision_id") == revision_id:
+            return record.get("files") == stamps
+        generation = self.generation_root(dataset, revision_id)
+        if not generation.is_dir():
+            return False
+        # A generation-backed tree is synced by size and modification time.
+        published = {
+            path.relative_to(generation).as_posix(): [path.stat().st_size, path.stat().st_mtime_ns]
+            for path in self._walk_files(generation)
+        }
+        return published == stamps
+
+    def advance_working_tree(
+        self, dataset: str, base_revision_id: str | None, partitions: dict[str, list[Path]]
+    ) -> None:
+        """Carry a catalog publish of *partitions* into the working tree, if it held the base.
+
+        Keeps the tree a valid cache without rebuilding it; a tree that did not
+        hold the base revision is left to be rebuilt the next time it is needed.
+        """
+        if not self._tree_matches(dataset, base_revision_id):
+            self._working_record_path(dataset).unlink(missing_ok=True)
+            return
+        tree = self._layer_root(dataset) / dataset
+        for label, files in partitions.items():
+            target = tree / label if label else tree
+            if label:
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                for old in self._walk_files(target):
+                    old.unlink()
+            if files:
+                target.mkdir(parents=True, exist_ok=True)
+                for source in files:
+                    copy2_isolated(source, target / Path(source).name)
+        self.record_working_tree(dataset)
+
+    def _catalog_holds(self, dataset: str, pointer: dict) -> bool:
+        from cnequity.storage.lake_write import catalog_revision
+
+        return catalog_revision(self, dataset) == pointer.get("revision_id")
+
+    def _commit_to_catalog(
+        self,
+        dataset: str,
+        pointer: dict,
+        *,
+        run_id: str,
+        changed_files: list[Path],
+        removed_partitions: Iterable[str],
+        schema_version: int,
+        contract_fingerprint: str,
+        metadata: dict[str, Any] | None,
+    ) -> DatasetRevision | None:
+        """Publish the declared partitions of the working tree into the lake catalog.
+
+        The same contract as a generation commit: only the partitions this
+        commit names are taken from the working tree, every other one stays as
+        published. It holds only if the writer started from the published
+        revision, so the tree must have been verified at it
+        (``materialize_current``) before the writer changed it.
+        """
+        tree = self._layer_root(dataset) / dataset
+        try:
+            record = json.loads(self._working_record_path(dataset).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = {}
+        if record.get("revision_id") != pointer.get("revision_id"):
+            raise CatalogOnlyDatasetError(
+                f"{dataset}: the working tree was not verified at the published revision; "
+                "call materialize_current before writing into it"
+            )
+        labels: set[str] = set()
+        for path in changed_files:
+            relative = Path(path).resolve().relative_to(tree.resolve())
+            labels.add(_partition_of(relative))
+        for name in dict.fromkeys(str(name) for name in removed_partitions):
+            if "/" in name or "\\" in name or "=" not in name:
+                raise RevisionConsistencyError(f"{dataset}: not a partition directory: {name!r}")
+            if (tree / name).exists():
+                raise RevisionConsistencyError(f"{dataset}: {name} is still in the mutable tree")
+            labels.add(name)
+        if not labels:
+            return None
+        from cnequity.storage.lake_write import DatasetPublish, LakeWrite
+
+        with LakeWrite.for_store(self, run_id) as write:
+            if not write.can_write(dataset):
+                raise CatalogOnlyDatasetError(
+                    f"{dataset}: the lake catalog does not hold its published revision"
+                )
+            write.stage_tree(dataset, tree, sorted(labels))
+            published = write.publish(
+                {dataset: DatasetPublish(schema_version, contract_fingerprint, metadata)},
+                message=f"{dataset} revision from {run_id}",
+            )
+        receipt = published.get(dataset)
+
+        # Bless the tree as the new revision only if nothing outside the
+        # declared partitions changed since it was verified.
+        def outside(files: dict) -> dict:
+            return {
+                key: value for key, value in files.items() if _partition_of(Path(key)) not in labels
+            }
+
+        if receipt is not None and outside(record.get("files") or {}) == outside(
+            self._working_stamps(dataset)
+        ):
+            self.record_working_tree(dataset)
+        else:
+            self._working_record_path(dataset).unlink(missing_ok=True)
+        return receipt
+
+    def _materialize_from_catalog(self, dataset: str, pointer: dict) -> Path:
+        """Make the working tree hold the catalog's published rows of *dataset*.
+
+        Kept when the store recorded it as exactly the published revision and
+        no file changed since; rebuilt from the catalog otherwise, so it can
+        never stand in for rows it lacks.
+        """
+        generation = self._safe_meta_path(
+            self._safe_relative(str(pointer["generation_path"])), label="generation"
+        )
+        if self._working_tree_is_current(dataset, pointer):
+            return generation
+        from cnequity.storage.lake_write import export_tree
+
+        target = self._layer_root(dataset) / dataset
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix=f".{dataset}-materialize-", dir=target.parent))
+        staged = temporary / dataset
+        try:
+            export_tree(self.meta_root.parent, dataset, staged)
+            if target.exists():
+                backup = target.parent / f".{dataset}-stale-{uuid.uuid4().hex}"
+                swap_with_backup(staged, target, backup)
+                shutil.rmtree(backup, ignore_errors=True)
+            else:
+                replace_with_retry(staged, target)
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+        self.record_working_tree(dataset)
+        return generation
+
+    def _sync_mutable(self, current: Path, target: Path) -> bool:
+        """Bring an existing mutable tree back to *current*, file by file.
+
+        The whole committed generation used to be copied into a fresh tree
+        before every compact and derive: on a filesystem without clones (ext4,
+        the usual Linux server) that is a byte copy and an fsync per file —
+        453MB and 7,201 fsyncs for ``daily_bars``, 5.6GB for ``trade_ticks`` —
+        however little the run changed. After a commit the two trees already
+        match, so normally nothing is copied: only files whose size or mtime
+        differ are replaced, and files the generation lacks are removed.
+
+        Returns False when there is no plain directory to sync, leaving the
+        caller's whole-tree copy to build one.
+        """
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return False
+        wanted = {path.relative_to(current): path for path in self._walk_files(current)}
+        present = {path.relative_to(target): path for path in self._walk_files(target)}
+        for relative, source in wanted.items():
+            existing = present.get(relative)
+            if existing is not None and _same_file_stamp(existing, source):
+                continue
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            handle, name = tempfile.mkstemp(
+                dir=destination.parent, prefix=f".{destination.name}.", suffix=".sync"
+            )
+            os.close(handle)
+            staged = Path(name)
+            staged.unlink()
+            try:
+                copy2_isolated(source, staged)
+                replace_with_retry(staged, destination)
+            finally:
+                staged.unlink(missing_ok=True)
+        for relative, path in present.items():
+            if relative not in wanted:
+                path.unlink()
+        for directory in sorted(
+            (path for path in target.rglob("*") if path.is_dir()),
+            key=lambda path: len(path.parts),
+            reverse=True,
+        ):
+            if not any(directory.iterdir()):
+                directory.rmdir()
+        return True
 
     def quarantine_candidate(
         self,
@@ -771,6 +1078,12 @@ class RevisionStore:
         retained below ``_quarantine`` for inspection, while the active path
         is reconstructed from the immutable pointer generation.
         """
+        pointer = self._read_pointer(dataset)
+        if pointer is not None and pointer.get("storage") == STORAGE_CATALOG:
+            quarantine = self._quarantine_tree(dataset, run_id, reason)
+            self._working_record_path(dataset).unlink(missing_ok=True)
+            self._materialize_from_catalog(dataset, pointer)
+            return quarantine
 
         target = self._layer_root(dataset) / dataset
         try:
@@ -802,6 +1115,17 @@ class RevisionStore:
                 shutil.rmtree(temporary, ignore_errors=True)
         return quarantine
 
+    def _quarantine_tree(self, dataset: str, run_id: str, reason: str) -> Path | None:
+        target = self._layer_root(dataset) / dataset
+        if not target.exists():
+            return None
+        quarantine_root = self.curated_root.parent / "_quarantine"
+        quarantine_root.mkdir(parents=True, exist_ok=True)
+        safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in f"{run_id}-{reason}")[:120]
+        quarantine = quarantine_root / f"{dataset}-{safe}-{uuid.uuid4().hex}"
+        replace_with_retry(target, quarantine)
+        return quarantine
+
     def _relative_file(self, path: Path, dataset: str) -> Path:
         resolved = path.resolve()
         layer_root = self._layer_root(dataset)
@@ -810,6 +1134,31 @@ class RevisionStore:
         except ValueError as exc:
             label = "derived" if layer_root == self.derived_root else "curated"
             raise ValueError(f"revision file is outside {label} root: {path}") from exc
+
+    def _removed_partitions(self, dataset: str, names: Iterable[str]) -> tuple[str, ...]:
+        """``dataset/<name>`` for each committed partition the writer deleted.
+
+        A name still present in the mutable tree, or absent from the committed
+        generation, is not a removal: refusing it keeps a typo from publishing
+        an unchanged revision that claims a deletion.
+        """
+        names = tuple(dict.fromkeys(str(name) for name in names))
+        if not names:
+            return ()
+        mutable = self._layer_root(dataset) / dataset
+        base = self.current_root(dataset)
+        out = []
+        for name in names:
+            if "/" in name or "\\" in name or "=" not in name:
+                raise RevisionConsistencyError(f"{dataset}: not a partition directory: {name!r}")
+            if (mutable / name).exists():
+                raise RevisionConsistencyError(f"{dataset}: {name} is still in the mutable tree")
+            if base is None or not (base / name).is_dir():
+                raise RevisionConsistencyError(
+                    f"{dataset}: {name} is not in the committed generation"
+                )
+            out.append(f"{dataset}/{name}")
+        return tuple(sorted(out))
 
     def _file_records(self, files: list[Path], dataset: str) -> tuple[RevisionFile, ...]:
         records: list[RevisionFile] = []
@@ -851,9 +1200,15 @@ class RevisionStore:
         schema_version: int,
         contract_fingerprint: str,
         metadata: dict[str, Any] | None = None,
+        removed_partitions: Iterable[str] = (),
         _locked: bool = False,
     ) -> DatasetRevision | None:
         """Commit a new immutable generation, or return ``None`` if unchanged.
+
+        ``removed_partitions`` names partition directories (``trade_date=2024``)
+        the writer deleted from the mutable tree. A change made only of removals
+        has no changed file, and used to read as "unchanged"; a repair had to
+        rewrite an untouched partition to get it published.
 
         Compaction still writes the backwards-compatible ``curated/<dataset>``
         layout.  This method snapshots that complete result into a private
@@ -872,6 +1227,7 @@ class RevisionStore:
                     schema_version=schema_version,
                     contract_fingerprint=contract_fingerprint,
                     metadata=metadata,
+                    removed_partitions=removed_partitions,
                     _locked=True,
                 )
 
@@ -879,8 +1235,24 @@ class RevisionStore:
             raise ValueError("schema_version must be a positive integer")
         if not contract_fingerprint:
             raise ValueError("contract_fingerprint must not be empty")
+        catalog_pointer = self._read_pointer(dataset)
+        if catalog_pointer is not None and (
+            catalog_pointer.get("storage") == STORAGE_CATALOG
+            or (self.publishes_to_catalog() and self._catalog_holds(dataset, catalog_pointer))
+        ):
+            return self._commit_to_catalog(
+                dataset,
+                catalog_pointer,
+                run_id=run_id,
+                changed_files=changed_files,
+                removed_partitions=removed_partitions,
+                schema_version=schema_version,
+                contract_fingerprint=contract_fingerprint,
+                metadata=metadata,
+            )
         files = self._file_records(changed_files, dataset)
-        if not files:
+        removed = self._removed_partitions(dataset, removed_partitions)
+        if not files and not removed:
             return None
 
         # A direct caller may commit a legacy dataset without first calling
@@ -894,7 +1266,11 @@ class RevisionStore:
         current = pointer.get("revision", 0)
         if isinstance(current, bool) or not isinstance(current, int) or current < 0:
             raise RevisionConsistencyError(f"invalid current revision for {dataset}")
-        revision = current + 1
+        # A publish interrupted after its receipt was written leaves that
+        # receipt's number behind. Reusing it would give one number two
+        # receipts, and a pinned read or a revision delta could pick the one
+        # that was never published, so numbering continues after it.
+        revision = max(current, self._highest_receipt_number(dataset)) + 1
         committed_at = datetime.now(timezone.utc).isoformat()
         revision_id = uuid.uuid4().hex
         generation, generation_files = self._copy_generation(
@@ -902,7 +1278,9 @@ class RevisionStore:
         )
         # File records are already POSIX; Path(str).parent would re-inject
         # Windows separators into the published partition identity.
-        partitions = tuple(sorted({Path(item.path).parent.as_posix() for item in files}))
+        partitions = tuple(
+            sorted({Path(item.path).parent.as_posix() for item in files} | set(removed))
+        )
         receipt_path = self.root / dataset / f"{revision:08d}-{revision_id}.json"
         receipt_relative = receipt_path.relative_to(self.meta_root).as_posix()
         generation_relative = generation.relative_to(self.meta_root).as_posix()
@@ -919,15 +1297,20 @@ class RevisionStore:
             ),
             changed_partitions=partitions,
             files=files,
-            metadata={**dict(metadata or {}), "base_revision_id": pointer.get("revision_id")},
+            metadata={
+                **dict(metadata or {}),
+                **({"removed_partitions": list(removed)} if removed else {}),
+                "base_revision_id": pointer.get("revision_id"),
+            },
             generation_path=generation_relative,
             generation_files=generation_files,
             pointer_path=self.pointer_path(dataset).relative_to(self.meta_root).as_posix(),
         )
-        if dataset == "adj_factors":
+        carried = _CARRIED_RECEIPT_METADATA.get(dataset, ())
+        if carried:
             previous = self.latest(dataset)
             if previous is not None:
-                for key in ("factor_source_overrides", "factor_event_proofs"):
+                for key in carried:
                     if key not in receipt.metadata and key in previous.metadata:
                         receipt.metadata[key] = previous.metadata[key]
 
@@ -988,7 +1371,112 @@ class RevisionStore:
                     "updated_at": committed_at,
                 }
             )
+        self._sync_lake_catalog(dataset)
         return receipt
+
+    def prepare_catalog_revision(
+        self,
+        dataset: str,
+        *,
+        run_id: str,
+        files: tuple[RevisionFile, ...],
+        changed_partitions: tuple[str, ...],
+        schema_version: int,
+        contract_fingerprint: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> DatasetRevision:
+        """Write the receipt of a revision the lake catalog is about to publish.
+
+        The caller holds ``lake_mutation_lock``, commits the catalog, then calls
+        :meth:`finish_catalog_revision`. A crash after the receipt leaves an
+        unpublished receipt (harmless); one after the catalog commit leaves the
+        pointer behind, which ``sweep`` moves to what the catalog published.
+        """
+        if schema_version < 1:
+            raise ValueError("schema_version must be a positive integer")
+        if not contract_fingerprint:
+            raise ValueError("contract_fingerprint must not be empty")
+        pointer = self._read_pointer(dataset)
+        current = pointer.get("revision", 0) if pointer else 0
+        revision = max(current, self._highest_receipt_number(dataset)) + 1
+        revision_id = uuid.uuid4().hex
+        receipt_path = self.root / dataset / f"{revision:08d}-{revision_id}.json"
+        receipt = DatasetRevision(
+            dataset=dataset,
+            revision=revision,
+            revision_id=revision_id,
+            committed_at=datetime.now(timezone.utc).isoformat(),
+            run_id=run_id,
+            schema_version=schema_version,
+            contract_fingerprint=contract_fingerprint,
+            content_digest=self._content_digest(
+                dataset, schema_version, contract_fingerprint, files
+            ),
+            changed_partitions=tuple(sorted(changed_partitions)),
+            files=files,
+            metadata={
+                **dict(metadata or {}),
+                "storage": STORAGE_CATALOG,
+                "base_revision_id": pointer.get("revision_id") if pointer else None,
+            },
+            generation_path=self.generation_root(dataset, revision_id)
+            .relative_to(self.meta_root)
+            .as_posix(),
+            pointer_path=self.pointer_path(dataset).relative_to(self.meta_root).as_posix(),
+        )
+        carried = _CARRIED_RECEIPT_METADATA.get(dataset, ())
+        if carried and pointer is not None:
+            previous = self.latest(dataset)
+            if previous is not None:
+                for key in carried:
+                    if key not in receipt.metadata and key in previous.metadata:
+                        receipt.metadata[key] = previous.metadata[key]
+        write_json_atomic(receipt_path, receipt.to_dict(), indent=2)
+        return receipt
+
+    def finish_catalog_revision(self, receipt: DatasetRevision) -> None:
+        """Point *receipt*'s dataset at it, once the catalog has published it."""
+        receipt_path = (
+            self.root / receipt.dataset / f"{receipt.revision:08d}-{receipt.revision_id}.json"
+        )
+        write_json_atomic(
+            self.pointer_path(receipt.dataset),
+            _pointer_for(self, receipt.to_dict(), receipt_path),
+            indent=2,
+        )
+        self._index_state(receipt, receipt_path.relative_to(self.meta_root).as_posix())
+
+    def _index_state(self, receipt: DatasetRevision, receipt_relative: str) -> None:
+        with self.state.transaction(receipt.dataset) as state:
+            state.update(
+                {
+                    "revision": receipt.revision,
+                    "revision_id": receipt.revision_id,
+                    "revision_at": receipt.committed_at,
+                    "revision_run_id": receipt.run_id,
+                    "schema_version": receipt.schema_version,
+                    "contract_fingerprint": receipt.contract_fingerprint,
+                    "content_digest": receipt.content_digest,
+                    "revision_receipt": receipt_relative,
+                    "revision_pointer": receipt.pointer_path,
+                    "changed_partitions": list(receipt.changed_partitions),
+                    "updated_at": receipt.committed_at,
+                }
+            )
+
+    def _sync_lake_catalog(self, dataset: str) -> None:
+        """Carry the revision just published into the lake catalog, when the lake has one.
+
+        The revision store is still the source of truth, so this never fails a
+        publish: if the catalog cannot be updated it stays one revision behind,
+        readers keep scanning this store, and the next sync catches up.
+        """
+        from cnequity.storage.catalog_bridge import sync_published
+
+        try:
+            sync_published(self, dataset)
+        except Exception as exc:  # noqa: BLE001 - the publish already succeeded
+            logger.warning("lake catalog not updated for %s: %s", dataset, exc)
 
     def latest(self, dataset: str) -> DatasetRevision | None:
         """Read the receipt referenced by the current committed pointer."""
@@ -1001,6 +1489,11 @@ class RevisionStore:
         if not relative:
             return None
         path = self._safe_meta_path(self._safe_relative(str(relative)), label="receipt")
+        return self._load_receipt(
+            path, pointer_path=self.pointer_path(dataset).relative_to(self.meta_root).as_posix()
+        )
+
+    def _load_receipt(self, path: Path, *, pointer_path: str = "") -> DatasetRevision:
         self._assert_regular(path)
         payload = json.loads(path.read_text(encoding="utf-8"))
         payload["files"] = tuple(RevisionFile(**item) for item in payload.get("files", []))
@@ -1009,51 +1502,65 @@ class RevisionStore:
             RevisionFile(**item) for item in payload.get("generation_files", [])
         )
         payload.setdefault("generation_path", "")
-        payload.setdefault(
-            "pointer_path", self.pointer_path(dataset).relative_to(self.meta_root).as_posix()
-        )
+        payload.setdefault("pointer_path", pointer_path)
         return DatasetRevision(**payload)
+
+    def _receipt_paths(self, dataset: str) -> list[tuple[int, str, Path]]:
+        """``(number, revision id, path)`` for every receipt file, published or not."""
+        directory = self.root / dataset
+        _reject_symlink_path(directory, label="revision directory")
+        out = []
+        for path in directory.glob("*-*.json") if directory.is_dir() else ():
+            number, _, rid = path.stem.partition("-")
+            if number.isdigit():
+                out.append((int(number), rid, path))
+        return out
+
+    def _highest_receipt_number(self, dataset: str) -> int:
+        return max((number for number, _, _ in self._receipt_paths(dataset)), default=0)
 
     def history_after(self, dataset: str, revision_id: str) -> tuple[DatasetRevision, ...]:
         """Return every committed receipt after *revision_id*, oldest first.
 
         Raises :class:`RevisionConsistencyError` when *revision_id* is not in
-        the receipt directory or the sequence after it has a gap, so a caller
-        can never mistake a partial history for "nothing changed".
+        the receipt directory, was never published, or the chain after it has
+        a gap, so a caller can never mistake a partial history for "nothing
+        changed".
         """
-        directory = self.root / dataset
-        _reject_symlink_path(directory, label="revision directory")
-        receipts: dict[int, Path] = {}
-        start: int | None = None
-        for path in directory.glob("*-*.json") if directory.is_dir() else ():
-            number, _, rid = path.stem.partition("-")
-            if not number.isdigit():
-                continue
-            receipts[int(number)] = path
-            if rid == revision_id:
-                start = int(number)
-        if start is None:
+        by_id: dict[str, tuple[int, Path]] = {}
+        by_number: dict[int, list[Path]] = {}
+        for number, rid, path in self._receipt_paths(dataset):
+            by_id[rid] = (number, path)
+            by_number.setdefault(number, []).append(path)
+        if revision_id not in by_id:
             raise RevisionConsistencyError(
                 f"revision {revision_id} of {dataset} is not in the receipt history"
             )
-        latest = self.latest(dataset)
-        end = latest.revision if latest is not None else start
+        start = by_id[revision_id][0]
+        current = self.latest(dataset)
         out: list[DatasetRevision] = []
-        for number in range(start + 1, end + 1):
-            path = receipts.get(number)
-            if path is None:
-                raise RevisionConsistencyError(f"revision {number} of {dataset} is missing")
-            self._assert_regular(path)
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            payload["files"] = tuple(RevisionFile(**item) for item in payload.get("files", []))
-            payload["changed_partitions"] = tuple(payload.get("changed_partitions", []))
-            payload["generation_files"] = tuple(
-                RevisionFile(**item) for item in payload.get("generation_files", [])
-            )
-            payload.setdefault("generation_path", "")
-            payload.setdefault("pointer_path", "")
-            out.append(DatasetRevision(**payload))
-        return tuple(out)
+        # Walk back from the published revision along ``base_revision_id``, so
+        # a receipt whose publish stopped short is never part of the history.
+        # Receipts written before that link existed fall back to the previous
+        # number, which a failed publish could not yet have taken.
+        while current is not None and current.revision_id != revision_id:
+            if current.revision <= start:
+                raise RevisionConsistencyError(
+                    f"revision {revision_id} of {dataset} was never published"
+                )
+            out.append(current)
+            base = current.metadata.get("base_revision_id")
+            if base:
+                previous = by_id.get(str(base), (None, None))[1]
+            else:
+                candidates = by_number.get(current.revision - 1, [])
+                previous = candidates[0] if len(candidates) == 1 else None
+            if previous is None:
+                raise RevisionConsistencyError(
+                    f"the revision before {current.revision} of {dataset} is missing"
+                )
+            current = self._load_receipt(previous)
+        return tuple(reversed(out))
 
     def sync_state(self, dataset: str) -> None:
         """Repair the denormalised state file from the committed pointer."""
@@ -1082,6 +1589,130 @@ class RevisionStore:
                 }
             )
 
+    def _restore_catalog_pointer(
+        self, dataset: str, pointer: dict, receipts: dict[str, dict], files: dict[str, Path]
+    ) -> dict[str, Any] | None:
+        """The pointer for a revision the catalog published past *pointer*, if there is one."""
+        newer = [
+            record
+            for record in receipts.values()
+            if int(record.get("revision", 0) or 0) > int(pointer.get("revision", 0) or 0)
+            and (record.get("metadata") or {}).get("storage") == STORAGE_CATALOG
+        ]
+        if not newer:
+            return None
+        from cnequity.storage.lake_write import catalog_revision
+
+        published = catalog_revision(self, dataset)
+        for record in sorted(newer, key=lambda r: int(r.get("revision", 0)), reverse=True):
+            if record.get("revision_id") == published:
+                return _pointer_for(self, record, files[str(record["revision_id"])])
+        return None
+
+    def sweep(self, *, apply: bool = False) -> dict[str, Any]:
+        """Find, and with *apply* clear, what interrupted commits leave behind.
+
+        * A ``.<revision_id>-*`` temporary directory: a copy cut off mid-way.
+        * The generation of a receipt numbered above the current pointer: a
+          publish that failed after its receipt was written. Nothing reads it
+          (the pointer never moved, and history follows ``base_revision_id``).
+          The receipt stays as the record of the failure; a held generation
+          stays too.
+        * A state file that disagrees with the pointer: rebuilt by
+          ``sync_state``.
+        * A generation directory with no receipt: reported only, since a lake
+          converted from the pre-revision layout keeps its baseline that way.
+        * A revision the lake catalog published whose pointer was never
+          written (a crash between the two): the pointer is moved to it,
+          because the catalog commit is that revision's publication.
+
+        The commit's failure path used to say these are collected "by ``gc``";
+        there was no such command. ``cne run maintain`` runs this daily.
+        """
+        from cnequity.file_lock import lake_mutation_lock
+        from cnequity.storage.lifecycle import LifecycleStore
+
+        report: dict[str, Any] = {
+            "applied": apply,
+            "temporary": [],
+            "unpublished": [],
+            "unreceipted": [],
+            "state_synced": [],
+            "pointer_restored": [],
+        }
+        root = self.root
+        if not root.is_dir():
+            return report
+        with lake_mutation_lock(self.meta_root, blocking=True):
+            registry = LifecycleStore(self.meta_root).registry() or {}
+            held = set(registry.get("holds") or {})
+            for dataset_dir in sorted(p for p in root.iterdir() if p.is_dir() and p.name != "data"):
+                dataset = dataset_dir.name
+                pointer = self._read_pointer(dataset)
+                if pointer is None:
+                    continue
+                current = int(pointer.get("revision", 0) or 0)
+                receipts: dict[str, dict] = {}
+                receipt_files: dict[str, Path] = {}
+                for path in dataset_dir.glob("[0-9]*.json"):
+                    try:
+                        record = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    receipts[str(record.get("revision_id"))] = record
+                    receipt_files[str(record.get("revision_id"))] = path
+                restored = self._restore_catalog_pointer(dataset, pointer, receipts, receipt_files)
+                if restored is not None:
+                    report["pointer_restored"].append(dataset)
+                    if apply:
+                        write_json_atomic(self.pointer_path(dataset), restored, indent=2)
+                        pointer = self._read_pointer(dataset) or pointer
+                        current = int(pointer.get("revision", 0) or 0)
+                generations = self.root / "data" / dataset
+                if generations.is_dir():
+                    for entry in sorted(generations.iterdir()):
+                        relative = entry.relative_to(self.meta_root).as_posix()
+                        if entry.name.startswith("."):
+                            report["temporary"].append(relative)
+                            if apply:
+                                shutil.rmtree(entry, ignore_errors=True)
+                            continue
+                        if not entry.is_dir() or entry.name == pointer.get("revision_id"):
+                            continue
+                        record = receipts.get(entry.name)
+                        if record is None:
+                            if entry.name != _LEGACY_REVISION_ID:
+                                report["unreceipted"].append(relative)
+                            continue
+                        if int(record.get("revision", 0)) <= current:
+                            continue
+                        if f"revision/{dataset}/{entry.name}" in held:
+                            continue
+                        report["unpublished"].append(relative)
+                        if apply:
+                            _reject_symlink_path(entry, label="generation")
+                            shutil.rmtree(entry)
+                state = self.state.get_payload(dataset)
+                if current and state.get("revision_id") != pointer.get("revision_id"):
+                    report["state_synced"].append(dataset)
+                    if apply:
+                        self.sync_state(dataset)
+        return report
+
+
+def _pointer_for(store: RevisionStore, record: dict, receipt_path: Path) -> dict[str, Any]:
+    return {
+        "schema_version": _POINTER_SCHEMA_VERSION,
+        "dataset": record["dataset"],
+        "revision": record["revision"],
+        "revision_id": record["revision_id"],
+        "generation_path": record["generation_path"],
+        "receipt": receipt_path.relative_to(store.meta_root).as_posix(),
+        "content_digest": record.get("content_digest"),
+        "committed_at": record.get("committed_at"),
+        "storage": STORAGE_CATALOG,
+    }
+
 
 def resolve_committed_root(
     dataset_root: Path | str,
@@ -1102,12 +1733,10 @@ def resolve_committed_root(
     name = dataset or logical.name
     if meta_root is None:
         # ``.../curated/<dataset>`` and ``.../derived/<dataset>`` are the two
-        # supported logical layouts.  A caller can pass meta_root explicitly
-        # for a custom root or a test fixture.
-        if logical.parent.name in {"curated", "derived"}:
-            meta = logical.parent.parent / "meta"
-        else:
-            meta = logical.parent.parent / "meta"
+        # supported logical layouts, and any other ``<root>/<layer>/<dataset>``
+        # resolves the same way: meta sits beside the layer directory. A caller
+        # can pass meta_root explicitly for a custom root or a test fixture.
+        meta = logical.parent.parent / "meta"
     else:
         # Preserve the lexical path until RevisionStore performs its lstat
         # boundary check.  Resolving first would turn a user-controlled
@@ -1144,59 +1773,44 @@ def committed_revision(
 
 @dataclass(frozen=True)
 class GenerationPruneResult:
-    """Revision candidates; legacy cleanup marks them without removing bytes."""
+    """One dataset's generations that retention removed, or would remove."""
 
     dataset: str
     removed_revision_ids: tuple[str, ...]
     kept_revision_ids: tuple[str, ...]
     freed_bytes: int
     candidate_revision_ids: tuple[str, ...] = ()
-    marked_revision_ids: tuple[str, ...] = ()
     logical_bytes_selected: int = 0
 
 
-def prune_revision_generations(
-    meta_root: Path | str,
-    *,
-    keep: int = 5,
-    dry_run: bool = False,
-) -> list[GenerationPruneResult]:
-    """Preview or mark old generations through the shared retention policy.
+def preview_revision_retention(meta_root: Path | str, *, keep: int) -> list[GenerationPruneResult]:
+    """What ``retain_revision_generations(keep=keep)`` would delete now; reads only.
 
-    This compatibility entry point no longer deletes generation directories.
-    Explicit holds and current pointers always win over the recent count.
-    Non-dry operations require an imported reference inventory. Physical purge
-    requires a separate plan and the explicit maintenance-window entry point.
+    Holds, references, the current pointer and the newest *keep* generations
+    (see ``LifecycleStore.inspect``) win over age.
     """
     from cnequity.storage.lifecycle import LifecycleStore
 
-    store = LifecycleStore(meta_root)
-    with nullcontext() if dry_run else lake_mutation_lock(store.meta):
-        report = store.inspect(keep=max(1, int(keep)))
-        candidates = [o for o in report["objects"] if not o["blocked_reasons"]]
-        if candidates and not dry_run:
-            plan = store.plan(keep=max(1, int(keep)))
-            store.mark(plan["plan_id"])
-        results = []
-        for dataset in sorted({o["dataset"] for o in candidates}):
-            selected = [o for o in candidates if o["dataset"] == dataset]
-            ids = tuple(o["revision_id"] for o in selected)
-            results.append(
-                GenerationPruneResult(
-                    dataset=dataset,
-                    removed_revision_ids=(),
-                    kept_revision_ids=tuple(
-                        o["revision_id"]
-                        for o in report["objects"]
-                        if o["dataset"] == dataset and o["blocked_reasons"]
-                    ),
-                    freed_bytes=0,
-                    candidate_revision_ids=ids,
-                    marked_revision_ids=ids if not dry_run else (),
-                    logical_bytes_selected=sum(o["logical_bytes"] for o in selected),
-                )
+    report = LifecycleStore(meta_root).inspect(keep=max(1, int(keep)))
+    candidates = [o for o in report["objects"] if not o["blocked_reasons"]]
+    results = []
+    for dataset in sorted({o["dataset"] for o in candidates}):
+        selected = [o for o in candidates if o["dataset"] == dataset]
+        results.append(
+            GenerationPruneResult(
+                dataset=dataset,
+                removed_revision_ids=(),
+                kept_revision_ids=tuple(
+                    o["revision_id"]
+                    for o in report["objects"]
+                    if o["dataset"] == dataset and o["blocked_reasons"]
+                ),
+                freed_bytes=0,
+                candidate_revision_ids=tuple(o["revision_id"] for o in selected),
+                logical_bytes_selected=sum(o["logical_bytes"] for o in selected),
             )
-        return results
+        )
+    return results
 
 
 def _exclusive_tree_bytes(root: Path) -> int:
@@ -1281,9 +1895,11 @@ def retain_revision_generations(
             reference_fingerprint(registry["reference_roots"], meta_root=store.meta)
             != registry["reference_fingerprint"]
         ):
-            raise LifecycleError(
-                "Reference inventory changed; refresh holds before revision retention"
-            )
+            # A file under the reference roots changed. Re-scan and hold what
+            # it now cites before deleting anything; the refresh only adds
+            # holds, so it can never expose a generation a reference needs.
+            refreshed = store.refresh_references()
+            logger.info("revision retention: reference inventory refreshed: %s", refreshed)
         report = store.inspect(keep=keep)
         revision_store = RevisionStore(store.meta, store.meta.parent / "curated", create=False)
         protected = set()

@@ -19,6 +19,7 @@ from cnequity.derive.adj_factors import AdjFactorsResult
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.orchestrator.run_lock import RunLockError
+from cnequity.run_scope import backfill_of
 from cnequity.storage import StagingWriter
 from cnequity.storage.source_snapshots import SnapshotCleanupResult
 from cnequity.storage.staging_cleanup import StagingCleanupResult
@@ -482,8 +483,8 @@ def test_status_run_core_failure_exits_one(tmp_path, cfg_path):
 @pytest.mark.usefixtures("chinese_output")
 def test_status_datasets_all_fresh(cfg_path, monkeypatch):
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda cfg, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
@@ -497,7 +498,7 @@ def test_status_datasets_all_fresh(cfg_path, monkeypatch):
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
     result = CliRunner().invoke(cli, ["status", "--gate", "--datasets", "--config", cfg_path])
     assert result.exit_code == 0, result.output
     assert "最后交易日：2024-06-28" in result.output
@@ -506,8 +507,8 @@ def test_status_datasets_all_fresh(cfg_path, monkeypatch):
 def test_status_datasets_keeps_long_dataset_names_on_one_line(cfg_path, monkeypatch):
     names = ["earnings_disclosure_schedule", "financial_statement_items"]
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda cfg, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
@@ -523,7 +524,7 @@ def test_status_datasets_keeps_long_dataset_names_on_one_line(cfg_path, monkeypa
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
     result = CliRunner().invoke(cli, ["status", "--datasets", "--config", cfg_path])
     assert result.exit_code == 0, result.output
     for name in names:
@@ -543,8 +544,8 @@ def test_status_datasets_fails_when_an_init_is_incomplete(cfg_path, monkeypatch)
     manifest.finish_run(run_id, "failed", error_message="interrupted")
 
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda config, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
@@ -558,7 +559,7 @@ def test_status_datasets_fails_when_an_init_is_incomplete(cfg_path, monkeypatch)
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
 
     result = CliRunner().invoke(cli, ["status", "--gate", "--datasets", "--config", cfg_path])
 
@@ -595,8 +596,8 @@ def test_status_datasets_rejects_a_fresh_but_narrow_daily_bar_tip(cfg_path, monk
     ).write_parquet(bars_root / "part-0.parquet")
 
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda config, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
@@ -610,7 +611,7 @@ def test_status_datasets_rejects_a_fresh_but_narrow_daily_bar_tip(cfg_path, monk
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
 
     result = CliRunner().invoke(cli, ["status", "--gate", "--datasets", "--config", cfg_path])
 
@@ -818,8 +819,8 @@ def test_status_datasets_treats_sample_dates_as_non_gating(tmp_path, monkeypatch
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda config, today: date(2026, 9, 18),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2026, 9, 18),
     )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
@@ -844,8 +845,8 @@ def test_status_datasets_treats_sample_dates_as_non_gating(tmp_path, monkeypatch
 
 def test_status_datasets_ignores_disabled_optional_capture(cfg_path, monkeypatch):
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda cfg, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
@@ -889,11 +890,11 @@ def test_status_datasets_shows_freshness_not_the_whole_inventory(cfg_path, monke
     it promises; the governance columns have `--all-columns`.
     """
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda cfg, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr("cnequity.query.reader.list_datasets", _wide_inventory)
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
 
     result = CliRunner().invoke(cli, ["status", "--gate", "--datasets", "--config", cfg_path])
 
@@ -906,11 +907,11 @@ def test_status_datasets_shows_freshness_not_the_whole_inventory(cfg_path, monke
 
 def test_status_datasets_all_columns_keeps_the_full_inventory(cfg_path, monkeypatch):
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda cfg, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr("cnequity.query.reader.list_datasets", _wide_inventory)
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
 
     result = CliRunner().invoke(
         cli, ["status", "--gate", "--datasets", "--all-columns", "--config", cfg_path]
@@ -1093,11 +1094,11 @@ def test_derive_unknown_target(cfg_path):
 
 def test_clean_dry_run(cfg_path, monkeypatch):
     monkeypatch.setattr(
-        "cnequity.cli.maintain_cmds.clean_staging",
+        "cnequity.cli.maintain_cmds.preview_staging_cleanup",
         lambda cfg, **kwargs: StagingCleanupResult(
-            removed_run_ids=["r1"],
+            candidate_run_ids=["r1"],
             orphan_run_ids=[],
-            bytes_freed=100,
+            bytes_selected=100,
             skipped_run_ids=[],
         ),
     )
@@ -1281,7 +1282,8 @@ def _stub_audit(monkeypatch, *, errors: int = 0, warnings: int = 0, total: int =
         if context is not None:
             context["audit_by_severity"] = {"error": errors, "warning": warnings}
             context["audit_error_findings"] = [
-                {"dataset": "daily_bars", "message": "boom"} for _ in range(errors)
+                {"severity": "error", "dataset": "daily_bars", "message": "boom"}
+                for _ in range(errors)
             ]
         return total
 
@@ -1302,7 +1304,7 @@ def test_audit_multiple_run_ids_are_collected_in_one_pass(cfg_path, monkeypatch)
     def audit(cfg, rid, day, context):
         calls.append((rid, context["related_run_ids"]))
         context["audit_by_severity"] = {"error": 1}
-        context["audit_error_findings"] = [{"message": "early group error"}]
+        context["audit_error_findings"] = [{"severity": "error", "message": "early group error"}]
         return 1
 
     monkeypatch.setattr("cnequity.cli.quality_cmds.run_audit", audit)
@@ -1473,8 +1475,7 @@ def test_audit_full_research_window_is_a_strict_independent_gate(cfg_path, monke
     assert "HEALTHY（运维层面；研究层面 BLOCKED）" in result.output
 
 
-@pytest.mark.usefixtures("chinese_output")
-def test_audit_full_can_select_scoped_research_universe(cfg_path, monkeypatch):
+def _capture_lake_health(monkeypatch) -> dict[str, object]:
     observed: dict[str, object] = {}
 
     def _health(_cfg, _trade_date, **kwargs):
@@ -1496,6 +1497,43 @@ def test_audit_full_can_select_scoped_research_universe(cfg_path, monkeypatch):
         }
 
     monkeypatch.setattr("cnequity.quality.audit.lake_health", _health)
+    return observed
+
+
+@pytest.mark.usefixtures("chinese_output")
+def test_audit_full_can_select_a_universe_profile(cfg_path, monkeypatch):
+    observed = _capture_lake_health(monkeypatch)
+    result = CliRunner().invoke(
+        cli,
+        ["audit", "--full", "--config", cfg_path, "--universe-profile", "cn_a_sh_sz_research_v1"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert observed["research_profile"] == "cn_a_sh_sz_research_v1"
+    assert "历史 all_a_sh_sz" in result.output
+
+
+def test_audit_full_defaults_to_the_legacy_all_a_profile(cfg_path, monkeypatch):
+    observed = _capture_lake_health(monkeypatch)
+    result = CliRunner().invoke(cli, ["audit", "--full", "--config", cfg_path])
+
+    assert result.exit_code == 0, result.output
+    assert observed["research_profile"] == "legacy_all_a"
+
+
+def test_audit_research_universe_maps_to_its_legacy_profile(cfg_path, monkeypatch):
+    observed = _capture_lake_health(monkeypatch)
+    result = CliRunner().invoke(
+        cli, ["audit", "--full", "--config", cfg_path, "--research-universe", "all_a_sh_sz"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert observed["research_profile"] == "legacy_all_a_sh_sz"
+    assert "--universe-profile legacy_all_a_sh_sz" in result.output
+
+
+def test_audit_research_universe_conflicting_with_profile_is_refused(cfg_path, monkeypatch):
+    _capture_lake_health(monkeypatch)
     result = CliRunner().invoke(
         cli,
         [
@@ -1504,13 +1542,14 @@ def test_audit_full_can_select_scoped_research_universe(cfg_path, monkeypatch):
             "--config",
             cfg_path,
             "--research-universe",
-            "all_a_sh_sz",
+            "all_a",
+            "--universe-profile",
+            "cn_a_sh_sz_research_v1",
         ],
     )
 
-    assert result.exit_code == 0, result.output
-    assert observed["research_universe"] == "all_a_sh_sz"
-    assert "历史 all_a_sh_sz" in result.output
+    assert result.exit_code != 0
+    assert "conflicts" in result.output
 
 
 def test_derive_trading_status_and_orphans(cfg_path, monkeypatch):
@@ -1801,8 +1840,8 @@ def test_backfill_success_compacts(cfg_path, monkeypatch):
             self.manifest = FakeManifest()
 
         def run_job(self, *a, **k):
-            assert getattr(self.cfg, "_backfill_start", None) == date(2024, 1, 1)
-            assert getattr(self.cfg, "_backfill_workers", None) == 2
+            assert backfill_of(self.cfg).start == date(2024, 1, 1)
+            assert backfill_of(self.cfg).workers == 2
             return {
                 "run_id": "bf-ok",
                 "status": "success",
@@ -1928,15 +1967,14 @@ def test_a_mistyped_date_is_a_usage_error_not_a_traceback(cfg_path, argv):
 
 
 def test_status_datasets_exits_1_when_something_is_stale(cfg_path, monkeypatch):
-    """`scripts/scheduler/daily_pipeline.sh` uses this exit code as its stale probe.
+    """Scripts use this exit code as a stale probe.
 
-    On a clean day it costs one directory walk and skips the retry sleep; if
-    the non-zero exit ever stopped happening the pipeline would silently stop
+    If the non-zero exit ever stopped happening, a caller would silently stop
     re-fetching what it missed.
     """
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda cfg, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
@@ -1950,7 +1988,7 @@ def test_status_datasets_exits_1_when_something_is_stale(cfg_path, monkeypatch):
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: True)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: True)
 
     result = CliRunner().invoke(cli, ["status", "--gate", "--datasets", "--config", cfg_path])
 
@@ -1960,8 +1998,8 @@ def test_status_datasets_exits_1_when_something_is_stale(cfg_path, monkeypatch):
 
 def _stale_lake(monkeypatch, datasets: list[str]):
     monkeypatch.setattr(
-        "cnequity.cli.quality_cmds._last_trading_day",
-        lambda cfg, today: date(2024, 6, 28),
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
     )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
@@ -1975,7 +2013,7 @@ def _stale_lake(monkeypatch, datasets: list[str]):
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: True)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: True)
 
 
 @pytest.mark.usefixtures("chinese_output")
@@ -2040,7 +2078,7 @@ def test_full_quality_gate_does_not_conflate_optional_freshness(
             "findings_by_severity": {"error": errors},
             "empty_datasets": [],
             "stale_datasets": ["minute_bars"],
-            "error_findings": [],
+            "error_findings": [{"severity": "error", "dataset": "daily_bars"}] * errors,
             "warning_findings": [],
             "healthy": False,
             "historical_universe_validity": {
@@ -2144,9 +2182,8 @@ def test_cli_derive_source_limit_finishes_with_fallback(cfg_path, monkeypatch):
 def test_run_daily_all_groups_runs_each_group_and_survives_one_failure(tmp_path, monkeypatch):
     """The whole day in one command, for a lake installed from PyPI.
 
-    `scripts/scheduler/daily_pipeline.sh` is the only thing that ran all six groups and
-    it is not installed by the package, so the single command people reached
-    for covered a third of the lake in silence.
+    One group failing must not stop the rest, or the single command people
+    reach for covers part of the lake in silence.
     """
     cfg = _write_config(
         tmp_path,
@@ -2283,7 +2320,9 @@ def _pin_monday(monkeypatch, *, final: bool) -> date:
     settled = (lambda _day: True) if final else (lambda day: day != monday)
     monkeypatch.setattr("cnequity.cli.run_cmds.shanghai_today", lambda: monday)
     monkeypatch.setattr("cnequity.cli.run_cmds.is_session_final", settled)
-    monkeypatch.setattr("cnequity.cli.quality_cmds.is_session_final", settled)
+    monkeypatch.setattr(
+        "cnequity.query.calendar.is_session_final", lambda day, now=None: settled(day)
+    )
     return monday
 
 
@@ -2547,7 +2586,10 @@ def test_scope_gate_respects_the_groups_flag_that_owns_daily_bars(cfg_path, monk
         ),
     )
     monkeypatch.setattr(qc, "stale_datasets_by_group", lambda cfg, names: {"core": list(names)})
-    monkeypatch.setattr(qc, "_last_trading_day", lambda config, today: date(2024, 6, 28))
+    monkeypatch.setattr(
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
+    )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
         lambda config=None: pl.DataFrame(
@@ -2560,7 +2602,7 @@ def test_scope_gate_respects_the_groups_flag_that_owns_daily_bars(cfg_path, monk
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
 
     runner = CliRunner()
     gated = runner.invoke(
@@ -2595,7 +2637,10 @@ def test_unprovable_coverage_exits_two_not_one(cfg_path, monkeypatch):
             else None
         ),
     )
-    monkeypatch.setattr(qc, "_last_trading_day", lambda config, today: date(2024, 6, 28))
+    monkeypatch.setattr(
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
+    )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
         lambda config=None: pl.DataFrame(
@@ -2608,7 +2653,7 @@ def test_unprovable_coverage_exits_two_not_one(cfg_path, monkeypatch):
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
 
     result = CliRunner().invoke(cli, ["status", "--gate", "--datasets", "--config", cfg_path])
     assert result.exit_code == 2, result.output
@@ -2637,7 +2682,10 @@ def test_no_scope_skips_the_cross_section_read_entirely(cfg_path, monkeypatch):
         }
 
     monkeypatch.setattr(qc, "_tip_scope", _scope)
-    monkeypatch.setattr(qc, "_last_trading_day", lambda config, today: date(2024, 6, 28))
+    monkeypatch.setattr(
+        "cnequity.orchestrator.run_window.current_anchor",
+        lambda config, now=None: date(2024, 6, 28),
+    )
     monkeypatch.setattr(
         "cnequity.query.reader.list_datasets",
         lambda config=None: pl.DataFrame(
@@ -2650,7 +2698,7 @@ def test_no_scope_skips_the_cross_section_read_entirely(cfg_path, monkeypatch):
             }
         ),
     )
-    monkeypatch.setattr("cnequity.domain.datasets.is_stale", lambda *a, **k: False)
+    monkeypatch.setattr("cnequity.quality.freshness.is_stale", lambda *a, **k: False)
 
     result = CliRunner().invoke(
         cli, ["status", "--gate", "--datasets", "--no-scope", "--config", cfg_path]

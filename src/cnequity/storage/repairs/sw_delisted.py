@@ -18,7 +18,7 @@ from cnequity.config import Config
 from cnequity.file_lock import lake_mutation_lock
 from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 from cnequity.storage.read_context import ReadContext
-from cnequity.storage.repairs.orphan_symbols import _publish
+from cnequity.storage.repairs.publish import publish_repair
 from cnequity.storage.revisions import RevisionStore
 
 DATASET = "industry_members"
@@ -28,7 +28,7 @@ def _delisted(config: Config, context: ReadContext) -> pl.DataFrame:
     root = context.roots["instruments"]
     if not dataset_has_parquet(root, committed=False):
         return pl.DataFrame(schema={"symbol": pl.Utf8, "delist_date": pl.Date})
-    from cnequity.query.canonical import dedupe_lazy_by_primary_key
+    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 
     return (
         dedupe_lazy_by_primary_key(scan_parquet_root(root, committed=False), "instruments")
@@ -77,7 +77,7 @@ def repair_sw_delisted(config: Config, *, apply: bool = False) -> dict:
         if not apply or not hits.height:
             return report
         report.update(
-            _publish(
+            publish_repair(
                 config,
                 store,
                 DATASET,

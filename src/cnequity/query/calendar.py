@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+from bisect import bisect_left
+from datetime import date, datetime, timedelta
 
 import polars as pl
 
-from cnequity.adapters.calendar.holidays_cn import CLOSED_DATES
 from cnequity.config import Config
+from cnequity.domain.holidays_cn import exchange_may_open, session_expr
+from cnequity.domain.market_time import is_session_final
+from cnequity.query.parquet_scan import dataset_has_parquet
 from cnequity.storage.read_context import read_root
 
 logger = logging.getLogger(__name__)
@@ -23,8 +26,8 @@ def _load_trading_calendar_df(
 ) -> pl.DataFrame | None:
     """Load trading_calendar, preferring a lazy hive scan with optional date prune."""
     curated = read_root(config, "trading_calendar")
-    if curated.exists() and any(curated.rglob("*.parquet")):
-        from cnequity.query.canonical import dedupe_by_primary_key
+    if dataset_has_parquet(curated, committed=False):
+        from cnequity.domain.canonical import dedupe_by_primary_key
 
         try:
             from cnequity.query.parquet_scan import collect_parquet_root
@@ -82,7 +85,7 @@ def _load_trading_calendar_df(
     staging_root = config.staging_root / "trading_calendar"
     staging = sorted(staging_root.rglob("*.parquet")) if staging_root.exists() else []
     if staging:
-        from cnequity.query.canonical import dedupe_by_primary_key
+        from cnequity.domain.canonical import dedupe_by_primary_key
 
         df = pl.concat([pl.read_parquet(path) for path in staging], how="diagonal_relaxed")
         if "trade_date" in df.columns:
@@ -111,15 +114,7 @@ def list_trading_dates(
         covered = set(cal.get_column("trade_date").drop_nulls().to_list())
         expected_days = (end - start).days + 1
         if len(covered) == expected_days:
-            out = (
-                cal.filter(
-                    pl.col("is_trading")
-                    & (pl.col("trade_date").dt.weekday() <= 5)
-                    & ~pl.col("trade_date").dt.strftime("%Y-%m-%d").is_in(CLOSED_DATES)
-                )["trade_date"]
-                .sort()
-                .to_list()
-            )
+            out = cal.filter(session_expr())["trade_date"].sort().to_list()
             if out:
                 return out
         else:
@@ -144,20 +139,12 @@ def list_trading_dates(
         seed_path=effective_seed,
         curated_root=config.curated_root if config.curated_root.exists() else None,
     )
-    return (
-        calendar.filter(
-            pl.col("is_trading")
-            & (pl.col("trade_date").dt.weekday() <= 5)
-            & ~pl.col("trade_date").dt.strftime("%Y-%m-%d").is_in(CLOSED_DATES)
-        )["trade_date"]
-        .sort()
-        .to_list()
-    )
+    return calendar.filter(session_expr())["trade_date"].sort().to_list()
 
 
 def is_trading_day(config: Config, trade_date: date, *, include_staging: bool = False) -> bool:
     """Return whether *trade_date* is a trading day per curated calendar or seed."""
-    if trade_date.weekday() >= 5 or trade_date.isoformat() in CLOSED_DATES:
+    if not exchange_may_open(trade_date):
         return False
     cal = _load_trading_calendar_df(
         config, start=trade_date, end=trade_date, include_staging=include_staging
@@ -186,3 +173,44 @@ def is_trading_day(config: Config, trade_date: date, *, include_staging: bool = 
             "refusing to classify it by weekday"
         )
     return bool(day_cal["is_trading"][0])
+
+
+def last_trading_day(
+    config: Config, day: date, *, include_staging: bool = False, now: datetime | None = None
+) -> date:
+    """The newest trading day on or before *day* whose session is final.
+
+    *day* itself counts only once its session has closed (see
+    ``is_session_final``; *now* defaults to the clock). Gives up after 15 calendar days, the longest A-share
+    closure plus margin, and returns *day*. The CLI, the dashboard and the
+    audit each had their own copy of this loop.
+    """
+    candidate = day if is_session_final(day, now) else day - timedelta(days=1)
+    for _ in range(15):
+        if is_trading_day(config, candidate, include_staging=include_staging):
+            return candidate
+        candidate -= timedelta(days=1)
+    return day
+
+
+# A removal is announced within weeks of the last listed session; a calendar
+# gap wider than this means the calendar does not reach that far back.
+_MAX_LOOKBACK_DAYS = 60
+
+
+def last_listed_sessions(config, removals: dict[str, date]) -> dict[str, date]:
+    """``symbol -> last trading session before its removal date``.
+
+    Symbols whose removal predates the trading calendar are left out rather
+    than given a calendar-day guess.
+    """
+    if not removals:
+        return {}
+    start = min(removals.values()) - timedelta(days=_MAX_LOOKBACK_DAYS)
+    sessions = list_trading_dates(config, start, max(removals.values()), include_staging=True)
+    out = {}
+    for symbol, removal in removals.items():
+        index = bisect_left(sessions, removal) - 1
+        if index >= 0 and (removal - sessions[index]).days <= _MAX_LOOKBACK_DAYS:
+            out[symbol] = sessions[index]
+    return out

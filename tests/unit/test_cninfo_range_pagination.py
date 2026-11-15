@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import polars as pl
 import pytest
 
+from cnequity import json_codec
 from cnequity.adapters.cninfo import announcements
 from cnequity.adapters.cninfo.announcements import (
     fetch_announcement_index_range,
@@ -15,7 +16,16 @@ from cnequity.adapters.cninfo.announcements import (
 )
 from cnequity.config import Config
 from cnequity.orchestrator.manifest import Manifest
+from cnequity.run_scope import backfill_of, set_backfill
 from cnequity.steps import events
+
+
+@pytest.fixture(autouse=True)
+def _empty_stock_directory(monkeypatch):
+    """No test reaches CNINFO's stock directory unless it provides one."""
+    from cnequity.adapters.cninfo import payment_notices
+
+    monkeypatch.setattr(payment_notices, "_stock_directory", lambda *_a, **_k: ({}, b""))
 
 
 class _Response:
@@ -150,7 +160,7 @@ def test_range_checkpoint_resumes_at_failed_page(monkeypatch, tmp_path):
             client=first,
             checkpoint_path=checkpoint,
         )
-    saved = json.loads(checkpoint.read_text())
+    saved = json_codec.read_json(checkpoint)
     slice_state = saved["slices"]["szse:2024-03-01:2024-03-01"]
     assert slice_state["next_page"] == 2
     assert [call["pageNum"] for call in first.calls] == [1, 2]
@@ -213,7 +223,7 @@ def test_cninfo_total_is_raw_rows_while_final_frame_uses_unique_keys(tmp_path):
     assert metrics["raw_rows"] == 2
     assert metrics["unique_keys"] == 1
     assert metrics["duplicate_rows"] == 1
-    saved = json.loads(checkpoint.read_text())
+    saved = json_codec.read_json(checkpoint)
     szse = saved["slices"]["szse:2024-04-01:2024-04-01"]
     assert szse["raw_row_count"] == 2
     assert szse["unique_keys"] == ["same"]
@@ -321,11 +331,11 @@ def test_cninfo_checkpoint_refresh_revision_and_ttl_absorb_same_date_corrections
     assert revised_frame["title"].to_list() == ["v3"]
     assert len(revised_source.calls) == 1
 
-    saved = json.loads(checkpoint.read_text())
+    saved = json_codec.read_json(checkpoint)
     old = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat()
     for record in saved["slices"].values():
         record["completed_at"] = old
-    checkpoint.write_text(json.dumps(saved))
+    json_codec.write_json(checkpoint, saved)
     expired = RevisingClient("v4")
     expired_frame = fetch_announcement_index_range(
         date(2024, 4, 2),
@@ -339,7 +349,7 @@ def test_cninfo_checkpoint_refresh_revision_and_ttl_absorb_same_date_corrections
     assert len(expired.calls) == 1
 
     invalidate_cninfo_checkpoint(checkpoint)
-    assert not checkpoint.exists()
+    assert not json_codec.exists(checkpoint)
 
 
 def test_single_day_repeated_page_101_is_terminal_but_resumable(tmp_path):
@@ -381,7 +391,7 @@ def test_single_day_repeated_page_101_is_terminal_but_resumable(tmp_path):
             max_pages_per_slice=200,
         )
     assert [call["pageNum"] for call in first.calls] == list(range(1, 102))
-    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    saved = json_codec.read_json(checkpoint)
     state = saved["slices"][f"szse:{target}:{target}"]
     assert state["status"] == "failed"
     assert state["failure_page"] == 101
@@ -473,7 +483,7 @@ def test_dense_single_day_splits_by_plate_and_reconciles_exact_total(monkeypatch
     assert metrics["partition_splits"] == 1
     assert metrics["partition_buckets"] == 2
     assert metrics["partition_axes"] == ["plate"]
-    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    saved = json_codec.read_json(checkpoint)
     parent = saved["slices"][f"szse:{target}:{target}"]
     assert parent["status"] == "complete"
     assert parent["partition_strategy"] == "plate"
@@ -564,7 +574,7 @@ def test_dense_single_day_rejects_incomplete_coverage(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="plate coverage.*2.*unfiltered total is 3"):
         fetch_announcement_index_range(target, client=Client(), checkpoint_path=checkpoint)
 
-    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    saved = json_codec.read_json(checkpoint)
     parent = saved["slices"][f"szse:{target}:{target}"]
     assert parent["status"] == "failed"
     assert parent["rows"] == []
@@ -647,7 +657,7 @@ def test_dense_single_day_fills_rows_outside_every_bucket_from_sorted_walks(monk
     assert metrics["residual_splits"] == 1
     assert {
         (call["sortName"], call["sortType"]) for call in client.calls if call.get("sortName")
-    } == {("code", "asc"), ("code", "desc"), ("time", "asc"), ("time", "desc")}
+    } == {("code", "asc")}
 
 
 def test_dense_single_day_still_fails_when_sorted_walks_leave_a_gap(monkeypatch):
@@ -733,8 +743,7 @@ def test_flipping_views_that_are_not_nested_still_fail():
 def test_cninfo_step_uses_registry_date_chunks_for_default_backfill(tmp_path, monkeypatch):
     """The step must bound a direct/default backfill, not just CLI ranges."""
     config = Config(data_root=tmp_path / "data", raw_archive_enabled=False)
-    config._backfill_start = date(2024, 1, 1)
-    config._backfill_end = date(2024, 2, 10)
+    set_backfill(config, start=date(2024, 1, 1), end=date(2024, 2, 10))
     calls: list[tuple[date, date]] = []
 
     def fetch_range(start, end, **_kwargs):
@@ -764,15 +773,20 @@ def test_cninfo_step_uses_registry_date_chunks_for_default_backfill(tmp_path, mo
         floor=date(2010, 1, 1),
     )
 
-    assert calls == [(date(2024, 1, 1), date(2024, 1, 31)), (date(2024, 2, 1), date(2024, 2, 10))]
-    assert len(result["slices"]) == 2
+    # Two registry chunks, each walked one calendar day per request.
+    days = [date(2024, 1, 1) + timedelta(days=offset) for offset in range(41)]
+    assert calls == [(day, day) for day in days]
+    assert [(item["start"], item["end"]) for item in result["slices"]] == [
+        (date(2024, 1, 1), date(2024, 1, 31)),
+        (date(2024, 2, 1), date(2024, 2, 10)),
+    ]
     assert result["rows_written"] == 41
     staged = list((config.staging_root / "announcement_index").rglob("*.parquet"))
     assert pl.concat([pl.read_parquet(path) for path in staged]).height == 41
     # The helper temporarily narrows the private bounds and must not leak its
     # final slice into a caller that reuses the Config object.
-    assert config._backfill_start == date(2024, 1, 1)
-    assert config._backfill_end == date(2024, 2, 10)
+    assert backfill_of(config).start == date(2024, 1, 1)
+    assert backfill_of(config).end == date(2024, 2, 10)
 
 
 def test_failed_contract_checkpoint_restarts_at_page_one(tmp_path):
@@ -798,7 +812,7 @@ def test_failed_contract_checkpoint_restarts_at_page_one(tmp_path):
 
     with pytest.raises(RuntimeError, match="raw row count"):
         fetch_announcement_index_range(target, client=BadTotal(), checkpoint_path=checkpoint)
-    failed = json.loads(checkpoint.read_text())["slices"]["szse:2024-06-03:2024-06-03"]
+    failed = json_codec.read_json(checkpoint)["slices"]["szse:2024-06-03:2024-06-03"]
     assert failed["status"] == "failed"
     assert failed["next_page"] == 1
     assert failed["rows"] == []
@@ -843,13 +857,13 @@ def test_expired_failed_checkpoint_restarts_instead_of_resuming(tmp_path):
         fetch_announcement_index_range(
             target, client=RepeatedPage(), checkpoint_path=checkpoint, max_pages_per_slice=10
         )
-    saved = json.loads(checkpoint.read_text())
+    saved = json_codec.read_json(checkpoint)
     old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
     record = saved["slices"]["szse:2024-06-04:2024-06-04"]
     record["failed_at"] = old
     record["updated_at"] = old
     saved["updated_at"] = old
-    checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    json_codec.write_json(checkpoint, saved)
 
     class Fixed:
         def __init__(self):
@@ -914,8 +928,7 @@ def test_range_scoped_checkpoint_paths_do_not_overwrite_other_dates(tmp_path):
 
 def test_sparse_cninfo_range_treats_empty_dates_as_confirmed_observations(tmp_path, monkeypatch):
     config = Config(data_root=tmp_path / "data", raw_archive_enabled=False)
-    config._backfill_start = date(2024, 6, 8)
-    config._backfill_end = date(2024, 6, 10)
+    set_backfill(config, start=date(2024, 6, 8), end=date(2024, 6, 10))
 
     def fetch_range(_start, _end, **_kwargs):
         return pl.DataFrame(
@@ -951,8 +964,7 @@ def test_sparse_cninfo_range_treats_empty_dates_as_confirmed_observations(tmp_pa
 
 def test_failed_later_cninfo_slice_persists_cumulative_request_retries(tmp_path):
     config = Config(data_root=tmp_path / "data", raw_archive_enabled=False)
-    config._backfill_start = date(2024, 1, 1)
-    config._backfill_end = date(2024, 2, 10)
+    set_backfill(config, start=date(2024, 1, 1), end=date(2024, 2, 10))
     manifest = Manifest(config.manifest_path)
     run_id = manifest.start_run("backfill:announcement_index")
     batch_id = "cninfo-range-batch"
@@ -1140,3 +1152,293 @@ def test_a_split_one_row_over_the_unfiltered_total_is_accepted():
             axis="category",
             required_identities={"missing"},
         )
+
+
+class _WireResponse:
+    """A response carrying wire bytes, as the exact-wire archive requires."""
+
+    status_code = 200
+    url = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
+    headers = {"content-type": "application/json"}
+
+    def __init__(self, payload: dict):
+        self.payload = payload
+        self.content = json.dumps(payload, ensure_ascii=False).encode()
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
+def test_interrupted_cninfo_backfill_keeps_every_day_already_fetched(tmp_path, monkeypatch):
+    """A stop mid-window loses only the day in flight, each day under its own receipt."""
+    config = Config(data_root=tmp_path / "data")
+    assert config.should_archive_raw("announcement_index")
+    set_backfill(config, start=date(2024, 1, 1), end=date(2024, 1, 31))
+
+    class _DayClient:
+        def post(self, _url, data):
+            day = data["seDate"].split("~")[0]
+            assert data["seDate"] == f"{day}~{day}"
+            return _WireResponse(
+                {"announcements": [_row(f"a-{day}", day)], "totalpages": 1, "hasMore": False}
+            )
+
+    def fetch_range(start, end, **kwargs):
+        if start == date(2024, 1, 3):
+            raise KeyboardInterrupt
+        return fetch_announcement_index_range(start, end, client=_DayClient(), **kwargs)
+
+    monkeypatch.setattr(events, "_record_cninfo_metrics", lambda *_args, **_kwargs: None)
+    with pytest.raises(KeyboardInterrupt):
+        events._cninfo_range_backfill(
+            config,
+            date(2024, 1, 31),
+            "run-interrupted",
+            "announcement_index",
+            fetch_range,
+            date_col="announce_date",
+            floor=date(2010, 1, 1),
+        )
+
+    staged = sorted((config.staging_root / "announcement_index").rglob("*.parquet"))
+    staged_days = [
+        pl.read_parquet(path).get_column("announce_date").unique().to_list() for path in staged
+    ]
+    assert sorted(staged_days) == [[date(2024, 1, 1)], [date(2024, 1, 2)]]
+    assert backfill_of(config).start == date(2024, 1, 1)
+    assert backfill_of(config).end == date(2024, 1, 31)
+
+
+def test_a_failed_cninfo_day_does_not_refetch_its_neighbours(tmp_path, monkeypatch):
+    config = Config(data_root=tmp_path / "data", raw_archive_enabled=False)
+    set_backfill(config, start=date(2024, 1, 1), end=date(2024, 1, 4))
+    calls: list[date] = []
+
+    def fetch_range(start, end, **_kwargs):
+        assert start == end
+        calls.append(start)
+        if start == date(2024, 1, 2):
+            raise events.SourceUnavailableError("cninfo down for one day")
+        return pl.DataFrame(
+            [
+                {
+                    "announcement_id": f"a-{start}",
+                    "symbol": "000001.SZ",
+                    "title": "公告",
+                    "announce_date": start,
+                    "category": "",
+                    "url": "",
+                }
+            ]
+        )
+
+    monkeypatch.setattr(events, "_record_cninfo_metrics", lambda *_args, **_kwargs: None)
+    result = events._cninfo_range_backfill(
+        config,
+        date(2024, 1, 4),
+        "run-one-bad-day",
+        "announcement_index",
+        fetch_range,
+        date_col="announce_date",
+        floor=date(2010, 1, 1),
+    )
+
+    assert calls == [date(2024, 1, day) for day in range(1, 5)]
+    assert result["rows_written"] == 3
+
+
+class _CappedLeafClient:
+    """A leaf no filter narrows: the default walk caps and misses rows mid-result.
+
+    Measured 2026-04-29 (sz main board x manufacturing x daily operations): 3,024
+    rows, the default walk read 3,000, and the 24 it missed sat in the middle of
+    the code order, hidden in ties on one timestamp.
+    """
+
+    def __init__(
+        self,
+        target: date,
+        *,
+        total: int,
+        hidden: set[int],
+        flip_once: bool = False,
+        stock_limit: int = 50,
+    ):
+        self.day = target.isoformat()
+        self.rows = [f"r{index:03d}" for index in range(total)]
+        # Five rows per stock; CNINFO drops a stock filter past its limit.
+        self.codes = {key: f"{index // 5:06d}" for index, key in enumerate(self.rows)}
+        self.stock_limit = stock_limit
+        self.hidden = {self.rows[index] for index in hidden}
+        self.flip_once = flip_once
+        self.calls: list[dict] = []
+
+    def post(self, _url, data):
+        self.calls.append(dict(data))
+        page = int(data["pageNum"])
+        total = len(self.rows)
+        stocks = {pair.split(",")[0] for pair in data.get("stock", "").split(";") if pair}
+        if stocks and len(stocks) <= self.stock_limit:
+            ordered = [key for key in self.rows if self.codes[key] in stocks]
+            total = len(ordered)
+        elif data.get("sortName") == "code":
+            ordered = self.rows if data["sortType"] == "asc" else self.rows[::-1]
+            if self.flip_once:
+                # Another server's view answers once with a different total.
+                self.flip_once = False
+                total += 1
+        elif data.get("sortName"):
+            ordered = self.rows
+        else:
+            ordered = [key for key in self.rows if key not in self.hidden] + sorted(self.hidden)
+        batch = ordered[(page - 1) * 30 : page * 30]
+        return _Response(
+            {
+                "announcements": [
+                    {**_row(key, self.day), "secCode": self.codes[key]} for key in batch
+                ],
+                "totalRecordNum": total,
+                "totalpages": total // 30,
+                "hasMore": True,
+            }
+        )
+
+
+def _no_partitions(monkeypatch):
+    _only_plate_partitions(monkeypatch, values=())
+
+
+def test_capped_leaf_completes_from_the_first_sorted_walk_and_stops(monkeypatch, tmp_path):
+    _no_partitions(monkeypatch)
+    target = date(2026, 4, 29)
+    client = _CappedLeafClient(target, total=64, hidden={10, 20, 35, 50})
+    checkpoint = tmp_path / "cninfo.json"
+    metrics: dict = {}
+
+    frame = fetch_announcement_index_range(
+        target, client=client, max_pages_per_slice=2, metrics=metrics, checkpoint_path=checkpoint
+    )
+
+    assert frame.height == 64
+    assert metrics["residual_leaf"] == 1
+    sorted_calls = [
+        (c["sortName"], c["sortType"], c["pageNum"]) for c in client.calls if c.get("sortName")
+    ]
+    assert sorted_calls == [("code", "asc", 1), ("code", "asc", 2)]
+    record = json_codec.read_json(checkpoint)["slices"][f"szse:{target}:{target}"]
+    assert record["status"] == "complete"
+    assert record["partition_strategy"] == "order"
+
+
+def test_capped_leaf_uses_the_opposite_order_for_the_far_end(monkeypatch):
+    _no_partitions(monkeypatch)
+    target = date(2026, 4, 29)
+    client = _CappedLeafClient(target, total=62, hidden={10, 61})
+
+    frame = fetch_announcement_index_range(target, client=client, max_pages_per_slice=2)
+
+    assert frame.height == 62
+    assert ("code", "desc") in {
+        (c["sortName"], c["sortType"]) for c in client.calls if c.get("sortName")
+    }
+
+
+def test_capped_leaf_sorted_walk_retries_another_servers_view(monkeypatch):
+    _no_partitions(monkeypatch)
+    target = date(2026, 4, 29)
+    client = _CappedLeafClient(target, total=61, hidden={10}, flip_once=True)
+
+    frame = fetch_announcement_index_range(target, client=client, max_pages_per_slice=2)
+
+    assert frame.height == 61
+    first_pages = [c for c in client.calls if c.get("sortName") == "code" and c["pageNum"] == 1]
+    assert len(first_pages) == 2
+
+
+def test_capped_leaf_still_fails_when_sorted_walks_leave_a_gap(monkeypatch):
+    _no_partitions(monkeypatch)
+    target = date(2026, 4, 29)
+    client = _CappedLeafClient(target, total=61, hidden={10})
+    original = client.post
+
+    def post(url, data):
+        response = original(url, data)
+        if data.get("sortName"):
+            response.payload["announcements"] = [
+                row for row in response.payload["announcements"] if row["announcementId"] != "r010"
+            ]
+        return response
+
+    client.post = post
+    with pytest.raises(RuntimeError, match="order coverage.*60 unique rows"):
+        fetch_announcement_index_range(target, client=client, max_pages_per_slice=2)
+
+
+def _stock_directory_of(monkeypatch, client: _CappedLeafClient, *, drop: str | None = None):
+    from cnequity.adapters.cninfo import payment_notices
+
+    directory = {code: f"org{code}" for code in client.codes.values() if code != drop}
+    monkeypatch.setattr(payment_notices, "_stock_directory", lambda *_a, **_k: (directory, b""))
+
+
+def test_leaf_too_dense_for_two_walks_reads_by_stock_groups(monkeypatch, tmp_path):
+    _no_partitions(monkeypatch)
+    monkeypatch.setattr(announcements, "_STOCK_GROUP_SIZE", 4)
+    target = date(2026, 4, 29)
+    client = _CappedLeafClient(target, total=150, hidden={10, 120})
+    _stock_directory_of(monkeypatch, client)
+    metrics: dict = {}
+
+    frame = fetch_announcement_index_range(
+        target, client=client, max_pages_per_slice=2, metrics=metrics
+    )
+
+    assert frame.height == 150
+    assert metrics["stock_covers"] == 1
+    assert not [c for c in client.calls if c.get("sortName")]
+    assert max(len(c["stock"].split(";")) for c in client.calls if c.get("stock")) == 4
+
+
+def test_stock_groups_cover_what_sorted_walks_cannot(monkeypatch):
+    """Measured 2026-04-29: the hidden rows' stocks never appeared in the default walk."""
+    _no_partitions(monkeypatch)
+    target = date(2026, 4, 29)
+    client = _CappedLeafClient(target, total=61, hidden={10})
+    _stock_directory_of(monkeypatch, client)
+    original = client.post
+
+    def post(url, data):
+        response = original(url, data)
+        if data.get("sortName"):
+            response.payload["announcements"] = [
+                row for row in response.payload["announcements"] if row["announcementId"] != "r010"
+            ]
+        return response
+
+    client.post = post
+    frame = fetch_announcement_index_range(target, client=client, max_pages_per_slice=2)
+
+    assert frame.height == 61
+
+
+def test_a_group_past_the_stock_limit_fails_instead_of_publishing(monkeypatch):
+    _no_partitions(monkeypatch)
+    target = date(2026, 4, 29)
+    client = _CappedLeafClient(target, total=150, hidden={10}, stock_limit=3)
+    _stock_directory_of(monkeypatch, client)
+
+    with pytest.raises(RuntimeError, match="ignored the stock filter"):
+        fetch_announcement_index_range(target, client=client, max_pages_per_slice=2)
+
+
+def test_a_stock_missing_from_the_directory_still_fails(monkeypatch):
+    _no_partitions(monkeypatch)
+    target = date(2026, 4, 29)
+    client = _CappedLeafClient(target, total=150, hidden={10})
+    _stock_directory_of(monkeypatch, client, drop="000002")
+
+    with pytest.raises(RuntimeError, match="order coverage.*149 unique rows"):
+        fetch_announcement_index_range(target, client=client, max_pages_per_slice=2)

@@ -24,6 +24,8 @@ stays answerable without paying for it on every row.
 
 from __future__ import annotations
 
+import math
+import os
 from datetime import date, datetime
 from typing import Any
 
@@ -32,6 +34,7 @@ import polars as pl
 from cnequity.config import Config
 from cnequity.domain.datasets import DATASETS, RESAMPLED_MINUTE_DATASETS, TIER_LABELS
 from cnequity.mcp_server import live
+from cnequity.query.read_budget import SCAN_BUDGET_ROWS, SYMBOL_SCAN_EXEMPT, oversized_read
 from cnequity.query.reader import ReaderError, load
 from cnequity.query.universe import UniverseCoverageError
 
@@ -66,6 +69,9 @@ class ToolError(ValueError):
 
 
 def _scalar(value: Any) -> Any:
+    # Strict JSON has no NaN or Infinity; json.dumps would emit bare tokens.
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, date):
@@ -79,6 +85,7 @@ def _frame_payload(
     limit: int,
     offset: int = 0,
     include_provenance: bool = False,
+    total: int | None = None,
 ) -> dict:
     """Columnar page over *df*, with the honest total beside it.
 
@@ -86,13 +93,22 @@ def _frame_payload(
     and is told only about the 200 will average them and report the number as
     the market's. The total and the flag are what let it choose ``run_sql``
     instead.
+
+    *total*, when given, says *df* is already the page — the producer applied
+    the offset and limit itself so the full result never had to be held in
+    memory — and *total* is the full result's row count. ``sources`` then
+    describes the returned page, not the whole result.
     """
-    total = df.height
+    if total is None:
+        total = df.height
+        start = offset
+    else:
+        start = 0
     sources = sorted(set(df["source"].to_list())) if "source" in df.columns else []
     if not include_provenance:
         df = df.drop([c for c in PROVENANCE_COLS if c in df.columns])
 
-    page = df.slice(offset, limit)
+    page = df.slice(start, limit)
     payload: dict[str, Any] = {
         "columns": page.columns,
         "rows": [[_scalar(v) for v in row] for row in page.iter_rows()],
@@ -221,21 +237,23 @@ def describe_lake(config: Config, *, include_empty: bool = False) -> dict:
         if not include_empty and not row["has_data"]:
             continue
         spec = DATASETS.get(row["dataset"])
-        rows.append(
-            {
-                "dataset": row["dataset"],
-                "tier": spec.tier if spec else None,
-                "tier_label": TIER_LABELS.get(spec.tier) if spec else None,
-                "date_col": row["date_col"],
-                "history_mode": row["history_mode"],
-                "history_horizon_days": row["history_horizon_days"],
-                "pit": row["pit"],
-                "coverage_start": _scalar(row["coverage_start"]),
-                "coverage_end": _scalar(row["coverage_end"]),
-                "watermark": _scalar(row["watermark"]),
-                "has_data": row["has_data"],
-            }
-        )
+        entry = {
+            "dataset": row["dataset"],
+            "tier": spec.tier if spec else None,
+            "tier_label": TIER_LABELS.get(spec.tier) if spec else None,
+            "date_col": row["date_col"],
+            "history_mode": row["history_mode"],
+            "history_horizon_days": row["history_horizon_days"],
+            "pit": row["pit"],
+            "coverage_start": _scalar(row["coverage_start"]),
+            "coverage_end": _scalar(row["coverage_end"]),
+            "watermark": _scalar(row["watermark"]),
+            "has_data": row["has_data"],
+        }
+        if row["state_error"]:
+            # The watermark above is unknown, not absent.
+            entry["state_error"] = row["state_error"]
+        rows.append(entry)
 
     populated = [r for r in rows if r["has_data"]]
     contract = list(_CONTRACT)
@@ -534,8 +552,10 @@ def query_dataset(
     if dataset in BAR_DATASETS:
         raise ToolError(f"{dataset} is a bar dataset; use query_bars so adjustment is applied")
 
+    symbol_list = _symbols(symbols)
+    _refuse_oversized_read(config, dataset, start=start, end=end, symbols=symbol_list)
     try:
-        df = _read(config, dataset, start=start, end=end, symbols=_symbols(symbols))
+        df = _read(config, dataset, start=start, end=end, symbols=symbol_list)
     except LakeEmpty:
         if live.enabled(config):
             _live_only(
@@ -559,6 +579,60 @@ def query_dataset(
             "reach back before collection started."
         )
     return payload
+
+
+#: The shared read budget (``query/read_budget.py``), kept here so a test can
+#: shrink it for this tool alone.
+QUERY_SCAN_BUDGET_ROWS = SCAN_BUDGET_ROWS
+_SYMBOL_SCAN_EXEMPT = SYMBOL_SCAN_EXEMPT
+
+
+def _parse_window_date(value: str | None) -> date | None:
+    if value is None or value == "":
+        return None
+    return date.fromisoformat(str(value))
+
+
+def _refuse_oversized_read(
+    config: Config,
+    dataset: str,
+    *,
+    start: str | None,
+    end: str | None,
+    symbols: list[str] | None,
+) -> None:
+    """Refuse, before reading, a selection too large to hold for one page.
+
+    The refusal names the dataset's coverage and the newest window that fits,
+    so the agent's next call can succeed instead of guessing.
+    """
+    try:
+        start_d, end_d = _parse_window_date(start), _parse_window_date(end)
+    except ValueError:
+        return  # load() reports the bad date in its own words
+    over = oversized_read(
+        config, dataset, start=start_d, end=end_d, symbols=symbols, budget=QUERY_SCAN_BUDGET_ROWS
+    )
+    if over is None:
+        return
+    size = f"{over.selected_rows:,} rows"
+    budget = f"{over.budget_rows:,} rows"
+    hint = ""
+    if over.covers:
+        covers = f"{over.covers[0]}..{over.covers[1]}"
+        if over.newest_over:
+            hint = (
+                f" It covers {covers}, and even its newest period ({over.newest_over}) "
+                "is over the budget."
+            )
+        elif over.fits:
+            hint = f" It covers {covers}; start={over.fits[0]} end={over.fits[1]} fits."
+    raise ToolError(
+        f"{dataset} would read {size} for this call (budget {budget}), and "
+        "every row is held in memory before the page is cut." + hint + " Narrow it with "
+        f"start/end, pass up to {_SYMBOL_SCAN_EXEMPT} symbols, or use run_sql, which "
+        "pages inside DuckDB."
+    )
 
 
 def _history_mode(dataset: str) -> str:
@@ -609,17 +683,19 @@ def _configure_sql_connection(con: Any, config: Config) -> None:
 
     ``read_only=True`` protects the DuckDB catalog, not the host filesystem:
     DuckDB SELECT table functions can still read local files or fetch remote
-    resources.  The views created by :func:`views_connection` only need the
-    curated and derived roots, so make those the sole allowed directories and
-    disable all other external access before locking the settings. A dataset
-    with a published generation reads from ``meta/revisions/data`` instead, so
-    that directory is allowed too — and nothing else under ``meta``.
+    resources.  The views created by :func:`views_connection` read only the
+    directories :func:`view_read_roots` names — committed generations under
+    ``meta/revisions/data``, plus the logical root of a dataset that has no
+    pointer yet — so make those the sole allowed directories and disable all
+    other external access before locking the settings. Nothing else under
+    ``meta`` is reachable, and neither is the mutable ``curated/`` candidate
+    tree of a dataset that already publishes generations.
     """
-    allowed = [
-        str(config.curated_root.resolve()),
-        str(config.derived_root.resolve()),
-        str((config.meta_root / "revisions" / "data").resolve()),
-    ]
+    from cnequity.query.views import view_read_roots
+
+    # A trailing separator keeps the prefix match from also admitting a
+    # sibling such as ``daily_bars_adj`` beside ``daily_bars``.
+    allowed = [os.path.join(str(path), "") for path in view_read_roots(config)]
     # This must be configured before enable_external_access is disabled.  Use
     # a bound list parameter so paths containing quotes cannot alter SQL.
     con.execute("SET allowed_directories = ?", [allowed])
@@ -657,12 +733,23 @@ def run_sql(config: Config, *, sql: str, limit: int | None = None) -> dict:
     con = views_connection(config)
     try:
         _configure_sql_connection(con, config)
-        df = pl.from_arrow(con.sql(text).to_arrow_table())
+        relation = con.sql(text)
+        # Only the page is materialised. Fetching the whole result and slicing
+        # it afterwards let one `SELECT * FROM minute_bars` claim the entire
+        # DuckDB memory limit and then copy it again into Polars, to return
+        # 200 rows. The count runs as its own aggregate, which DuckDB can
+        # answer with projection pushdown instead of carrying every column.
+        df = pl.from_arrow(relation.limit(limit).to_arrow_table())
+        # DuckDB 2 removed Relation.fetchone(): a relation keeps no result
+        # between calls. limit(1).fetchall() is the replacement and still
+        # works on 1.5, which is what Python 3.10 resolves.
+        counted = relation.aggregate("count(*)").limit(1).fetchall()
+        total = int(counted[0][0])
     except Exception as exc:  # noqa: BLE001 — surfaced as a fixable tool error
         raise ToolError(f"query failed: {exc}") from exc
     finally:
         con.close()
 
-    payload = _frame_payload(df, limit=limit, include_provenance=True)
+    payload = _frame_payload(df, limit=limit, include_provenance=True, total=total)
     payload["sql"] = text
     return payload

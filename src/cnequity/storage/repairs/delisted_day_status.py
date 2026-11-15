@@ -73,7 +73,7 @@ def repair_delisted_day_status(
                 .collect()
             )
             bar_keys = set(
-                zip(bars.get_column("symbol").to_list(), bars.get_column("trade_date").to_list())
+                zip(bars.get_column("symbol").to_list(), bars.get_column("trade_date").to_list(), strict=False)
             )
 
         status_base = context.roots["trading_status"]
@@ -88,6 +88,7 @@ def repair_delisted_day_status(
                 zip(
                     status.get_column("symbol").to_list(),
                     status.get_column("trade_date").to_list(),
+                    strict=False,
                 )
             )
 

@@ -613,9 +613,12 @@ def test_raw_archive_rejects_same_size_payload_tampering(tmp_path):
         archive.archive("financial_statement_items", {"value": 1}, source="eastmoney")
 
 
-def test_prune_keeps_the_pointer_and_the_newest_generations(tmp_path):
-    """Marking protects recent/current generations and preserves all bytes."""
-    from cnequity.storage.revisions import prune_revision_generations
+def test_retention_keeps_the_pointer_and_the_newest_generations(tmp_path):
+    """The preview deletes nothing; retention deletes exactly what it previewed."""
+    from cnequity.storage.revisions import (
+        preview_revision_retention,
+        retain_revision_generations,
+    )
 
     cfg = Config(data_root=tmp_path / "data")
     path = cfg.curated_root / "daily_bars/trade_date=2026-01-01/part.parquet"
@@ -638,28 +641,15 @@ def test_prune_keeps_the_pointer_and_the_newest_generations(tmp_path):
     receipts_before = {p.name for p in receipts.glob("*.json")}
     current_before = store.current_root("daily_bars")
 
-    dry = prune_revision_generations(cfg.meta_root, keep=2, dry_run=True)
-    assert dry, "there is something to prune"
-    assert {p.name for p in generations.iterdir()} == before, "dry run must not delete"
+    preview = preview_revision_retention(cfg.meta_root, keep=2)
+    planned = {rid for item in preview for rid in item.candidate_revision_ids}
+    assert planned, "there is something to delete"
+    assert {p.name for p in generations.iterdir()} == before, "a preview must not delete"
 
-    from cnequity.storage.lifecycle import LifecycleStore, digest
+    removed = retain_revision_generations(cfg.meta_root, keep=2)
 
-    lifecycle = LifecycleStore(cfg.meta_root)
-    lifecycle.import_manifest(
-        {
-            "schema_version": 1,
-            "meta_root": str(cfg.meta_root.resolve()),
-            "holds": {},
-            "reference_roots": [],
-            "reference_fingerprint": digest([]),
-        }
-    )
-    marked = prune_revision_generations(cfg.meta_root, keep=2)
-
-    after = {p.name for p in generations.iterdir()}
-    assert after == before, "marking preserves all generation bytes"
-    assert sum(len(r.marked_revision_ids) for r in marked) == len(before) - 3
-    assert all(r.freed_bytes == 0 and not r.removed_revision_ids for r in marked)
+    assert {rid for item in removed for rid in item.removed_revision_ids} == planned
+    assert {p.name for p in generations.iterdir()} == before - planned
     # The generation every reader resolves to survived, and still reads.
     assert current_before is not None and current_before.is_dir()
     assert store.current_root("daily_bars") == current_before
@@ -668,15 +658,15 @@ def test_prune_keeps_the_pointer_and_the_newest_generations(tmp_path):
     assert {p.name for p in receipts.glob("*.json")} == receipts_before
 
 
-def test_prune_keeps_what_the_pointer_resolves_to_even_at_keep_one(tmp_path):
+def test_retention_keeps_what_the_pointer_resolves_to_even_at_keep_one(tmp_path):
     """`keep=1` is the most aggressive setting and must still leave a readable lake."""
-    from cnequity.storage.revisions import prune_revision_generations
+    from cnequity.storage.revisions import retain_revision_generations
 
     cfg, store, _path = _revision_lake(tmp_path, 10.0)
     generations = cfg.meta_root / "revisions" / "data" / "daily_bars"
     current = store.current_root("daily_bars")
 
-    prune_revision_generations(cfg.meta_root, keep=1)
+    retain_revision_generations(cfg.meta_root, keep=1)
 
     assert current is not None and current.is_dir()
     assert store.current_root("daily_bars") == current
@@ -791,3 +781,109 @@ def test_layout_violations_flags_root_files_beside_partitions_and_foreign_keys()
     # A root-only legacy layout or a legacy granularity is left to the audit.
     assert layout_violations("daily_bars", [Path("merged.parquet")]) == []
     assert layout_violations("instruments", [Path("part-merged.parquet")]) == []
+
+
+def test_a_change_made_only_of_removed_partitions_publishes(tmp_path):
+    """`commit` read "no changed files" as "unchanged", so a repair that only
+    deleted partitions had to rewrite an untouched one to get published."""
+    cfg, store, first = _revision_lake(tmp_path, 10.0)
+    second = cfg.curated_root / "daily_bars/trade_date=2026-01-02/part.parquet"
+    _bars(second, date(2026, 1, 2), 11.0)
+    store.commit(
+        "daily_bars",
+        run_id="r-2",
+        changed_files=[second],
+        schema_version=1,
+        contract_fingerprint="contract",
+    )
+    kept = store.current_root("daily_bars") / "trade_date=2026-01-01/part.parquet"
+    kept_bytes = kept.read_bytes()
+
+    shutil.rmtree(second.parent)
+    receipt = store.commit(
+        "daily_bars",
+        run_id="r-3",
+        changed_files=[],
+        removed_partitions=["trade_date=2026-01-02"],
+        schema_version=1,
+        contract_fingerprint="contract",
+    )
+
+    assert receipt is not None
+    assert receipt.changed_partitions == ("daily_bars/trade_date=2026-01-02",)
+    assert receipt.metadata["removed_partitions"] == ["daily_bars/trade_date=2026-01-02"]
+    current = store.current_root("daily_bars")
+    assert not (current / "trade_date=2026-01-02").exists()
+    assert (current / "trade_date=2026-01-01/part.parquet").read_bytes() == kept_bytes
+    assert load("daily_bars", config=cfg)["close"].to_list() == [10.0]
+    # Nothing declared and nothing changed is still "unchanged".
+    assert (
+        store.commit(
+            "daily_bars",
+            run_id="r-4",
+            changed_files=[],
+            schema_version=1,
+            contract_fingerprint="contract",
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("name", ["trade_date=2026-01-01", "trade_date=1999-01-01", "../x"])
+def test_a_removal_must_be_real(tmp_path, name):
+    from cnequity.storage.revisions import RevisionConsistencyError
+
+    _cfg, store, _path = _revision_lake(tmp_path, 10.0)
+    with pytest.raises(RevisionConsistencyError):
+        store.commit(
+            "daily_bars",
+            run_id="r-x",
+            changed_files=[],
+            removed_partitions=[name],
+            schema_version=1,
+            contract_fingerprint="contract",
+        )
+
+
+def test_the_sweep_clears_what_an_interrupted_commit_leaves(tmp_path):
+    """The commit's failure path said these were collected "by `gc`"; there
+    was no such command, so nothing ever collected them."""
+    cfg, store, first = _revision_lake(tmp_path, 10.0)
+    pointer = store.pointer_path("daily_bars")
+    published = pointer.read_bytes()
+    _bars(first, date(2026, 1, 1), 12.0)
+    failed = store.commit(
+        "daily_bars",
+        run_id="r-failed",
+        changed_files=[first],
+        schema_version=1,
+        contract_fingerprint="contract",
+    )
+    # As if the process died after the receipt and generation, before the
+    # pointer moved: the state cache already says revision 2.
+    pointer.write_bytes(published)
+    data = cfg.meta_root / "revisions/data/daily_bars"
+    temporary = data / ".deadbeef-tmp"
+    temporary.mkdir()
+    (temporary / "part.parquet").write_bytes(b"half")
+    stray = data / "0123456789abcdef0123456789abcdef"
+    stray.mkdir()
+
+    preview = store.sweep()
+    assert preview["applied"] is False
+    assert [Path(p).name for p in preview["temporary"]] == [".deadbeef-tmp"]
+    assert [Path(p).name for p in preview["unpublished"]] == [failed.revision_id]
+    assert [Path(p).name for p in preview["unreceipted"]] == [stray.name]
+    assert preview["state_synced"] == ["daily_bars"]
+    assert temporary.exists() and (data / failed.revision_id).exists()
+
+    store.sweep(apply=True)
+
+    assert not temporary.exists()
+    assert not (data / failed.revision_id).exists()
+    assert stray.exists(), "a generation without a receipt is only reported"
+    receipts = sorted(p.name for p in (cfg.meta_root / "revisions/daily_bars").glob("0*.json"))
+    assert any(failed.revision_id in name for name in receipts), "the receipt records the failure"
+    assert store.state.get_payload("daily_bars")["revision"] == 1
+    assert load("daily_bars", config=cfg)["close"].to_list() == [10.0]
+    assert store.sweep(apply=True)["unpublished"] == []

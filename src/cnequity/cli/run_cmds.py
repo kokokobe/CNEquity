@@ -2,14 +2,13 @@
 `run events`, `run retry`.
 
 A bare `run daily` composes one day's schedule groups and then the event
-stream, because the shell pipelines that used to be the only way to run them
-all are not installed by the package. Everything around a day — health check, source probe, metadata backup,
-the late stale-only pass — still lives in `scripts/scheduler/daily_pipeline.sh`.
+stream. Everything around a day — health check, source probe, metadata backup,
+the late stale-only pass — is `run maintain` and the packaged timer
+(`cne schedule install`).
 """
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 from datetime import date
@@ -25,14 +24,15 @@ from cnequity.cli._shared import (
     attach_log_file,
     attach_revision_retention,
     config_option,
+    emit_json,
     parse_date_option,
 )
-from cnequity.cli.quality_cmds import _last_trading_day
 from cnequity.config import WaveConfig
 from cnequity.domain.market_time import is_session_final, shanghai_today
 from cnequity.i18n import N_, _
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.run_lock import RunLockError
+from cnequity.query.calendar import last_trading_day
 
 
 def _stale_priority(spec, row: dict, anchor: date) -> tuple[int, int, int, str]:
@@ -84,8 +84,9 @@ def stale_fetch_plan(cfg, anchor: date, *, groups: set[str] | None = None) -> li
     registered step are excluded because there is nothing to run.
     """
     # Steps are registered by the module-level `import cnequity.steps`.
-    from cnequity.domain.datasets import DATASETS, history_mode_for, is_dataset_enabled, is_stale
+    from cnequity.domain.datasets import DATASETS, history_mode_for, is_dataset_enabled
     from cnequity.orchestrator.registry import STEP_REGISTRY
+    from cnequity.quality.freshness import is_stale
     from cnequity.query.reader import list_datasets
 
     def has_failed_attempt(dataset: str) -> bool:
@@ -301,13 +302,10 @@ def _run_all_groups(
 ):
     """Run every schedule group in config order, one at a time.
 
-    A day's ingestion is six groups, and until now the only thing that ran all
-    six was `scripts/scheduler/daily_pipeline.sh` — which is not installed by the PyPI
-    package. So the documented answer for anyone who had only `pip install`
-    was six cron lines, and the single command they reached for instead
-    (`cne run daily`) silently covered a third of the lake.
+    A day's ingestion is several groups; a single command has to cover all of
+    them or it silently covers part of the lake.
 
-    One group failing does not stop the rest, exactly as the script does it:
+    One group failing does not stop the rest:
     the point is to get as much of the day as the sources will give. The exit
     code is the worst of them.
 
@@ -329,7 +327,7 @@ def _run_all_groups(
     from cnequity.orchestrator.cadence import due_steps
 
     session = _settled_session(cfg, td)
-    schedule_date = session or _last_trading_day(cfg, shanghai_today())
+    schedule_date = session or last_trading_day(cfg, shanghai_today(), include_staging=True)
     selected = (
         cfg.schedule_groups.items()
         if only is None
@@ -342,7 +340,7 @@ def _run_all_groups(
                 _("These schedule groups are not in the config: ") + _(", ").join(missing), err=True
             )
         if not selected:
-            click.echo(json.dumps({"groups": [], "repairs": repairs}, indent=2))
+            emit_json({"groups": [], "repairs": repairs}, indent=2)
             return
     for name, group in selected:
         if not _group_is_runnable(cfg, group):
@@ -441,7 +439,7 @@ def _run_all_groups(
         if exit_code == 1 or worst == 0:
             worst = exit_code
     attach_revision_retention(cfg, payload)
-    click.echo(json.dumps(payload, indent=2, default=str))
+    emit_json(payload, indent=2, default=str)
     if worst:
         raise SystemExit(worst)
 
@@ -463,7 +461,7 @@ def _settled_session(cfg, td: date | None) -> date | None:
     today = shanghai_today()
     if is_session_final(today) or not is_trading_day(cfg, today):
         return None
-    settled = _last_trading_day(cfg, today)
+    settled = last_trading_day(cfg, today, include_staging=True)
     click.echo(
         _(
             "Today's session ({today}) is not final until 15:05 Beijing time; the schedule groups update through {settled}."
@@ -491,7 +489,7 @@ def _run_stale_only(
     no later run could have recovered them. Per-host retries already exist and
     were exhausted; what was missing was a second window.
     """
-    anchor = _last_trading_day(cfg, trade_date or shanghai_today())
+    anchor = last_trading_day(cfg, trade_date or shanghai_today(), include_staging=True)
     if groups is not None and repair_gaps:
         raise click.ClickException(
             _("With --groups set, the lake-wide --repair-gaps cannot be used")
@@ -511,11 +509,9 @@ def _run_stale_only(
     steps = [item["dataset"] for item in plan]
     if not plan:
         click.echo(_("No datasets lag as of {value}").format(value=anchor.isoformat()))
-        click.echo(
-            json.dumps(
-                {"anchor": anchor.isoformat(), "repairs": repairs, "status": "nothing_stale"},
-                indent=2,
-            )
+        emit_json(
+            {"anchor": anchor.isoformat(), "repairs": repairs, "status": "nothing_stale"},
+            indent=2,
         )
         return
     click.echo(
@@ -573,7 +569,7 @@ def _run_stale_only(
         "backfill_applied": effective_backfill,
     }
     attach_revision_retention(cfg, payload)
-    click.echo(json.dumps(payload, indent=2))
+    emit_json(payload, indent=2)
     exit_code = _run_status_exit_code(result["status"])
     if exit_code:
         raise SystemExit(exit_code)
@@ -799,7 +795,9 @@ def run_daily(
         return
     repairs = []
     if repair_gaps:
-        repairs = _auto_repair_gaps(cfg, _last_trading_day(cfg, td or shanghai_today()))
+        repairs = _auto_repair_gaps(
+            cfg, last_trading_day(cfg, td or shanghai_today(), include_staging=True)
+        )
     if all_groups:
         _run_all_groups(cfg, engine, td, backfill=backfill, repairs=repairs)
         return
@@ -818,7 +816,7 @@ def run_daily(
                 ),
                 err=True,
             )
-            click.echo(json.dumps({"groups": [], "repairs": repairs}, indent=2))
+            emit_json({"groups": [], "repairs": repairs}, indent=2)
             return
         _run_all_groups(
             cfg,
@@ -864,18 +862,18 @@ def run_daily(
 
             steps = group.steps
             if not backfill:
-                steps = due_steps(group, session or _last_trading_day(cfg, shanghai_today()))
+                steps = due_steps(
+                    group, session or last_trading_day(cfg, shanghai_today(), include_staging=True)
+                )
             if not steps:
-                click.echo(
-                    json.dumps(
-                        {
-                            "run_id": None,
-                            "status": "skipped_not_scheduled",
-                            "group": group_name,
-                            "cadence": group.cadence,
-                        },
-                        indent=2,
-                    )
+                emit_json(
+                    {
+                        "run_id": None,
+                        "status": "skipped_not_scheduled",
+                        "group": group_name,
+                        "cadence": group.cadence,
+                    },
+                    indent=2,
                 )
                 return
             result = engine.run_job(
@@ -935,7 +933,7 @@ def run_daily(
         raise click.ClickException(str(exc)) from exc
     result = {**result, "repairs": repairs}
     attach_revision_retention(cfg, result)
-    click.echo(json.dumps(result, indent=2, default=str))
+    emit_json(result, indent=2, default=str)
     # Exit non-zero on failure so schedulers (launchd/cron) and the daily
     # pipeline can detect it; a non-trading-day skip is a success (exit 0).
     exit_code = _run_status_exit_code(result["status"])
@@ -994,7 +992,7 @@ def run_events(config_path: str, group_name: str | None, trade_date_str: str | N
         result = _run_events_job(cfg, engine, td, group_name)
     except RunLockError as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(json.dumps(result, indent=2, default=str))
+    emit_json(result, indent=2, default=str)
     exit_code = _run_status_exit_code(result["status"])
     if exit_code:
         raise SystemExit(exit_code)
@@ -1042,7 +1040,7 @@ def _retry_single_run(engine: JobEngine, run_id: str) -> dict:
             result = engine.run_job("retry", retry_failed_only=True, run_id=run_id)
     except RunLockError as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(json.dumps(result, indent=2, default=str))
+    emit_json(result, indent=2, default=str)
     return result
 
 

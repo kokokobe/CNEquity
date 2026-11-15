@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sys
 from contextlib import nullcontext, redirect_stdout
 from datetime import date, datetime, timezone
@@ -14,6 +15,7 @@ from uuid import uuid4
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.derive.adj_factors import INPUTS as ADJ_FACTOR_INPUTS
 from cnequity.derive.factor_arbitration import (
     _baostock_factors,
     _cached_batches,
@@ -23,12 +25,12 @@ from cnequity.derive.factor_arbitration import (
 )
 from cnequity.derive.fund_factors import apply_fund_share_factors
 from cnequity.derive.stock_factors import apply_stock_event_factors
+from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.contracts import contract_fingerprint, dataset_contract
 from cnequity.domain.schemas import with_provenance
 from cnequity.file_lock import lake_mutation_lock
 from cnequity.quality.cross_checks import factor_action_contradictions
 from cnequity.quality.publication import check_repair_publication
-from cnequity.query.canonical import dedupe_by_primary_key
 from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 from cnequity.storage.atomic import write_json_atomic
 from cnequity.storage.instrument_catalog import load_curated_instruments
@@ -36,13 +38,9 @@ from cnequity.storage.parquet import StagingWriter, compact_dataset
 from cnequity.storage.read_context import ReadContext
 from cnequity.storage.revisions import RevisionStore, sha256_file
 
-DEPENDENCIES = (
-    "daily_bars",
-    "instruments",
-    "corporate_actions",
-    "adj_factors",
-    "share_structure",
-)
+DEPENDENCIES = (*ADJ_FACTOR_INPUTS, "adj_factors")
+logger = logging.getLogger(__name__)
+
 KEYS = ["symbol", "trade_date", "adjust_type"]
 ALGORITHM = "factor-repair-v1"
 
@@ -503,3 +501,56 @@ def repair_adj_factors(
                 indent=2,
             )
         return report
+
+
+_SETTLE_SAMPLE = 20
+
+
+def settle_recent_unstepped_factors(
+    config: Config,
+    trade_date: date,
+    *,
+    fetch=None,
+) -> list[str]:
+    """Switch recent unstepped stocks onto Baostock when the proof allows it.
+
+    Called from the daily factor derive, before the audit gate. It lives
+    with the repair it runs: ``derive.factor_arbitration`` only arbitrates,
+    and a derive that published through a repair was a cycle between them. A vendor
+    failure is logged and leaves the series on Sina: arbitration is how a
+    proven miss gets repaired, and it must not fail a day on its own.
+    Symbols Baostock's factor table does not cover are left untouched.
+    """
+    if fetch is None and not config.sources.get("baostock", False):
+        return []
+    try:
+        from cnequity.quality.cross_checks import recent_unstepped_actions
+
+        silent = recent_unstepped_actions(config, trade_date)
+        if silent.is_empty():
+            return []
+        names = sorted(
+            {
+                symbol
+                for symbol in silent.get_column("symbol").to_list()
+                if baostock_factor_symbol(symbol)
+            }
+        )
+        if not names:
+            return []
+        report = repair_adj_factors(
+            config, symbols=names[:100], refresh_sources=True, apply=True, fetch=fetch
+        )
+        switched = report.get("changed_symbols", []) if report.get("applied") else []
+    except Exception:
+        logger.warning(
+            "factor arbitration: could not settle recent unstepped factors", exc_info=True
+        )
+        return []
+    if switched:
+        logger.info(
+            "factor repair: corrected %d recent unstepped symbol(s): %s",
+            len(switched),
+            ", ".join(switched[:_SETTLE_SAMPLE]),
+        )
+    return switched

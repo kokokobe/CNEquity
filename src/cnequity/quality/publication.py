@@ -18,32 +18,16 @@ import polars as pl
 from cnequity.config import Config
 from cnequity.domain.datasets import DATASETS
 from cnequity.quality.factor_policy import advisory_factor_findings, factor_advisory
+from cnequity.quality.gate import contradictions
+from cnequity.sqlite_readonly import connect_readonly
 from cnequity.storage.atomic import write_json_atomic
+from cnequity.storage.locator import layer_root, logical_root
 from cnequity.storage.read_context import read_root
 
-# These checks describe absent observations, rather than contradictions in
-# the candidate's facts. They remain audit findings and explicit quality
-# gates may reject them; they do not invalidate independent publishable rows.
-_COVERAGE_CHECKS = frozenset(
-    {
-        "exists",
-        "non_empty",
-        "source_scope_incomplete",
-        "daily_bars_calendar_missing_day",
-        "valuation_bars_no_shared_date",
-        "valuation_bars_low_coverage",
-        "adj_factor_source_unavailable",
-        "adj_factor_coverage",
-        "close_crosscheck_unavailable",
-        "untraded_instruments",
-        "industry_index_missing_groups",
-    }
-)
-
-
-def coverage_only(finding: dict) -> bool:
-    """Absent observations do not invalidate independently validated facts."""
-    return finding.get("check") in _COVERAGE_CHECKS
+# Coverage gaps (absent observations) remain audit findings and explicit
+# quality gates may reject them; they do not invalidate independent
+# publishable rows, so publication counts contradictions only (see
+# ``cnequity.quality.gate``).
 
 
 def _link_read_only(source: str, target: str) -> str:
@@ -66,11 +50,7 @@ def _errors(
         config, _collect_lake_findings(config, day, full=True, offline=True, scope=scope)
     )
     findings.extend(run_source_diffs(config, "publication-view", day))
-    return [
-        item
-        for item in findings
-        if item.get("severity") == "error" and not coverage_only(item) and not factor_advisory(item)
-    ]
+    return contradictions(findings)
 
 
 def _factor_action_errors(config: Config, symbols: frozenset[str]) -> list[dict]:
@@ -122,12 +102,29 @@ def _halt_dated_removals(view: Config, before: pl.DataFrame, after: pl.DataFrame
     if removed.is_empty():
         return []
     bars_root = view.curated_root / "daily_bars"
-    market_open = removed.filter(
-        pl.col("ex_date").map_elements(
-            lambda day: (bars_root / f"trade_date={day.isoformat()}").is_dir(),
-            return_dtype=pl.Boolean,
+    from cnequity.query.parquet_scan import dataset_has_parquet
+
+    if not dataset_has_parquet(bars_root):
+        # No bars, no evidence the market was open on any of these days.
+        return []
+    # "The market was open" means some security has a bar that day. Ask the
+    # rows, not the layout: a day directory only answered it while daily_bars
+    # was day-partitioned, and a month partition would have read every
+    # ex-date as a closed market and waved every removal through.
+    ex_dates = removed.get_column("ex_date").unique()
+    open_days = (
+        scan_parquet_root(
+            bars_root,
+            partition_col="trade_date",
+            start=ex_dates.min(),
+            end=ex_dates.max(),
         )
+        .filter(pl.col("trade_date").is_in(ex_dates.implode()))
+        .select(pl.col("trade_date").alias("ex_date"))
+        .unique()
+        .collect()
     )
+    market_open = removed.join(open_days, on="ex_date", how="semi")
     if market_open.is_empty():
         return []
     traded = (
@@ -348,9 +345,7 @@ def evaluate_publication(
             for name, spec in DATASETS.items():
                 source = read_root(config, name)
                 if source.is_dir():
-                    target = (
-                        view.derived_root if spec.layer == "derived" else view.curated_root
-                    ) / name
+                    target = logical_root(view, spec)
                     shutil.copytree(source, target, copy_function=_link_read_only)
             # Isolate every metadata write performed by audit helpers. No
             # pointers are copied: they would resolve back to published data.
@@ -370,9 +365,7 @@ def evaluate_publication(
                 # SQLite's context manager ends transactions but does not close
                 # connections. Windows needs both handles closed before cleanup.
                 with (
-                    closing(
-                        sqlite3.connect(f"{config.manifest_path.as_uri()}?mode=ro", uri=True)
-                    ) as original,
+                    closing(connect_readonly(config.manifest_path)) as original,
                     closing(sqlite3.connect(view.manifest_path)) as copied,
                 ):
                     original.backup(copied)
@@ -381,9 +374,7 @@ def evaluate_publication(
             guard_actions = "corporate_actions" in candidates and bool(repair_symbols)
             actions_before = _repair_actions(view, repair_symbols) if guard_actions else None
             for name, source in candidates.items():
-                layer = (
-                    view.derived_root if DATASETS[name].layer == "derived" else view.curated_root
-                )
+                layer = layer_root(view, name)
                 target = layer / name
                 if target.exists():
                     shutil.rmtree(target)
@@ -475,7 +466,7 @@ def check_repair_publication(
     """Require a clean candidate comparison before an offline repair commits."""
     from cnequity.storage.revisions import RevisionStore
 
-    layer = config.derived_root if DATASETS[dataset].layer == "derived" else config.curated_root
+    layer = layer_root(config, dataset)
     candidate = layer / dataset
     report = evaluate_publication(
         replace(config, publication_gate="block"),

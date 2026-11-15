@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sys
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date
 
 import click
@@ -20,6 +21,7 @@ from cnequity.cli._shared import (
     _run_status_exit_code,
     attach_log_file,
     config_option,
+    emit_json,
     parse_date_option,
 )
 from cnequity.derive.adj_factors import compute_adj_factors
@@ -29,7 +31,7 @@ from cnequity.i18n import N_, _
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.query.parquet_scan import scan_parquet_files
-from cnequity.storage.revisions import prune_revision_generations, retain_revision_generations
+from cnequity.storage.revisions import preview_revision_retention, retain_revision_generations
 from cnequity.storage.source_snapshots import (
     DEFAULT_SNAPSHOT_RETENTION_DAYS,
     clean_source_snapshots,
@@ -37,7 +39,8 @@ from cnequity.storage.source_snapshots import (
 from cnequity.storage.staging_cleanup import (
     DEFAULT_LOG_RETENTION_DAYS,
     clean_run_logs,
-    clean_staging,
+    clean_stale_lock_files,
+    preview_staging_cleanup,
 )
 
 
@@ -63,12 +66,10 @@ def compact(config_path: str, run_id: str | None):
     engine = JobEngine(cfg)
     if run_id:
         out = engine.run_step("compact", shanghai_today(), run_id)
-        click.echo(
-            json.dumps(
-                {"run_id": run_id, "rows_written": out.get("rows_written", 0), **out},
-                indent=2,
-                default=str,
-            )
+        emit_json(
+            {"run_id": run_id, "rows_written": out.get("rows_written", 0), **out},
+            indent=2,
+            default=str,
         )
         return
 
@@ -86,7 +87,7 @@ def compact(config_path: str, run_id: str | None):
         exit_code = _run_status_exit_code(status)
         if exit_code == 1 or worst == 0:
             worst = exit_code
-    click.echo(json.dumps({"runs": results}, indent=2, default=str))
+    emit_json({"runs": results}, indent=2, default=str)
     if worst:
         raise SystemExit(worst)
 
@@ -402,7 +403,7 @@ def derive(
                 ),
                 err=True,
             )
-            click.echo(json.dumps(outcome, indent=2, default=str, ensure_ascii=False))
+            emit_json(outcome, indent=2, default=str, ensure_ascii=False)
     elif name == "adj_factor_source":
         from cnequity.derive.factor_arbitration import arbitrate_factor_sources
         from cnequity.storage.repairs.adj_factors import repair_adj_factors
@@ -416,14 +417,14 @@ def derive(
         else:
             report["applied"] = False
         report.pop("switch_detail", None)
-        click.echo(json.dumps(report, indent=2, default=str, ensure_ascii=False))
+        emit_json(report, indent=2, default=str, ensure_ascii=False)
     elif name == "industry_index":
         from cnequity.derive.industry_index import derive_industry_index
 
         with _published_derive(cfg, name) as outcome:
             summary = derive_industry_index(cfg, start=start, end=end, full=full)
             outcome["rows_written"] = summary.get("rows", 0)
-        click.echo(json.dumps(summary, indent=2, default=str))
+        emit_json(summary, indent=2, default=str)
     elif name == "futures_continuous":
         if start or end:
             raise click.ClickException(
@@ -436,14 +437,14 @@ def derive(
         with _published_derive(cfg, name) as outcome:
             summary = derive_futures_continuous(cfg)
             outcome["rows_written"] = summary.get("rows", 0)
-        click.echo(json.dumps(summary, indent=2, default=str))
+        emit_json(summary, indent=2, default=str)
     elif name == "option_greeks":
         from cnequity.derive.option_greeks import derive_option_greeks
 
         with _published_derive(cfg, name) as outcome:
             summary = derive_option_greeks(cfg, start=start, end=end, full=full)
             outcome["rows_written"] = summary.get("rows", 0)
-        click.echo(json.dumps(summary, indent=2, default=str))
+        emit_json(summary, indent=2, default=str)
     elif name in RESAMPLED_MINUTE_DATASETS:
         from cnequity.derive.minute_resample import derive_minute_resample
 
@@ -458,10 +459,10 @@ def derive(
                 for key in ("skipped_incomplete_1m", "skipped_incomplete_5m", "skipped_invalid")
             ):
                 outcome["status"] = "degraded"
-        click.echo(json.dumps(summary, indent=2, default=str, ensure_ascii=False))
+        emit_json(summary, indent=2, default=str, ensure_ascii=False)
     elif name == "trading_status":
         summary = _derive_trading_status(cfg, start=start, end=end)
-        click.echo(json.dumps(summary, indent=2, default=str))
+        emit_json(summary, indent=2, default=str)
         exit_code = _run_status_exit_code(str(summary.get("status", "failed")))
         if exit_code:
             raise SystemExit(exit_code)
@@ -472,7 +473,7 @@ def derive(
             summary = derive_sector_routing(cfg)
         except RuntimeError as exc:  # missing input or source: the message says what to do
             raise click.ClickException(str(exc)) from exc
-        click.echo(json.dumps(summary, indent=2, default=str))
+        emit_json(summary, indent=2, default=str)
     elif name == "sector_code_map":
         from cnequity.derive.sector_code_map import derive_sector_code_map
 
@@ -480,7 +481,7 @@ def derive(
             summary = derive_sector_code_map(cfg)
         except RuntimeError as exc:  # missing input or source: the message says what to do
             raise click.ClickException(str(exc)) from exc
-        click.echo(json.dumps(summary, indent=2, default=str))
+        emit_json(summary, indent=2, default=str)
     elif name == "industry_taxonomy":
         from cnequity.derive.industry_taxonomy import derive_industry_taxonomy
 
@@ -488,7 +489,7 @@ def derive(
             summary = derive_industry_taxonomy(cfg)
         except RuntimeError as exc:  # missing input: the message says what to do
             raise click.ClickException(str(exc)) from exc
-        click.echo(json.dumps(summary, indent=2, default=str))
+        emit_json(summary, indent=2, default=str)
     elif name == "industry_crosswalk":
         from cnequity.derive.industry_crosswalk import derive_industry_crosswalk
 
@@ -496,7 +497,7 @@ def derive(
             summary = derive_industry_crosswalk(cfg, as_of=end)
         except RuntimeError as exc:  # no same-day evidence yet: the message says what to run
             raise click.ClickException(str(exc)) from exc
-        click.echo(json.dumps(summary, indent=2, default=str, ensure_ascii=False))
+        emit_json(summary, indent=2, default=str, ensure_ascii=False)
     else:
         raise click.ClickException(_("Unknown derive target: {name}").format(name=name))
 
@@ -512,9 +513,7 @@ def derive(
     "--orphan-retention-days",
     default=7,
     show_default=True,
-    help=N_(
-        "Preview orphan staging older than this many days that is not recorded in the manifest."
-    ),
+    help=N_("Preview orphan staging, and offer run lock files, older than this many days."),
 )
 @click.option(
     "--snapshot-retention-days",
@@ -522,7 +521,7 @@ def derive(
     show_default=True,
     help=(
         N_(
-            "Preview meta/source_snapshots run_id directories older than this many days (the latest one per dataset / source is always kept)."
+            "Offer meta/source_snapshots run_id directories older than this many days (the latest one per dataset / source is always kept)."
         )
     ),
 )
@@ -530,7 +529,7 @@ def derive(
     "--force",
     is_flag=True,
     help=N_(
-        "Also include unfinished or uncompacted staging in the preview; deletes no files and does not downgrade batches."
+        "Also list unfinished or uncompacted staging in the preview; it is never offered for deletion."
     ),
 )
 @click.option(
@@ -549,7 +548,7 @@ def derive(
     default=DEFAULT_LOG_RETENTION_DAYS,
     show_default=True,
     type=int,
-    help=N_("Preview `logs/cne-*.log` older than this many days, without deleting; 0 skips."),
+    help=N_("Offer `logs/cne-*.log` older than this many days; 0 skips."),
 )
 @click.option(
     "--reconcile-runs",
@@ -577,15 +576,16 @@ def clean(
     reconcile_runs: bool,
     reconcile_after_seconds: float | None,
 ):
-    """Preview expired data, then ask before deleting historical generations or compacted staging.
+    """Preview expired data, then ask before deleting each kind of it.
 
     \b
     A terminal and a scheduler see the same preview. Only an interactive terminal is asked,
-    and the default answer is no. Historical generations and staging are separate questions.
-    --dry-run never asks. Scheduled runs therefore stay preview-only.
+    and the default answer is no. Historical generations, staging, run logs, source snapshots
+    and stale run locks are separate questions. --dry-run never asks, so scheduled runs stay
+    preview-only.
     Staging that is running, locked, unfinished, uncompacted, orphaned or held is never
-    deleted, even when the answer is yes. Source snapshots and logs are never deleted either.
-    Current versions, holds and generations without a usable receipt are kept.
+    deleted, even when the answer is yes. The newest source snapshot per dataset and source,
+    held items, current versions and generations without a usable receipt are kept.
     Backfill and the daily run never delete staging or the generation currently in use.
 
     """
@@ -595,15 +595,12 @@ def clean(
                 "--dry-run cannot be combined with --reconcile-runs: reconciling changes run state. Drop --reconcile-runs to see the cleanup preview."
             )
         )
-    # The preview executors never delete. A person at a terminal may confirm
-    # afterwards; a scheduler has no terminal and is not asked.
-    preview_only = dry_run
-    dry_run = True
+    # Everything below previews. A person at a terminal may confirm deletion
+    # afterwards, one kind at a time; a scheduler has no terminal and is not asked.
     cfg = _cfg(config_path)
     attach_log_file(cfg, "run-clean")
-    # Preview the candidate inventory; no cleanup executor receives write authority.
     generations = (
-        prune_revision_generations(cfg.meta_root, keep=keep_revision_generations, dry_run=dry_run)
+        preview_revision_retention(cfg.meta_root, keep=keep_revision_generations)
         if keep_revision_generations > 0
         else []
     )
@@ -619,41 +616,42 @@ def clean(
             stale_after_seconds=stale_after,
             locks_root=cfg.meta_root,
         )
-    result = clean_staging(
-        cfg,
-        dry_run=dry_run,
-        orphan_retention_days=orphan_retention_days,
-        force=force,
-    )
+    result = preview_staging_cleanup(cfg, orphan_retention_days=orphan_retention_days, force=force)
     snaps = clean_source_snapshots(
-        cfg.meta_root,
-        retention_days=snapshot_retention_days,
-        dry_run=dry_run,
+        cfg.meta_root, retention_days=snapshot_retention_days, dry_run=True
     )
-    logs = clean_run_logs(cfg.data_root, retention_days=log_retention_days, dry_run=dry_run)
-    generation_candidates = sum(len(item.candidate_revision_ids) for item in generations)
-    staging_run_ids = list(result.removed_run_ids)
-    will_ask = (
-        not preview_only
-        and _stdin_is_tty()
-        and (generation_candidates > 0 or bool(staging_run_ids))
+    logs = clean_run_logs(cfg.data_root, retention_days=log_retention_days, dry_run=True)
+    stale_locks = clean_stale_lock_files(
+        cfg.meta_root, retention_days=orphan_retention_days, dry_run=True
     )
+    selection = _Selection(
+        keep_revision_generations=keep_revision_generations,
+        generations=sum(len(item.candidate_revision_ids) for item in generations),
+        staging_run_ids=list(result.candidate_run_ids),
+        log_retention_days=log_retention_days,
+        logs=len(logs.removed),
+        snapshot_retention_days=snapshot_retention_days,
+        snapshot_run_dirs=len(snaps.removed_run_dirs),
+        lock_retention_days=orphan_retention_days,
+        stale_locks=stale_locks,
+    )
+    will_ask = not dry_run and _stdin_is_tty() and selection.any()
     payload = {
         "dry_run": True,
         "confirmation_required": "interactive" if will_ask else "none",
         "reconciled": reconciled,
         "removed_run_ids": [],
-        "candidate_run_ids": result.removed_run_ids,
+        "candidate_run_ids": result.candidate_run_ids,
         "orphan_run_ids": result.orphan_run_ids,
         "force_removed_run_ids": [],
-        "force_candidate_run_ids": result.force_removed_run_ids,
+        "force_candidate_run_ids": result.force_candidate_run_ids,
         "skipped_run_ids": result.skipped_run_ids,
         "skipped_reasons": result.skipped_reasons,
         "staging_inventory": result.inventory,
         "staging_run_count": len(result.inventory),
         "bytes_freed": 0,
         "logical_bytes_selected": (
-            result.bytes_freed
+            result.bytes_selected
             + snaps.bytes_freed
             + logs.bytes_freed
             + sum(item.logical_bytes_selected for item in generations)
@@ -672,6 +670,7 @@ def clean(
             "bytes_freed": 0,
             "logical_bytes_selected": logs.bytes_freed,
         },
+        "stale_run_locks": {"removed": 0, "candidates": stale_locks},
         "revision_generations": [
             {
                 "dataset": item.dataset,
@@ -679,21 +678,38 @@ def clean(
                 "kept": len(item.kept_revision_ids),
                 "bytes_freed": item.freed_bytes,
                 "candidates": len(item.candidate_revision_ids),
-                "marked": len(item.marked_revision_ids),
                 "logical_bytes_selected": item.logical_bytes_selected,
             }
             for item in generations
         ],
     }
-    click.echo(json.dumps(payload, indent=2))
-    if not will_ask:
-        return
-    _delete_preview_selection(
-        cfg,
-        keep_revision_generations=keep_revision_generations,
-        generation_candidates=generation_candidates,
-        staging_run_ids=staging_run_ids,
-    )
+    emit_json(payload, indent=2)
+    if will_ask:
+        _delete_preview_selection(cfg, selection)
+
+
+@dataclass(frozen=True)
+class _Selection:
+    """How much of each kind the preview offered, and the retention it used."""
+
+    keep_revision_generations: int
+    generations: int
+    staging_run_ids: list[str]
+    log_retention_days: int
+    logs: int
+    snapshot_retention_days: int
+    snapshot_run_dirs: int
+    lock_retention_days: int
+    stale_locks: int
+
+    def any(self) -> bool:
+        return bool(
+            self.generations
+            or self.staging_run_ids
+            or self.logs
+            or self.snapshot_run_dirs
+            or self.stale_locks
+        )
 
 
 def _stdin_is_tty() -> bool:
@@ -728,25 +744,20 @@ def _staging_in_use_reason(cfg, run_id: str, holds: set[str]) -> str | None:
     return None
 
 
-def _delete_preview_selection(
-    cfg,
-    *,
-    keep_revision_generations: int,
-    generation_candidates: int,
-    staging_run_ids: list[str],
-) -> None:
-    """Ask separately, then delete only what the person accepted.
+def _delete_preview_selection(cfg, selection: _Selection) -> None:
+    """Ask once per kind, then delete only what the person accepted.
 
-    The preview is already on stdout. Questions go to stderr. Staging that is
-    still in use is left even when the staging answer is yes. Declining either
-    question deletes nothing from that group.
+    The preview is already on stdout. Questions go to stderr and default to no;
+    declining one deletes nothing of that kind. Each deletion re-applies the
+    same rule as its preview, so anything that became in use or held since is
+    still left alone. Staging that is in use stays even when the answer is yes.
     """
     from cnequity.storage.lifecycle.resources import resource_holds
 
     deleted: dict = {}
     with resource_holds(cfg.meta_root, dry_run=True) as holds:
         idle = []
-        for run_id in staging_run_ids:
+        for run_id in selection.staging_run_ids:
             reason = _staging_in_use_reason(cfg, run_id, holds)
             if reason is None:
                 idle.append(run_id)
@@ -757,16 +768,18 @@ def _delete_preview_selection(
                 ).format(run_id=run_id, reason=reason),
                 err=True,
             )
-    if generation_candidates and keep_revision_generations > 0:
+    if selection.generations and selection.keep_revision_generations > 0:
         agreed = _confirm(
             _(
                 "Delete {generations} historical generations from this preview? The generation "
                 "currently in use, holds, generations with an unusable receipt, and all staging "
                 "stay."
-            ).format(generations=generation_candidates)
+            ).format(generations=selection.generations)
         )
         if agreed:
-            removed = retain_revision_generations(cfg.meta_root, keep=keep_revision_generations)
+            removed = retain_revision_generations(
+                cfg.meta_root, keep=selection.keep_revision_generations
+            )
             deleted["revision_generations"] = [
                 {
                     "dataset": item.dataset,
@@ -796,8 +809,39 @@ def _delete_preview_selection(
                 "removed_run_ids": idle,
                 "logical_bytes_deleted": journal.get("logical_bytes_deleted", 0),
             }
+    if selection.logs and _confirm(
+        _(
+            "Delete {count} run logs older than {days} days? Held logs and files that are not "
+            "cne-*.log stay."
+        ).format(count=selection.logs, days=selection.log_retention_days)
+    ):
+        logs = clean_run_logs(cfg.data_root, retention_days=selection.log_retention_days)
+        deleted["run_logs"] = {"removed": len(logs.removed), "bytes_freed": logs.bytes_freed}
+    if selection.snapshot_run_dirs and _confirm(
+        _(
+            "Delete {count} source snapshot runs older than {days} days? The newest run per "
+            "dataset and source, and held runs, stay."
+        ).format(count=selection.snapshot_run_dirs, days=selection.snapshot_retention_days)
+    ):
+        snaps = clean_source_snapshots(
+            cfg.meta_root, retention_days=selection.snapshot_retention_days
+        )
+        deleted["source_snapshots"] = {
+            "removed_run_dirs": snaps.removed_run_dirs,
+            "bytes_freed": snaps.bytes_freed,
+        }
+    if selection.stale_locks and _confirm(
+        _("Delete {count} run lock files older than {days} days that no process holds?").format(
+            count=selection.stale_locks, days=selection.lock_retention_days
+        )
+    ):
+        deleted["stale_run_locks"] = {
+            "removed": clean_stale_lock_files(
+                cfg.meta_root, retention_days=selection.lock_retention_days
+            )
+        }
     if deleted:
-        click.echo(json.dumps({"deleted": True, **deleted}, indent=2))
+        emit_json({"deleted": True, **deleted}, indent=2)
 
 
 @cli.group()
@@ -820,7 +864,7 @@ def _stats_rebuild_if_stale(cfg, *, as_json: bool) -> None:
         click.echo(json.dumps({"rebuilt": False, "reason": reason}) if as_json else reason)
         return
     if as_json:
-        click.echo(json.dumps({"rebuilt": True, **result.as_dict()}, indent=2, default=str))
+        emit_json({"rebuilt": True, **result.as_dict()}, indent=2, default=str)
         return
     click.echo(
         _(
@@ -884,7 +928,7 @@ def stats_rebuild(config_path: str, dataset_names: tuple[str, ...], if_stale: bo
         raise click.ClickException(str(exc)) from exc
 
     if as_json:
-        click.echo(json.dumps(result.as_dict(), indent=2, default=str))
+        emit_json(result.as_dict(), indent=2, default=str)
         return
     click.echo(
         _(
@@ -982,7 +1026,7 @@ def stats_show(config_path: str, dataset: str | None, by_source: bool, as_json: 
             )
         entries = _scan_curated_datasets(cfg)
         if as_json:
-            click.echo(json.dumps(entries, indent=2))
+            emit_json(entries, indent=2)
             return
         click.echo(
             _(
@@ -1032,7 +1076,7 @@ def stats_show(config_path: str, dataset: str | None, by_source: bool, as_json: 
         )
     )
     if as_json:
-        click.echo(json.dumps(df.sort(df.columns[:2]).to_dicts(), indent=2, default=str))
+        emit_json(df.sort(df.columns[:2]).to_dicts(), indent=2, default=str)
         return
     with pl.Config(tbl_rows=-1, tbl_cols=-1, fmt_str_lengths=32):
         click.echo(df.sort(df.columns[:2]))

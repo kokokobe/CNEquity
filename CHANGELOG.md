@@ -4,7 +4,175 @@
 
 ## [未发布]
 
+- 合并 upstream v0.24.0：接纳官方的 bars 步骤模块化、原子 backfill 窗口/运行标志（`run_scope`）、实验性湖目录与全部数据质量改进，同时保留 fork 的 QMT-first 路由、BigQMT 桥修复与本地纸面/数据修补能力。
+- 保留 fork 独有修复：`cne repair phantom-bars`、`cne repair delisted-day-status`、北交所 QMT 金额/bar 修复、退市覆盖披露式放行、股改窗口 share_structure 兼容。
 - 新增 `cne repair phantom-bars`：删除沪市/深市日线里量为零、成交额缺失、且没有任何一手来源佐证的伪影行（新浪在停牌起始日复报昨收时偶发产生，如 600095.SH 2025-03-17/18）。删除须同时满足三道门：当日有一手（非 derived）停牌状态行、baostock 无该日 K 线、TDX 无该日 K 线；不满足的行保留并在预览中报告。默认只预览，`--apply` 在湖锁下发布新版本并保留旧版本。
+
+## [0.24.0] — 2026-11-13 · 最低要求升到 Python 3.11 与 DuckDB 2.0，新增实验性的湖目录
+
+- **升级步骤：** 先确认环境是 Python 3.11 或更高，再 `pip install -U cnequity`，然后重启 `cne serve` 和已在运行的 `cne mcp`。数据集的列、主键和分区都没有变，本版没有迁移要跑。`extends = "builtin"` 的配置不用改；完整展开的旧配置运行 `cne config upgrade` 改写改过名的键，并手动把 `name_history` 从 core 组里去掉，否则日更仍会读 Tushare。升级后第一次日更会把 `option_greeks` 和 `minute_bars_15m/30m/60m` 的全部历史重算一遍，之后只重算内容变了的交易日。湖目录（`lake/`）是实验性的：不建它，读写与以前完全一样；`[storage].publish = "catalog"` 对每个数据集单向生效，打开前先做快照，暂不建议用在不能重建的湖上。
+- 发布进湖目录的一次运行现在只产生一个快照，并且这个快照本身就能按文件直接读取：替换某个分区时，持有这些行的数据文件整体换掉，文件里不属于该分区的行原样重写，不再留下删除记录等事后合并。此前一次发布要三个快照（写入、合并删除记录、登记历史），后两步之间中断会丢掉「修订对应哪个快照」的记录，而只存在于湖目录里的修订没有别处可读。修订所在的快照改由 `_revisions` 表中该行自带的快照号给出，与数据同时提交。代价是重抓已有日期时变慢：真实湖克隆上重抓一天分钟线（所在月文件 2,970 万行）4.1 秒，旧写法 1.1 秒，全表内容逐行一致；新增日期的追加不受影响。
+- 新增 `cne storage verify-catalog [--dataset 名称]`：发布进湖目录的每个修订现在随数据记下所改分区的行内容摘要（行数加逐行哈希的异或与求和，与文件布局和行顺序无关），这个命令在修订自己的快照上重算并比对，有不一致时退出 1。此前回执里的 SHA-256 只对应运行暂存的文件，湖目录入库时会重排重写，核对不了实际存储的内容。摘要用 DuckDB 的行哈希，换了 DuckDB 主次版本后记下的摘要报告为 `other_algorithm`，不判为不一致；快照已过期的报告为 `expired`。
+- `cne snapshot create` 复制文件时不再持有湖锁：持锁期间只读取各数据集的状态、指针和回执并列出要复制的文件，放锁后再复制。代目录和原始响应存档写入后不再改动，所以复制到的仍是持锁时看到的内容；复制前后文件的大小或修改时间变了、或文件被清理掉，快照失败并提示重试。此前整个复制过程都持锁，原始存档放在网络盘上时会让日更和事件流等上几个小时。
+- 新增实验性开关 `[storage].publish = "catalog"`：压缩步骤从湖目录取出本次要改的分区，合并后在一个目录事务里替换这些分区，同一次运行的数据集同一快照发布，不再写代目录。真实湖克隆上的同一次运行，两种方式发布的 8 个数据集逐行一致。默认仍为 `"generation"`。开启后湖在 `meta/storage.json` 记下这一点，派生和修复此后也从核对过的工作目录发布进目录。
+- 修复北交所涨跌幅越限检查自 11-05 起失效：`daily_bars` 改按月分区后，检查从分区目录名推算市场交易日，结果总是空，单日日更里每一行都被当成「前一交易日不明」而不判断。现在交易日取自交易日历。
+- 新增 `[sources.eastmoney].proxy_hosts`：只让列出的主机（含子域名）走 `proxy`，其余东财主机直连。可以只把 push2 留在代理上，数据中心、公告等直连可达的主机不再因代理停掉而失败。未设时与以前一样，所有东财主机都走代理。
+- 日更不再读 Tushare：`name_history` 移出默认 core 组，`sector_fund_flow` 在 push2 暂停时也不再改从 Tushare 取当日数据。Tushare 只用于按需补全历史（`cne backfill <数据集>`），令牌过期不会再让日更失败；所有以 Tushare 为主来源的数据集都不计入新鲜度。
+- 新增 `cne storage catalog-retention`：湖目录为每个数据集保留最近的修订（`[storage.retention].keep_generations`，默认 5 个）和被 `cne storage hold` 保护的修订，其余快照过期，不再引用的文件等 24 小时后才删除；`cne run maintain` 每天执行。湖目录保存了创建时的绝对数据路径，搬迁、恢复或复制过的湖会去读原湖的文件，现在总是读湖目录自身目录下的文件。
+- `option_greeks` 与 `minute_bars_15m/30m/60m` 判断哪些交易日要重算时，改为比较当天数据的内容摘要，不再比较分区文件和修改时间；只挪动文件、合并文件不会再触发重算。计算规则改用显式版本号，代码重构不再让全部历史重算。升级后第一次运行会重算一遍全部历史（期权希腊值约 50 分钟），之后只重算内容变了的交易日。
+- MCP `query_dataset` 和控制台行查看器的读取预算从「64 MiB Parquet」改为「400 万行」。内存随读取的行数增长，同样的行在湖目录里占的字节可以少 60%，按字节算会放过实际很大的读取。拒绝信息里的大小也改为行数。
+- `load()` 的行顺序现在完全确定：仍按日期和代码排序，并列的行再按主键其余列排序。此前并列行的先后取决于文件和扫描顺序。
+- 新增实验性的湖目录（`lake/`）：`cne storage sync-catalog --create` 把每个数据集的已发布版本复制进一个带快照的目录库，之后每次发布都会把变动的分区同步进目录，`cne run maintain` 每天再核对一遍。建了湖目录的湖，读取在目录与所读版本一致时改从目录取数，否则照旧扫描；`CNE_READ_CATALOG=0` 可关闭。质量检查、派生和日更步骤内部的扫描，以及 `cne query` 与 MCP `run_sql` 背后的 SQL 视图，也一样改读目录里的数据文件。读取结果的行内容不变。
+- **不兼容变更**：最低 Python 版本从 3.10 提高到 3.11，DuckDB 最低版本从 1.5 提高到 2.0。DuckDB 2.0 不再支持 Python 3.10；仍在 3.10 上的环境请先升级 Python 再升级 CNEquity。
+- 修复 `economic_calendar` 日更失败：回补过早年历史后，早年文件没有 `withdrawn` 列，日更读取时报 `SchemaError: extra column ... withdrawn`。现在逐文件读取并按列名对齐，已标记撤回的事件不会被重复标记。
+- 修复公告高峰日回补失败（#59）：`announcement_index` 的某一桶按板块、行业、公告分类拆到底后仍超过巨潮 100 页上限时（如 2026-04-29 深市主板 + 制造业 + 日常经营，共 3024 条），不再报 `slice exceeded 100 pages` 退出，而是以默认翻页结果为底，按代码排序翻页补齐缺的行，凑齐即停；每页都要求总数与原查询一致，合并后仍按巨潮总数精确对账，对不上照样失败。超过两次翻页能读到的条数时直接报错。分区之间的缺口也改用同一逻辑补齐，并且凑齐即停，不再四种排序全部翻完。原始响应存档可重放这类补齐。
+- 公告索引新增按股票分组的最后一级拆分（#59）：排序翻页仍凑不齐，或一桶超过两次翻页能读到的条数时，按巨潮股票目录把当前板块的股票每 40 只分为一组查询，合并后同样按总数精确对账。巨潮在一次传入超过约 50 只股票时会忽略股票条件、返回整桶结果，因此一旦返回组外股票的公告就直接失败。股票目录里没有的股票（如早已退市的公司）会造成短缺，结果仍是失败，不会少数据入库。
+- 修复安全问题：`cne serve` 未设 `--token` 时，只有操作页和存储页检查请求的 Host，数据接口（`/api/datasets`、`/api/read`、`/rows`、运行记录、质量、事件流等）和页面不检查。恶意网页可借 DNS 重绑定把自己的域名指向 127.0.0.1，以同源身份读取湖数据和运行记录。现在未设令牌时，Host 不是 localhost、127.0.0.1 或 ::1 的请求一律返回 403；在本机浏览器打开不受影响，远程访问仍需 `--token`。
+- 网页控制台（`cne serve`）的操作页改版，先给出今天的状况，再给出要做的事：
+  - 「今日」新增任务时间线，按北京时间画出今天或昨天每个任务的起止和结果，标出定时日更、收尾补抓和备份的时间；
+  - 新增近 14 个交易日的日更矩阵：每格是一个调度组在一个交易日的最后一次尝试，按成功、降级、失败着色，重试过的格子另有标记，点开进入那次运行；
+  - 落后的数据集直接列在操作页，按落后天数排列：按日期的数据集给出预填起止日期的回填，快照数据集给出补抓落后，并注明漏掉的日子补不回来；
+  - 「要做什么」只保留跑日更、补一段历史、补抓落后三个主按钮，其余收进「更多」；表单改在右侧抽屉里打开，不再把页面往下推，执行计划默认折叠；填写时当场检查：起点晚于终点、交易日晚于今天时不预览，给快照数据集填旧起点或终点晚于今天时给出提醒；
+  - 最近的任务把同一天的事件流合成一行，写明成功和部分交付的次数及常缺的数据集；日更任务写明哪些组失败或降级，收尾补抓等任务写明哪些数据集失败及原因；每条带耗时、写入行数和到运行的链接；可以按类型和「有问题」筛选。此前最近 50 条几乎全是每小时一次的事件流，日更和回填看不到；
+  - 「巡检」改成卡片，每项写明上次结果；命令模板和只能在终端运行的命令收进「命令参考」；
+  - 标签从四个合成三个：今日、巡检，以及定时、数据源与备份；今天是否交易日、定时会话有没有跑过只写在日更状态卡里，不再在操作区重复；
+  - 每个数据源开关旁标出今天的状态（开启、关闭、暂停、熔断或缺少密钥），写明东财各主机的今日请求数和预算，以及主源为它的数据集今天失败了几批；定时任务的检查时间改按北京时间显示；push2 暂停只在数据源状态卡里提示一次，不再在页面顶部重复。
+- 新增只读接口 `GET /api/runs/daily-matrix?sessions=N`，返回每个日更调度组在最近 N 个交易日的最后一次尝试；`GET /api/ops/jobs` 新增 `since`、`op`、`exclude_op` 参数，`limit` 上限从 50 提高到 500，每个任务带上 `rows_written` 和 `failed_datasets`；`GET /api/ops` 的 `occupancy.sources` 增加各主机请求数、付费源是否配置了密钥（不含密钥本身）和今日按数据源统计的失败批次。
+- 付费数据源（Tushare、同花顺官方接口）在取数设置里单列一组，默认关闭，可以单独开关，开关只改各自的 `enabled`，令牌和密钥不动。每个付费源标出是否配置了密钥和上次检测的结果（可用、有效但套餐不含检测接口、被拒绝或没有结果）；「检测密钥」只发一次小请求，不改湖里的数据，结果记在 `meta/sources/key-checks.json`，只存密钥的短摘要，换了密钥就重新算作未检测。新增接口 `POST /api/ops/sources/{source}/check-key`，`occupancy.sources.key_checks` 带上次检测结果。
+- 只由 `cne backfill` 采集的 Tushare 数据集不再算落后：没有打开 Tushare、没有令牌、令牌检测被拒绝，或者这个数据集没有排进日更时，概览、操作页和 `cne status` 都不再把它列为落后，也不按它的水位提示。此前默认安装也会把这些数据集算进落后。
+- `cne serve` 在当天定时日更时间之前，仍按上一个交易日判断数据集是否落后；当天日更已经跑完则立即按当天判断。此前一到 15:05 就按当天判断，日更开始前的两个多小时里，所有日更数据集都显示为落后。
+- `cne status --datasets` 和网页控制台改用同一套规则判断数据集是否落后，结果一致。此前两边各有一份判断，已经不一致：
+  - 源端已停更的数据集（如 2024-08-16 之后的 `northbound_flows`），`cne status` 标为 `retired`，控制台却显示「最新」。现在控制台显示「源已停更」，`/api/health` 新增 `retired`、`removed`、`sample` 三个计数；
+  - 样例湖（`profile = "sample"`）的合成数据，控制台此前按真实日期判断，现在与 `cne status` 一样标为样例数据；
+  - `cne status --datasets` 也像控制台一样，在当天定时日更开始或完成之前按上一个交易日判断，不再在收盘后、日更前把所有日更数据集报为落后。
+- `cne check` 和 `cne audit` 改用同一条规则判断审计 error 是否不合格，同一份审计结果不再一个通过、一个失败。此前 `cne check` 不计「缺数据」一类的覆盖 error，核心数据集 `daily_bars` 缺了交易日时 `cne audit` 失败，`cne check` 却给出「湖可用」。现在核心数据集的覆盖 error 也让 `cne check` 退出 1；核心之外数据集的 error 仍不计入 `cne check`，但会报出条数，由 `cne audit` 列出。发布和日更的 audit 步骤仍只计数据本身有误的 error，缺数据不影响已有行。
+- 旧版本清理只保留一种规则：回补和日更后每个数据集保留最近 `[storage.retention].keep_generations` 代（默认 5），更早的代当场删除；要提前删除选定的历史，仍在网页存储页勾选并确认。原先并存的「标记后等 7 天再删」已移除：自动清理会在 7 天到期前就删掉被标记的代，观察期形同虚设，已有的标记在读取登记时丢弃。
+  - 只合并文件、行内容不变的版本（`cne storage merge-files` 发布的）不再占用保留名额：它夹在保留的代之间时一起保留，随它们一起过期。此前每次合并都会挤掉一个真实的历史版本；
+  - `cne storage plan` 改为只读预览，输出 `keep`、`candidate_ids`、`logical_bytes_selected`，`--keep` 默认取配置值；`--phase` 不再使用。`cne storage apply` 已移除，调用时报错并说明替代做法。`cne storage inspect --keep` 也默认取配置值；
+  - 网页存储页去掉「检查到期项目」「检查待标记项目」，页头写明保留几代，超出保留代数的版本标为「下次回补或日更时删除」。此前页头写着「不自动删除」，与实际不符。`/api/storage` 不再返回 `grace_days` 和 `not_before`，新增 `automatic_retention`，`keep` 取配置值；版本的 `status` 改为 `scheduled`、`deletable` 或 `protected`，暂存的 `unmarked` 改为 `deletable`；`POST /api/storage/reviews` 必须带 `object_ids` 或 `resume_plan_id`，不再接受 `phase: "mark"`；
+  - `cne run clean` 的 JSON 去掉总为 0 的 `revision_generations[].marked`。
+- 修复 `cne repair valuation-outage` 每次运行都报错退出（`AttributeError: 'tuple' object has no attribute 'split'`），预览和 `--apply` 都无法使用。
+- `cne backfill financial_statement_items --source tdx_fin --plan` 不再直接开始回补：此前 `--source tdx_fin` 先于 `--plan` 处理，加了 `--plan` 也会下载并写入。现在只打印起止日期和要下载的报告期。
+- `cne backfill` 的 `--source`、`--refetch`、`--workers` 是否可用，改由各数据集自己声明，回补命令和各个 `cne repair` 子命令共用同一处检查。行为不变，只有报错措辞变了：
+  - 给不支持的数据集用 `--source` 时，报错列出所有支持的数据集及其来源（含此前漏写的 `option_bars (tushare)`）；给 `financial_statement_items` 或 `option_bars` 传了它们不接受的来源时，改为指出该数据集可用的来源，退出码由 1 变为 2（参数错误）；
+  - `--refetch` 不适用时列出的数据集按注册表顺序排列。
+- `futures_continuous`（期货连续合约）写入和体检时也按期货行情的规则校验：结算价必须为正，成交量和持仓量不能缺失或为负，有完整 K 线时最高、最低价必须包住开盘和收盘。此前只有 `futures_bars`、`option_bars`、`futures_minute_bars` 校验，连续合约照单全收。现有数据全部通过（41.5 万行），无需迁移。
+- 访问新浪的四处重试改用同一套规则：遇到限流（HTTP 429/456）先让所有新浪通道一起冷却 30 秒再重试，遇到 5xx 依次等 5 秒、10 秒再重试，最多 3 次。此前退市股历史恢复遇到限流只在本线程睡几秒就再次请求，容易招致更长的封禁；美元离岸人民币（USD/CNH）和国内期货行情遇到 5xx 则立即重试，不做等待。日线补缺在同一只股票第二次被限流时停止本次补缺的做法保持不变。
+- 自行构造 `DatasetSpec` 的代码不能再传 `pit` 和 `pit_grade`：二者改由 `pit_quality` 推出（`strict` 与 `reconstructed` 为点时数据集），读取这两个属性的结果不变，导出的数据集契约逐字节不变。每个数据集的支持级别、取值规则、单位和 `data_version` 也都写回各自的注册项，不再分散在按名字查找的旁表里。
+- 复权因子的 `stock_event_factor` 和 `fund_share_factor` 发现项补上了说明文字（哪只证券、哪天、因子是保留、按比例修正还是核对无误），此前没有 `message`，在 `cne audit` 和网页控制台上显示为空行，而它们占了发现项的大多数。审计写入发现项前统一检查：严重级别只能是 error、warning、info，必须有检查名；缺说明的发现项改用检查名代替并记一条日志，不会让审计失败。
+- `cne run maintain` 每天清理中断的提交留下的东西：复制中途断掉留下的临时目录、写完收据却没来得及切换指针的未发布代（收据保留，作为失败记录；人工保留的不删），并按当前指针重建对不上的状态文件；没有收据的代只列出不删。此前代码注释说这些由 `gc` 回收，但并没有这个命令。
+- `cne status --datasets` 新增 `--json`：stdout 只输出一个 JSON（`last_trading_day`、各数据集的 freshness 等列，freshness 为小写，以及 `--hide-empty` 折叠掉的 `folded`），之后的截面核对与门禁说明改走 stderr，退出码不变，脚本不必再解析表格。
+- `cne` 启动更快：读 Excel 和 PDF 的适配器改为用到时才导入 pandas 和 pypdf（连带 pyarrow），`cne --help`、`cne status` 等不解析表格的命令不再为此等待。
+- 移除两个只做转发的内部模块：`cnequity.query.canonical` 改从 `cnequity.domain.canonical` 导入，`cnequity.adapters.calendar.holidays_cn` 改从 `cnequity.domain.holidays_cn` 导入，内容不变。`Config` 上旧的 `_backfill*` 和修复开关私有属性也已去掉，改用 `cnequity.run_scope` 的 `backfill_of` / `set_backfill` 和 `run_flags_of` / `set_run_flags`；旧名字记录的重试范围仍能读取。
+- 移除 `cnequity.universe_profiles`，改从 `cnequity.domain.universe_profiles` 导入（文档早已改用这个路径）。
+- `cne config upgrade` 把改了名的配置项改成现名：`[orchestrator] tdx_daily_executor` → `tdx_daily_backend`，`[derive] workers` → `[orchestrator] derive_workers`，`[sources.<名>]` 里的 `concurrency` / `max_in_flight` / `workers` → `max_concurrency`；现名已经写了时旧名本来不起作用，直接删掉。旧名仍然有效，加载时提示运行 `cne config upgrade`。
+- wheel 只带当前版本的数据集契约（`share/cnequity/contracts/v<版本>.json`），不再附带全部历史契约，安装后少占约 3.3 MB；历史契约仍在仓库和源码包（sdist）的 `contracts/` 目录。运行时不读这些文件。
+- 文档首页的覆盖范围卡片和「与同类项目对比」页把数据集数写成 55（47 个采集），已改为当前的 86（78 个采集 + 8 个派生）。README、首页、指南、对比页和运维手册里引用的数据集数今后由 `scripts/dev/sync_docs.py` 按注册表生成，不再手改。
+- 修复数据湖目录路径含 `#` 或 `?` 时读不到运行记录：控制台、操作页任务、`cne schedule`、存储统计、发布门禁等以只读方式打开 `manifest.db` 时把路径直接拼进 SQLite URI，`#` / `?` 之后被当成片段或参数，打开的是另一个空库，不报错只显示没有运行。现在统一按 URI 转义路径。
+- `cnequity.query` / `cnequity.domain` 里画像函数的第二个名字 `get_universe_profile`、`list_profiles`、`show_profile`、`profile_json` 已弃用，使用时发出 `DeprecationWarning` 并指出替代（`resolve_universe_profile`、`list_universe_profiles`、`show_universe_profile`），0.25.0 移除；`load(universe_profile=...)` 同样弃用，改用 `profile=...`。
+- 交互终端里的 `cne run clean` 在预览后还会分别询问是否删除过期运行日志（`logs/cne-*.log`，超过 `--log-retention-days`）、过期来源快照（每个数据集和来源保留最新一份）和无人持有的过期运行锁文件，默认都不删。此前这三类只列出、没有任何删除途径，日志和锁文件会一直累积。预览 JSON 新增 `stale_run_locks.candidates`。`--force` 仍只扩大预览范围；它原有的“删除未合并 staging 并把成功批次降级”代码从未被调用，已移除。
+- 移除只有测试在调用的函数：`cnequity.query.universe.tradable_symbols_on_date`（研究选股请用 `load(..., profile=...)`），以及内部的 `snapshot_daily_bars_backup`、`fetch_flash_news_wire`、`fetch_northbound_flows`（单日版本，区间版本 `fetch_northbound_flows_range` 保留）、`record_source_overrides`、`tradable_a_cash` 和四个 `Manifest` 方法。
+- 存储生命周期登记表不再保存旧版本留下的 `experiments`、`artifacts` 和 `experiment_pending`：这些条目没有任何代码处理，指向的临时目录也早已不存在。下次写登记表时自动去掉；案例对 `artifact/` 对象的保留仍在，因为案例清单不可修改。快照导出的保护依赖也不再带这两个字段，旧快照照常可读；引用导入清单里的 `experiments` 不再读取。
+- 移除 0.19.0 起弃用的 `scripts/scheduler/`（`daily_pipeline.sh`、`install_scheduler.sh`、`health_notify.sh`、`backup_meta.sh` 等），打包定时任务 `cne schedule install` 已承担它的全部工作：日更、收尾补抓、事件流，以及 `cne run maintain` 的审计、门禁、源探针和元数据备份。还装着旧 launchd 任务的机器，先用 `launchctl bootout gui/$(id -u)/com.cnequity.daily`（`stale`、`events`、`events-news` 同理）卸载并删掉 `~/Library/LaunchAgents` 里对应的 plist，cron 里的条目手工删掉，再运行 `cne schedule install`；`cne schedule status` 仍会提示残留的旧任务。旧脚本的 `CNE_GATE_GROUPS`、`CNE_BACKUP_DIR`、`CNE_BACKUP_RETENTION_*` 改写成 `[job.maintenance]` 的 `gate_groups`、`backup_dir`、`backup_retention_days` / `backup_retention_count`；按日重跑全部调度组用 `cne run daily --trade-date YYYY-MM-DD`。
+- `cne audit --full` 新增 `--universe-profile <画像名>`，按 `cne profile list` 里的画像判定历史研究有效性，默认 `legacy_all_a`，结果与原来的 `all_a` 相同；健康快照多一个 `historical_universe_profile`。旧的 `--research-universe all_a|all_a_sh_sz` 仍可用，对应 `legacy_all_a` / `legacy_all_a_sh_sz`，会提示改用新选项。`load(universe="all_a")` 将在 0.25.0 移除，改用 `profile="legacy_all_a"` 可得到同样的行。
+- `cne config` 的 validate、create、show、diff、upgrade、path 改为真正的子命令，写法不变；`cne config <子命令> --help` 只列出该子命令自己的选项。把选项写在子命令前面（如 `cne config --config X validate`）不再有效，请写在子命令后面。
+- 网页控制台切换页面时，前一个页面晚到的请求不再覆盖当前页面：此前从概览打开操作页，地址栏停在操作页，内容却会被加载较慢的概览替换。
+- 期货和期权行情的成交量、持仓量、持仓变化、成交额单元格为空时，不再读成 0：各交易所文件和新浪接口都用 0 表示没有成交或持仓，空单元格是损坏的数据。此前空成交量会让一个有成交的合约被存成无成交行，价格被清空。现在空值保持为空，成交量或持仓量为空的行按行隔离并报 `futures_row_rejected` 警告，同一交易日的其他合约照常写入。已有数据不需要迁移：正常文件里不会出现空的计数单元格，郑商所、上期所、中金所和广期所文件还会按小计核对成交量和持仓量。
+- 数据集版本号不再重复使用：一次发布若在写下版本回执之后、切换 `current.json` 之前中断，下一次成功发布此前会沿用同一个版本号，同一编号就有两份回执，按编号固定读取的查询和 `dataset_revisions()` 可能读到从未发布的那一份。现在编号跳过中断留下的号码，`dataset_revisions()` 沿已发布版本的链回溯，按编号或 id 固定读取一个比当前版本更新、从未发布的版本时直接报错。已有的湖不受影响，无需迁移。
+- 网页控制台数据集页的「数据」一次要读超过 64 MiB Parquet、又没有填标的时，直接拒绝并提示选择时段或输入标的，与 MCP `query_dataset` 使用同一预算。此前分页前要把所选数据全部载入内存，一个交易日的 `trade_ticks` 就可能占用数 GB，不带时段的请求会选中整个数据集，足以让 `cne serve` 内存耗尽。
+- `load()` 读取按时点数据集（`financial_statement_items`、`top_holders`、`share_structure`、`shareholder_counts`、`announcement_index`）时，只扫描 `start`/`end` 需要的分区，结果逐行相同。此前无论时段多短都先读入整个数据集、合并版本后再筛选：一个季度的 `financial_statement_items` 峰值内存 5.9 GB，一年的 `top_holders` 4.2 GB，一个季度的 `announcement_index` 4.7 GB；现在分别为 0.5 GB、0.7 GB 和 0.4 GB。`announcement_index` 按公告日分区，`end` 之后、`as_of` 之前发布的更正仍会替换原行，所以扫描到 `as_of` 为止。原排序键相同的行（如同一天公告的多名股东）改按主键其余列排序，此前取决于扫描顺序。`scan("financial_statement_items", start=…, end=…)` 不再因拿日期比较报告期字符串而报错。网页控制台数据集页的「数据」对这些数据集按所选时段计算读取量，选了时段就不必再填标的。
+
+## [0.23.0] — 2026-11-06 · 供应商占位 0 改为空值，日线等数据集改为按月存放
+
+- **升级步骤：** `pip install -U cnequity` 后重启 `cne serve` 和已在运行的 `cne mcp`。`daily_bars`、`adj_factors`、`margin_trading`、`valuation_metrics` 升到 schema 版本 2：列和主键不变，分区从按日改为按月（目录 `trade_date=YYYY-MM`）。旧湖先 `cne migrate` 预览，再 `cne migrate --apply`。本版迁移为 `daily-bars-month-partitions`、`adj-factors-month-partitions`、`margin-trading-month-partitions`、`valuation-metrics-month-partitions`、`limit-prices-month-partitions`、`fund-flow-tushare-month-partitions`、`chip-distribution-month-partitions`（历史改写成月文件，行不变）和 `vendor-zero-nulls`（把供应商用来占位的 0 改写成空值）。迁移前 `cne audit` 会报告 `stored_value_placeholders`；月文件和旧的日目录并存时，每周体检会报 `mixed_partition_granularity`。直接读 Parquet 的程序对这几张表要关掉 Hive 分区推断，按文件里的日期列过滤。说明见 `contracts/migrations/0.23.0/`。`extends = "builtin"` 的配置不用改；完整展开的旧配置运行 `cne config upgrade`，把 `name_history` 加进 core 组。新增的 Tushare 数据集需要自己的令牌，多数只由 `cne backfill` 采集、不进日更。升级前中断且尚未跑完的 `sector_bars` 回补，用 `cne backfill sector_bars --force` 重跑一次。日更曾写出没有对应公司行为的因子跳变时，用 `cne repair adj-factors --apply` 改写整段历史。停牌行的 ST 标记用 `cne derive trading_status --start <日期> --end <日期>` 按年更新。配置里有集合项时，升级后第一次运行会得到新的 `config_fingerprint`，此后不变。
+- MCP `run_sql` 在 DuckDB 2 上可以计数了：Relation 不再提供 `fetchone()`，总数改为取 `limit(1).fetchall()` 的一行。DuckDB 1.5 照常可用。新安装会解析到 DuckDB 2，此前这条命令直接报 `query failed`。
+- 旧版本清理恢复自动运行：只要登记过的引用目录（湖的 `meta/` 和 `private/`）里有任何文本文件改动，清理就一直报 `Reference inventory changed` 而什么都不删，自 10-31 起每天如此。现在清理前会自动重新扫描引用目录，给其中提到的每个版本加上保留，再按保留代数清理；重新扫描只增加保留、从不解除，所以不会删掉任何仍被引用的版本。新增 `cne storage refresh` 可手动执行同样的扫描。Tushare 权限缓存（`meta/tushare`）也不再计入引用扫描，它每次体检都会被改写。
+- 新增 `cne snapshot delete <名称>`：删除快照，并解除由快照内文件带来的、已失效的保留引用。手动保留和来自其他位置的引用照旧保留；快照曾保住的旧版本会在下次清理时回收。删除前需要确认，`--yes` 可跳过。此前快照只能创建不能删除，只能手动删除目录后再逐个解除保留。
+- 新增 `cne storage release <版本…> --note <说明>`，用来解除不再需要的版本保留。它只去掉手动保留，以及引用文件已删除或不再提到该版本的引用保留；案例依赖和仍然有效的引用照旧保留，并会列在输出里。每次解除都会记入保留登记表。此前保留只能增加、无法解除，被保留的旧版本永远无法被清理。
+- 供应商用 0 表示“没有值”的字段，统一存为空值，不再当作真实数值：可转债日线的开高低收和前收、同花顺/东财人气榜的价格、筹码分布的价位、`fund_flow_ths_tushare` 和 `limit_events` 的收盘价、涨跌停价、一致预期目标价、卖方预测的目标价区间、回购价格区间，以及原有的估值指标和东财/中证指数权重。此前这些 0 会被当作价格读出，例如跨过收盘价为 0 的一天算收益率会得到 −100%；同花顺可转债、ETF、港美股和板块榜单上 99% 的价格都是 0。可转债没有成交的交易日保留该行，开高低收为空。规则写在数据集注册表里，在统一的写入和读取校验中执行，不再由各个 adapter 和看板各自维护：读取时立即生效，已有的湖升级后运行一次 `cne migrate --apply`（迁移 `vendor-zero-nulls`），把存量的 0 改写为空值并作为新版本发布；迁移前 `cne audit` 会报告 `stored_value_placeholders`。可转债日线也开始执行与日线相同的价格合理性检查。
+- 看板按交易日判断缺口、日期选择和热力图的数据集改由注册表决定：除原有的几个外，`index_bars`、`adj_factors`、`industry_index` 和 `market_breadth` 也按交易日判断，此前它们按年或按月目录判断，缺了某一天看不出来。
+- `cne backfill announcement_index` 改为逐日拉取、逐日入库（[#58](https://github.com/rootSunc/CNEquity/issues/58)）：此前每个约 31 天的窗口要整月拉完才写入，中途停止时已拉的页全部作废，下次要向巨潮重新拉取，公告密集的 4、8、12 月一次中断就损失数小时。现在每天单独请求、单独留证、拉完即暂存，中断最多损失正在拉的那一天，重跑时自动跳过已入库的日期；某一天失败也不再连带重拉同一窗口的其他日期。没有公告的日子每天多一次请求。
+- 逐日回补（`margin_trading`、`limit_prices`、`fund_flow_tushare`、`broker_forecasts`、`market_breadth`、各 Tushare 补充数据集、`futures_bars`、`option_bars` 等）按 Ctrl-C 或被终止时，先把已拉完的日期写入再退出：这些回补每 60 天写入一次，此前中断会丢掉最近一次写入后已拉的最多 59 天，下次要重新请求；拉取出错时本来就会先写入，中断现在与之一致。
+- `financial_statement_items`、`share_structure`、`shareholder_counts`、`top_holders` 的回补中断后重跑，不再从头重拉：此前已完成的“报告期 × 报表”或时间窗只在同一次运行内跳过，重新执行 `cne backfill` 会从 2001 年起全部重新请求，而这些数据入湖时又会被去重。现在 7 天内已入湖的单元会被跳过（按 schema 版本和证券范围区分，限定证券的修复不会代替全市场），财报的完整性检查对跳过的报告期按湖里已有的数据判断。`cne backfill <名称> --refetch` 可忽略这些记录、全部重拉。
+- `cne backfill financial_statement_items` 不再在 F10 现金流表处报 `invalid report unit …|RPT_F10_FINANCE_GCASHFLOW` 退出（[#57](https://github.com/rootSunc/CNEquity/issues/57)）：0.21.0 起回补会拉取 F10 四张现金流表（取期末现金），但回补校验只认原来的四张报表，第一个 F10 单元就让整次回补中止。现在校验直接按拉取的报表清单判断，以后新增报表也不会再出现这个问题；日更不受影响。
+- 派生 `adj_factors` 时，`share_structure` 也算作输入：股改窗口的因子要读它，但它此前不在输入清单里，计算期间它发布了新版本也照常发布结果，它的部分覆盖状态也不会传到 `adj_factors`。现在它和其他输入一样会被记录、校验和传递；派生和因子修复共用同一份输入清单。
+- 网页控制台（`cne serve`）补齐 29 个数据集的中文名称：此前这几个版本新增的数据集（多为 Tushare 数据集，以及 `limit_prices`、`name_history`）只显示英文 ID，按中文名也搜不到。健康页 TDX 探针的覆盖列表补上 `corporate_actions`、`trading_calendar` 和 `minute_bars_5m`。
+- `sector_fund_flow_ths` 的行业行往前补到 2024-09-10：来自 Tushare `moneyflow_ind_ths`，标 `source=tushare`，每天附原始响应作证据；金额只精确到 1 亿元，比同花顺页面的 0.01 亿元粗。
+- 再新增十三个可选的 Tushare 数据集，同样只由 `cne backfill` 采集、不排日更：游资名录与每日交易（`hot_money_traders`、`hot_money_trades`）、可转债赎回、转股与票息（`convertible_bond_calls`、`convertible_bond_conversions`、`convertible_bond_coupons`）、同花顺与东财人气榜（`popularity_ranks`）、连板天梯（`limit_ladder`）、最强板块（`strongest_sectors`）、开盘啦涨停榜（`kpl_limit_ups`）、同花顺口径分单资金流（`fund_flow_ths_tushare`）、互动问答（`investor_qa`）、董监高与薪酬持股（`executives`、`executive_compensation`）。
+- 巨潮公告回补的续传断点改为压缩存储（有 zstd 时用 zstd，否则用标准库 gzip）：一个长时间窗口的断点包含所有已整理的分页，原来是明文 JSON、每抓一页就整份重写一次，单个文件达 239 MB，全部合计 7.2 GB；zstd 压缩后约小 19 倍，回补时的写入量也相应减少。旧的明文断点照常读取，下次写入时替换。超过有效期（默认 7 天）的断点不会再被续用，公告步骤运行时会自动删除；有效期设为不限时不删除。
+- `margin_trading`、`valuation_metrics`、`limit_prices`、`fund_flow_tushare`、`chip_distribution` 也改为按月分区：合计约 2.4 万个日文件改写为约 1,060 个月文件，读取单只股票的完整历史从 0.3–0.7 秒降到 0.05–0.3 秒。看板对这几个数据集的缺口、日期选择和热力图仍按交易日判断。`cne repair repartition` 修复估值口径（`valuation-basis`）时改为按数据中的交易日读取日线，按日或按月存放都能正确处理。已有的湖升级后运行一次 `cne migrate --apply`，五个迁移（`*-month-partitions`）逐个把历史改写为月文件并作为新版本发布，数据不变。
+- `adj_factors` 也改为按月分区：8,758 个日文件改写为约 430 个月文件，体积从约 225 MB 降到约 81 MB；带 `adjust="hfq"` 读取单只股票的完整历史从约 0.9 秒降到约 0.2 秒。复权因子派生改为按分区周期读写，按月存放时仍从最新一个月的数据里读出已派生到哪天，日更只追加新的交易日。已有的湖升级后运行一次 `cne migrate --apply`（迁移 `adj-factors-month-partitions`），历史逐月改写并作为一个新版本发布，数据不变。
+- 新增五个可选的 Tushare 数据集，只由 `cne backfill` 采集、不排日更：`limit_events`（2020 起每日涨停、跌停与炸板）、`futures_member_positions`（2010 起各交易所期货会员成交量与多空持仓排名）、`earnings_forecasts`（2004 起业绩预告）、`business_segments`（2004 起按产品、地区、行业的主营业务构成）和 `investor_visits`（2021-08 起机构调研）。
+- `daily_bars` 改为按月分区：历史从 1.1 万个日文件（平均 44 KiB）改写为约 430 个月文件，读取单只股票的完整日线历史从约 0.9 秒降到约 0.12 秒，DuckDB 按股票或按日查询从约 1 秒降到 0.1 秒以内；每日整理把当天合并进当月文件，多花约 30 毫秒。已有的湖升级后运行一次 `cne migrate --apply`（迁移 `daily-bars-month-partitions`）把历史改写为月文件：逐月改写并作为一个新版本发布，数据不变；改写前新写入的月文件会与旧的日目录并存，读取不受影响，但每周体检会报 `mixed_partition_granularity`。
+- `cne snapshot create` 对发布过多个版本的数据集不再报 `dataset contains unsupported link or special file(s)`：0.21.0 起，各版本之间未改动的文件用硬链接共享。快照此前只在复制版本目录时放行硬链接，在复制数据集当前目录时仍拒绝它们，所以真实湖上的 `daily_bars` 等数据集无法做快照。现在这些文件按普通文件逐个复制成独立文件；符号链接和特殊文件仍被拒绝，快照包里的硬链接在校验时也仍被拒绝。
+- `cne repair repartition` 对已发布（有版本）的数据集改为逐个周期重写历史并作为一个经过发布闸门的新版本提交；此前它直接替换工作目录，读取方看到的仍是旧版本，下一次整理还会把改写覆盖掉。重写只合并同一主键的重复行（与整理一致），不改动数据，每次只在内存中保留一个周期。
+- 读取单只股票的完整日线历史快了一半多：`load("daily_bars", symbols=[...])` 在本机湖上从约 2.3 秒降到约 0.9 秒（同一进程里的后续读取），带 `adjust="hfq"` 从约 4.1 秒降到约 1.6 秒。日线的 1.1 万个日分区文件有新旧两种列结构（早期缺 `pre_close`），按日期交错，读取时原来要拼接约 4,000 段扫描；现在一次扫描补齐缺列，同一进程内也不再重复读取每个文件的元数据。返回的数据逐行一致。
+- 修订回执和湖快照里记录的 `config_fingerprint` 不再每次运行都变：配置里像 `[datasets] best_effort` 这样的集合项此前按进程随机的顺序参与哈希，同一份配置每次算出不同指纹，来源记录看起来像是配置一直在改。现在先排序再哈希；含集合项的配置在升级后的第一次运行会得到一个新指纹，此后保持不变。
+- MCP `query_dataset` 不再为一页结果把整个数据集读进内存：一次调用要读的 Parquet 超过 64 MiB、又没有给 20 个以内的 symbol 时，直接拒绝，并说明这个数据集覆盖的日期和能装下的最近窗口（如 `start=2023-03-29 end=2026-11-03 fits`）。此前不带日期范围调用会先加载全部数据再切出 200 行：`margin_trading` 要占约 2.6 GB 内存，`option_greeks` 约 4.8 GB，`trade_ticks` 则根本装不下。带日期范围或少量 symbol 的调用不受影响。
+- 新增 7 个可选的 Tushare 数据集，都需要你自己的 Tushare 令牌，只由 `cne backfill <名称>` 采集，不进任何日更组；没有令牌时不发请求：
+  - `convertible_bonds`：可转债与可交换债条款（`cb_basic` + `cb_issue`），每只债一行；`conversion_price` 是读取时的转股价，不是历史。
+  - `convertible_bond_bars`：可转债日线（`cb_daily`），2004 起；价格按每 100 元面值，量为张、额为元。
+  - `holder_trades`：重要股东与高管增减持公告（`stk_holdertrade`），2006 起；源里逐字重复的行只留一行，`event_id` 为全部字段的哈希。
+  - `share_repurchases`：回购进展公告（`repurchase`），2005 起，每个阶段一行。
+  - `pledge_stats`：每周股权质押统计（`pledge_stat`），2014-03 起；股数换算为股。
+  - `chip_distribution`：Tushare 的筹码分布估计（`cyq_perf`），2018 起；是模型结果，不是交易所数据。
+  - `northbound_top10`：沪深股通每日十大成交股（`hsgt_top10`），2014-11-17 起；2024-08-16 后交易所不再公布净买入、买入、卖出额，这三列为空。
+- 等待湖锁时会说明是谁占着：`compact.lock` 和各运行锁被占用时，日志的“waiting for …”一行、超时报错和“运行已被锁定”的提示现在写出持有者的进程号、正在跑的步骤、开始持有的时间和命令行，例如 `held by pid 4242, step derive_option_greeks, since … (12m03s)` 后接命令行；排队结束后再记一行实际等了多久。此前只能看到“被另一个进程占用”，一次等满 1 小时超时失败的运行事后查不出是谁占的锁。持有者信息记在锁旁的 `<锁名>.holder.json`，释放锁时删除；进程崩溃留下的会被忽略，并随过期锁文件一起清理。Windows 上不再把已退出进程的说明当成仍有人持有。
+- `cne serve` 和 `cne mcp --http` 的访问日志不再记下令牌：URL 里的 `/mcp/<token>` 和 `?token=` 会写成 `<redacted>`，此前令牌原样出现在每一行访问日志里，也会进入转发 stdout 的隧道或代理日志。用 URL 传令牌的接入方式照常可用。
+- MCP `run_sql` 不再能读到未发布的数据：原始 `read_parquet` 只放行各数据集已提交的版本目录，此前整个 `curated/` 都可读，能读到未发布或被隔离的候选数据；目录前缀也不再误放行同名开头的其他数据集。查询结果只取当前页，总数单独计数，返回字段不变。`query_dataset` 不给日期范围时仍会全量加载。
+- 整理发布中某个数据集提交失败时，排在它前面、已经发布的数据集会照常更新覆盖台账和水位，然后再报错：此前这些数据集读取方已能看到新版本，台账却仍把那些日期记为缺失。失败的数据集及其后的数据集保持待补，重试仍会处理；全部提交成功时行为不变。
+- `futures_bars` 和 `option_bars` 并行运行时，一方不会再清掉另一方已记下的被封主机；复用同一份配置的后续运行也不会再沿用上一次运行学到的停牌结论来豁免本次的日线缺口。
+- 清理暂存时，台账里已删除运行的暂存记录一并清掉（运行中的不动），`meta/state/<数据集>.json` 不再随失败或部分整理的运行无限增长。缺失日期台账不受影响，最坏结果只是某天重新抓取一次。
+- DuckDB 视图（MCP `run_sql` 及直接用 DuckDB 读湖）的 `daily_bars`、`index_bars` 不再返回空的 `pre_close`：同一主键有多条观测、胜出的一条没有前收盘时，视图现在和 `load()` 一样用较早观测的值补上。两条读取路径的取行规则改为同一张规则表生成，并有测试逐行对照。
+- 单个数据集暂存量达到 256 MiB 的大回填，整理时按分区逐个合并，不再把整个运行的暂存一次读进内存：峰值内存约降为原来的四分之一，耗时相应增加，写出的文件与原路径完全相同。日常运行仍走原路径；分区列不在主键里的数据集和 `trading_status` 始终整份合并。
+- 注册两个同名步骤现在直接报错（`DuplicateStepError`），此前后注册的静默覆盖前一个。
+
+- 湖放在 exFAT/FAT 移动硬盘或部分网络盘上时，原始响应归档、派息缺口清单和持有人现金证据的写入不再失败：这类文件系统不支持硬链接，此前每个归档原始响应的数据集都会报 `Operation not supported` 而无法写入。现在不支持硬链接时改为“目标不存在才放入”的方式写入，已有文件照旧不覆盖。
+- baostock 长时间扫描中途重新登录时若遇到连接重置等网络错误，已抓到的行会保留并照常落盘，剩余股票留待续跑：此前这类错误会让整次扫描的结果全部丢失。
+- DNS 解析失败、TLS 错误和 curl_cffi 的请求错误现在归为可重试的源端临时故障：它们是 `OSError` 的子类，此前被当成存储故障，既不自动重试，也会跳过后续批次。
+- 写入数据文件、派生文件或状态文件时按下 Ctrl-C，不再在目标旁留下隐藏的 `.tmp` 临时文件；原文件本来就不受影响。
+- MCP 表格结果里的 NaN 和 ±Infinity 改为 JSON `null`：此前它们以裸 `NaN`/`Infinity` 输出，严格的 JSON 解析器会拒收整个结果。
+- MCP 工具内部的 `TypeError` 不再报成“参数错误”：现在先按工具签名核对参数，只有对不上时才说参数有误，工具自身的故障按 `TypeError: …` 报告，免得代理去改本来正确的参数。
+- 某个数据集的 `meta/state/<数据集>.json` 损坏时，`list_datasets` 和 MCP `describe_lake` 照常返回其他数据集，损坏的那个带上 `state_error` 说明原因，不把它的水位显示成“没有”。需要水位的读取仍会直接报错。
+- 冷却后的恢复探测进行中按下 Ctrl-C，不再算作探测失败：此前会让该数据源再冷却 5 分钟，现在探测机会原样交还，下次运行立即探测。
+- `cne backfill` 在各批次跑完之后才出错（例如写审计记录时磁盘已满）时，这次运行会立即记为失败并写明原因：此前会一直显示“运行中”，直到超过孤儿运行的宽限期。
+
+- `valuation_metrics` 回补开头清理“日线里没有的股票”的估值行，现在会发布一个新版本：此前只改了工作目录，读取方看不到，下一次整理发布又把这些行恢复回来，步骤结果却报告已删除。现在清理后读取立即生效，旧版本仍可按版本号读取；清理被发布检查拦下时只记录原因，回补照常进行。
+
+- 重试不再把正常交易的股票标成退市：证券列表的“连续缺席”按不同交易日计数，`cne run retry` 或同一天再跑一次只是重读同一份 TDX 列表，不再算第二次确认。此前一次不完整的列表经过重试就可能被计两次，股票被写上不会清除的 `delist_date`，从 `all_a` 和按股票池过滤的研究读取里消失。
+- `sector_bars` 回补中断后不再丢板块：板块只在本次运行整理发布之后才记为已完成，此前写入暂存就记完成，中断后按提示重跑 `cne backfill sector_bars` 会跳过那些只存在于中断运行暂存里、永远不会发布的板块；`cne run retry` 重试同一运行时，新批次也会覆盖旧批次文件。升级前中断过、尚未跑完的 `sector_bars` 回补，用 `cne backfill sector_bars --force` 重跑一次。
+
+- `corporate_actions` 新增 `action_type=exchange_reference`：不带分红送转条款，只记录交易所在除权日公布的前收盘（除权除息参考价），`reference_price` 必填。某个除权日已记录的条款与交易所前收盘不符时，复权核验和 `cne repair adj-factors` 以它为准，作为与 K 线自带前收盘同等的独立证据；股改期间的送股仍需流通股数佐证，不接受它。历史 K 线没有前收盘，这类行目前由 Tushare 日线的 `pre_close` 取证，原始响应随行归档。
+- `option_bars` 和 `option_contracts` 收录沪深 ETF 期权：`cne backfill option_bars --source tushare` 用你自己的 Tushare 令牌回补上交所、深交所的全部 ETF 期权（50ETF 自 2015-02-09 起，另有 300ETF、500ETF、科创 50、创业板等），交易所记为 `SH`/`SZ`，标的为对应 ETF。合约条款直接取自交易所合约清单（Tushare `opt_basic`），期权合约表的日常重建不再解析、也不改动这些行；成交额从万元换算为元。期权希腊值对 ETF 期权和中金所股指期权一样用平价公式推远期价格。
+- 新增可选数据集 `fund_flow_tushare`：Tushare `moneyflow` 自算口径的个股资金流，2010 起，小单、中单、大单、特大单的买入和卖出量与额，以及净流入。它和 `fund_flow` 的东财口径不同，单独成表、不混用。需要你自己的 Tushare 令牌，只由 `cne backfill fund_flow_tushare` 采集；量换算为股，额换算为元。
+- 新增可选数据集 `limit_prices`：Tushare `stk_limit` 每只股票每个交易日的涨停价、跌停价，2007-01-04 起，可据此判断一根 K 线是否触及涨跌停。需要你自己的 Tushare 令牌，只由 `cne backfill limit_prices` 采集，默认不排日更；北交所 2024 年前的旧代码换成 920 代码，B 股不写入。实测 2026-11-04 的 5,578 只股票收盘价全部落在当日涨跌停价之内。
+- `sector_fund_flow` 恢复了：配置了自己的 Tushare 令牌时，`cne backfill sector_fund_flow` 用 `moneyflow_ind_dc`（Tushare 转发的东财板块资金流，2023-09-12 起）只补湖里没有的板块，已有的东财行不改；`[sources.eastmoney] push2_paused = true` 时日更直接从 Tushare 取当天（当晚未发布完整时这一步失败，由晚间补采重试，不写半天数据）。实测 2026-09-21 两边 1,000 个行业和概念板块的主力净流入、涨跌幅、名称全部一致。Tushare 行标 `source=tushare`，另有 31 个地域板块（`board_type=region`），没有换手率（`turnover_pct` 为空）。历史深度不均：2025-02-26 以前只有旧分类的 86 个行业板块，概念和地域板块自 2025-02-26 起，2025-10 起每天约 1,000 个板块。在本机湖上补入 355,862 行，2023-09-12 以来每个交易日都有数据。配置了令牌后，`fund_flow` 和 `sector_fund_flow` 不再算作只能逐日积累的快照，日更也就不再为它们归档原始响应。
+- `fund_flow` 可以回补历史了：配置了自己的 Tushare 令牌时，`cne backfill fund_flow --start ... --end ...` 用 `moneyflow_dc`（Tushare 转发的东财同口径个股资金流，2023-09-11 起）补齐。只补湖里没有的股票，已有的东财行一行不改；补入的行标 `source=tushare`，主力、超大单、大单、中单、小单五档净额齐全（东财千股千评备用接口没有中单、小单）。北交所股票在 2024 年前的交易日按旧代码（43/83/87 开头）返回，写入时换成现行的 920 代码，与湖里其他数据一致；B 股和五档净额全为 0 的未交易代码不写入。中断后再跑会跳过已有 Tushare 行的交易日，`--refetch` 则逐日重新请求，仍只补缺。源本身的缺口：`moneyflow_dc` 的北交所股票约从 2024-04 中旬才有，2023-11-22 整天为空；2025 年改过代码的股票（如 302132.SZ，原 300114.SZ）在改码前的交易日也补不上。在本机湖上，2023-09-11 以来有成交的股票日从只有约 4.4% 有资金流，补到约 99%。实测 2026-09-18 两边 5,553 只五档净额全部一致；2026-11-03 补入 378 只当天有成交、湖里却没有的股票（多为近期上市）。没有令牌时 `fund_flow` 仍只能逐日积累，`cne backfill` 照旧报能力限制，补缺与过期调度不会去回补它。
+- 新增可选数据集 `name_history`：Tushare `namechange` 证券名称史，每个简称一行，带起止日、公告日、变更原因，`risk_warning` 由简称的 ST/*ST 前缀读出（含 2005–2007 年的 S、G 前缀形式，PT 不算）。全市场约 1.4 万行，core 组每天整表重读一次（约 8 秒）；需要你自己的 Tushare 令牌，没有令牌时这一步跳过、不发请求。名称区间也覆盖停牌期间，所以派生停牌行的 `risk_warning` 改为先取这里，查不到时才按停牌前后一致的第一手记录沿用：此前停牌期间被 ST 或摘帽的约 2.7 万个停牌日只能留空，现在有了答案。实测名称推出的 ST 与 baostock 在 1,690 万个有成交的股票日上只有 7 个不一致，都是生效日差 1–4 个交易日；与 Tushare `stock_st` 在 2018-06-29 完全一致。代码变更过的少数股票（如 000043.SZ）记在新代码下，仍按前后记录判断。已有配置用 `cne config upgrade` 把这一步加进 core 组，再按年运行 `cne derive trading_status --start <日期> --end <日期>` 更新停牌行。
+- 停牌日不再把 ST 股票标成非 ST：由日线缺口推出的停牌行，`risk_warning` 改为看停牌前后最近的第一手记录——两边一致就沿用，不一致（停牌期间被 ST 或摘帽）或缺一边就留空，基金一律为非 ST。此前 2026-08-30 之前写入的停牌行直接写成非 ST，湖里约 48 万个股票停牌日中有约 8.2 万个实为 ST，一个也没标出来（如 2018-06-29 停牌的 10 只 *ST）。以 Tushare 名称变更史为准核对，两边一致时沿用的判断在约 45 万个停牌日上正确率 99.9%，可恢复约 72% 的 ST 停牌日；已有的湖用 `cne derive trading_status --start <日期> --end <日期>` 按年重算即可更新。
+- 配置了自己的 Tushare 令牌时，审计会把最新交易日与 Tushare 对照：日线、复权因子步长、除权除息、停牌与 ST、市值与总股本、两融、资金流、指数成分。Tushare 只作同级来源，不一致最多报 warning，从不改动数据；结果写入 `meta/quality/source_diffs/tushare-peer-<date>.json`。每次约十余个请求，账号没有权限的接口先探测并缓存一周后跳过，`cne doctor` 显示缓存的权限。没有令牌时不运行、不发请求。按 2026-11-02 的数据，复权因子步长检查能当天发现那次 45 只股票的假跳变。
+- 新增可选数据集 `broker_forecasts`：Tushare `report_rc` 卖方盈利预测，一份研报 × 一个预测财年一行，按研报发布日分区，自 2016 起可回补；能按任一历史日期重建当时已知的一致预期（`analyst_consensus` 只是没有历史的当日快照）。需要你自己的 Tushare 令牌，并在 `[datasets] best_effort` 中启用；没有令牌时不发任何请求。
+- `[sources.tushare]` 新增可选 `api_url`（默认 `https://api.tushare.pro`），可指向协议相同的其他服务器，行仍标为 `tushare`。所有 Tushare 接口改走同一个客户端：统一分页、重试与限流；令牌无效或没有权限时只报一次不重试，按分钟限流时暂停整个来源，单接口日配额用完只停该接口。
+- 日更派生复权因子时不再在最新几天制造假的因子跳变：股改送股等发生在已发布历史之前的因子修正，此前只写进当天新增的几行，历史没改，于是最新交易日凭空多出一步（如 600981.SH 在 2026-11-02 跳 ×1.35，审计报出 45 只“没有对应公司行为”）。现在日更让新行接上已发布的因子，较早的修正作为待处理警告保留，由 `cne repair adj-factors --apply` 改写整段历史。已受影响的湖用这条命令修复即可。
+- 回补的数据和湖里已有的一样时，整理发布不再重新核验基金无成交证明：这份核验只看已发布的日线、证券列表和证明文件，这几样都没有新版本时就没有新东西可查。实测在完整湖上，重抓一只股票一天的日线（内容不变），整理发布从约 3.0 秒降到 1.9 秒，整条命令从约 4.6 秒降到 3.5 秒。日线或证券列表发布新版本时照常核验；检查水位是否超前于数据的那一步仍每次都跑。
+
+## [0.22.0] — 2026-11-02 · Linux 日更不再卡死，回补和日更只写改动的数据
+
+- **升级步骤：** `pip install -U cnequity` 后重启 `cne serve` 和已在运行的 `cne mcp`。数据集契约没有变化，不需要迁移数据；配置不用改，`[orchestrator]` 可选新增 `batch_stall_seconds`（默认 600）。为绕过 [#56](https://github.com/rootSunc/CNEquity/issues/56) 临时加的 `tdx_daily_backend = "thread"` 可以删掉，恢复 Linux 默认的进程池。 直接读取 Parquet 文件的外部程序要读分区目录下的所有文件：一个分区现在可以有多个文件（见下文）。
+- 回补和日更只写改动的数据，不再重写整个分区：此前写入一个分区时，会把整个分区读出来、合并后整份重写成一个文件，写入成本取决于分区大小而不是改动多少。实测补 40 只股票一个月的日线要重写 159,192 行才写进 840 行；按年分区的行业指数每天追加约 1,200 行要重写约 29 万行；补一只股票的分钟线或逐笔要重写整天 170 万到 1,600 万行。现在一个分区可以有多个文件，各文件主键互不重叠：新增的键写成新文件，旧文件不读也不重写；修改只重写包含这些键的文件。同样的 40 只一个月补缺，现在只写 840 行（一个新文件），合并部分耗时 0.4 秒，新版本也只多出新写的文件，其余文件硬链接共享。分区越大、磁盘越慢，省下的时间越多；整理发布里与写入量无关的水位和覆盖检查仍要二三十秒。复权因子和行业指数的派生写入同样改为这种方式。
+- 整理发布前不再把整个数据集复制一遍：此前每次整理发布和派生前，都会把当前版本整份复制到工作目录，在不支持克隆的文件系统（如 Linux 常用的 ext4）上是逐字节复制并对每个文件 fsync，与改动多少无关——`daily_bars` 453MB、7,201 个文件，`minute_bars` 4.1GB，`trade_ticks` 5.6GB。现在只复制和当前版本不一致的文件，正常情况下什么都不用复制。
+- `cne run maintain` 每天把文件数达到 4 个的分区合并回一个文件，也可以手动运行新命令 `cne storage merge-files`（不加 `--apply` 只报告）。合并不改变行内容时不再跑全湖发布审计（实测 21 个分区从 243 秒降到 5 秒）；合并掉旧版遗留的重复键或清洗掉的行时照常审计。
+- 超过 20 万行的分区整份写入时按代码分桶成多个文件（如 `part-b003-of-064.parquet`）：修改已有的键只重写所在的桶，不再重写整个分区——一天 1,400 万行的逐笔、170 万行的分钟线，以前改一只股票就要重写整天。20 万行以下的分区（如每天约 7,600 行的日线）仍是一个文件。分桶只决定文件布局，读取和查询不受影响。
+- 整理发布中与写入量无关的固定开销大幅减少：判断日线覆盖到哪天、哪些股票有成交，改为按分区缓存结果，只重算文件有变化的分区，不再每次解码全部约 1,900 万行；北交所 ST 观察收据在输入数据集没有新版本时直接沿用；DuckDB 视图只在对应数据集的版本指针、配置或代码变化时重建，并且只重新定义变化的数据集；基金无成交证明的原始报文按文件指纹缓存解析结果。实测在同一个湖上，没有新数据的 40 只一个月回补从约 29 秒降到 10 秒；补缺口时，交易状态那一次整理发布从约 15 秒降到 2–4 秒，日线那一次仍需约 25–30 秒，主要花在重建依赖日线的视图、重新核验 ST 收据和更新水位上。
+- 行为变化：整理发布只清洗它重写的文件。旧版遗留的非交易日行、同一文件里的重复键，此前在分区任何一次写入时都会被清掉；现在要等写入涉及这个文件（修改其中的键）或分区被合并时才清掉。一个分区内多个文件之间重复的键，在下一次写入该分区时就会合并。
+- Linux 上 `cne run daily` 不再卡在 `daily_bars`：通达信日线的进程池此前用 fork 启动 worker（Python 3.13 及以下在 Linux 上的默认方式），而主进程在此之前已经用过 polars，子进程继承了 polars 线程池的状态却没有它的线程，第一次并行运算就永远等下去。worker 没有退出，进程池察觉不到，日志只剩每分钟一条 `still working`，一个批次也不会完成（[#56](https://github.com/rootSunc/CNEquity/issues/56)）。现在改用 forkserver（不支持时用 spawn）启动 worker，不需要改配置。macOS、Windows 和 Python 3.14 不受影响。
+- `daily_bars` 的进程池卡住时不再一直等下去：此前 worker 挂住但没有退出，进程池察觉不到，只能手动中止。现在连续 10 分钟既没有批次完成、也没有 worker 心跳，就结束这些 worker，在当前进程内重跑未完成的批次，并在日志里写出卡住的批次号。时长由 `[orchestrator].batch_stall_seconds` 控制（默认 600，`0` 关闭）。只作用于 Linux 默认的进程池，macOS 和 Windows 用的线程池不受影响。
+- 并行运行的 baostock 步骤不再把 30 秒的 socket 超时留给整个进程：此前每次 baostock 抓取都会改进程级的默认超时、结束时再还原，几个步骤同时运行时会按错误的顺序互相还原，实测 4 个并发抓取 200 轮里有 163 轮把超时留了下来，此后这次运行新开的所有 socket 都带着它。现在超时只加在 baostock 自己打开的 socket 上，其他代码不受影响。
+- 每次日更和回补不再把仲裁改用 baostock 的股票重新抓一遍复权因子：判断缓存是否过期时，这些股票此前看的是从不更新的新浪缓存，所以每次都被当成过期，逐只登录 baostock 重抓。实测同一个湖上，复权因子派生从 200 秒降到 27 秒，每次少重写约 3.7 万行因子；40 只股票一个月的回补因此从约 285 秒降到约 2 分钟。日志里这类股票也不再写成“新浪不可用”，改为注明是仲裁指定。
+- 等待文件锁的提示不再一律说“另一个进程持有”：同一次运行里的多个线程排队等 baostock 唯一的连接时也会出现这条提示，现在写成“另一个进程或本次运行的另一个线程持有”。
+- macOS 上 `cne serve` 取消任务后，任务不再在面板里长时间显示为“运行中”：任务进程退出后没有被及时回收，macOS 又无法像 Linux 那样从 `/proc` 认出已退出的进程。现在服务启动任务后会立即回收退出的进程。
+- 卡住的运行能看出卡在哪里：`daily_bars` 运行期间，每条 `still working` 后面多一行，写出在跑的批次数、最久没有报告进度的批次、它停了多久和它包含的代码。Linux 和 macOS 上，`cne` 命令和 `daily_bars` 的 worker 子进程收到 `kill -USR1 <pid>` 时会把所有线程的调用栈写到 stderr，不必先装 py-spy；第一条 `still working` 会提示这条命令。
+- `macro_indicators` 新增 `usdcnh`：美元兑离岸人民币日收盘，来自新浪外汇日 K（`source=sina`，2014-11-07 起），日更和回填都会写入。它是离岸收盘，不是在岸中间价，也不和东财的收盘拼接；新浪拒绝请求时只停这一列，国债和 Shibor 照常写入。`cne backfill macro_indicators` 按区间回补时也会写入美国 10 年期国债收益率 `usbond_yield_10y`（与中国 10 年期来自同一张东财报表），此前只有日更会写。
 
 ## [0.21.0] — 2026-10-31 · 修订改为硬链接并默认只留 5 代，验收只看核心数据集
 

@@ -13,6 +13,7 @@ from cnequity.domain.schemas import data_version_for, with_provenance
 from cnequity.domain.symbols import is_etf_symbol, parse_symbol
 from cnequity.orchestrator.source_gaps import record_source_gap
 from cnequity.query.reader import load
+from cnequity.run_scope import backfill_of, run_flags_of
 from cnequity.steps.common import write_simple
 from cnequity.steps.http_common import verify_raw_archive, write_fetched
 
@@ -71,15 +72,17 @@ def match_payment_dates(existing: pl.DataFrame, fetched: pl.DataFrame):
 
 
 def repair_payment_dates(config, trade_date: date, run_id: str, context: dict):
-    symbols = context.get("_retry_symbols") or getattr(config, "_backfill_symbols", None)
-    start, end = getattr(config, "_backfill_start", None), getattr(config, "_backfill_end", None)
+    symbols = context.get("_retry_symbols") or backfill_of(config).symbol_list()
+    start, end = backfill_of(config).start, backfill_of(config).end
     if not symbols or start is None or end is None or start > end:
         raise ValueError("payment repair requires explicit symbols and valid start/end")
     # Reviewed stock terms are issuer evidence too; applying them here lets a
     # new lake reproduce every reviewed correction through one entry point.
     from cnequity.adapters.eastmoney.bse_stock_terms import repair_reviewed_bj_stock_terms
 
-    stock_terms = repair_reviewed_bj_stock_terms(config, run_id, symbols, start, end)
+    stock_terms = repair_reviewed_bj_stock_terms(
+        config, run_id, symbols, start, end, stage=write_fetched
+    )
     all_actions = load("corporate_actions", data_root=config.data_root, start=start, end=end)
     existing = all_actions.filter(
         pl.col("symbol").is_in(symbols)
@@ -110,7 +113,7 @@ def repair_payment_dates(config, trade_date: date, run_id: str, context: dict):
     from cnequity.adapters.exchange.fund_payment_notices import repair_sse_fund_payment_notices
 
     sse_fund_keys, sse_fund_diagnostics = repair_sse_fund_payment_notices(
-        config, run_id, fund_pending, metrics=metrics
+        config, run_id, fund_pending, stage=write_fetched, metrics=metrics
     )
     sse_correction_blocked = [
         (issue["symbol"], date.fromisoformat(issue["ex_date"]))
@@ -127,7 +130,7 @@ def repair_payment_dates(config, trade_date: date, run_id: str, context: dict):
             )
         )
     cninfo_fund_keys, cninfo_fund_diagnostics = repair_fund_payment_notices(
-        config, run_id, fund_pending, metrics=metrics
+        config, run_id, fund_pending, stage=write_fetched, metrics=metrics
     )
     fund_keys = [*sse_fund_keys, *cninfo_fund_keys]
     repaired_fund_keys = {(symbol, str(day)) for symbol, day in fund_keys}
@@ -164,10 +167,10 @@ def repair_payment_dates(config, trade_date: date, run_id: str, context: dict):
     from cnequity.adapters.eastmoney.bse_payment_notices import repair_bj_payment_notices
     from cnequity.adapters.eastmoney.payment_notices import repair_reviewed_notices
 
-    reviewed_keys = repair_reviewed_notices(config, run_id, pending)
+    reviewed_keys = repair_reviewed_notices(config, run_id, pending, stage=write_fetched)
     pending = remove_keys(pending, reviewed_keys)
     bj_keys, bj_diagnostics = repair_bj_payment_notices(
-        config, run_id, pending, all_actions=all_actions, metrics=metrics
+        config, run_id, pending, stage=write_fetched, all_actions=all_actions, metrics=metrics
     )
     diagnostics.extend(bj_diagnostics)
     bj_economic_blockers = [
@@ -183,7 +186,7 @@ def repair_payment_dates(config, trade_date: date, run_id: str, context: dict):
 
     cninfo_pending = pending.filter(serves_expr("cninfo_issuer_directory"))
     cninfo_keys, cninfo_diagnostics = repair_cninfo_payment_notices(
-        config, run_id, cninfo_pending, metrics=metrics
+        config, run_id, cninfo_pending, stage=write_fetched, metrics=metrics
     )
     diagnostics.extend(cninfo_diagnostics)
     pending = remove_keys(pending, cninfo_keys)
@@ -199,7 +202,7 @@ def repair_payment_dates(config, trade_date: date, run_id: str, context: dict):
         symbol: set(pending.filter(pl.col("symbol") == symbol)["ex_date"].dt.year().to_list())
         for symbol in windows
     }
-    issuer_only = bool(getattr(config, "_corporate_actions_issuer_notice_only", False))
+    issuer_only = bool(run_flags_of(config).ca_issuer_notice_only)
     if windows and not issuer_only and not config.sources.get("baostock", False):
         raise ValueError("unresolved payment events require the baostock source")
     if windows and not issuer_only:

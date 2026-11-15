@@ -11,11 +11,12 @@ import polars as pl
 
 from cnequity.domain.datasets import (
     DATASETS,
+    PIT_DATASET_NAMES,
     ROW_COUNT_MUTATION_MIN_BASELINE_ROWS,
     ROW_COUNT_MUTATION_MIN_RATIO,
 )
-from cnequity.domain.partitions import granularity_of
-from cnequity.domain.pit import PIT_DATASET_NAMES, normalize_pit_storage_columns
+from cnequity.domain.partitions import granularity_of, parse_partition
+from cnequity.domain.pit import normalize_pit_storage_columns
 from cnequity.domain.schemas import (
     DATASET_SCHEMAS,
     MOCK_SOURCE,
@@ -25,6 +26,7 @@ from cnequity.domain.schemas import (
     market_bar_violations,
     required_columns_for_dataset,
 )
+from cnequity.domain.value_rules import apply_value_rules, placeholder_counts
 from cnequity.query.parquet_scan import (
     dataset_has_parquet,
     lazy_mock_row_count,
@@ -148,7 +150,10 @@ def _validate_parquet_file(path: Path, dataset: str) -> None:
         casts.extend(
             pl.lit(None, dtype=schema[col]).alias(col) for col in schema if col not in columns
         )
-    normalized = pl.scan_parquet(path).select(casts)
+    # Read stored values the way every reader does: a vendor placeholder the
+    # registry names is a null, reported once by ``stored_value_placeholders``
+    # rather than as a broken contract on every file it sits in.
+    normalized = apply_value_rules(pl.scan_parquet(path).select(casts), dataset)
     expressions = [pl.len().alias("_rows")]
     expressions.extend(pl.col(col).null_count().alias(f"_null_{col}") for col in required)
 
@@ -267,6 +272,22 @@ def partition_row_stats(files: list[Path]) -> dict[str, int | None]:
         "rows": lazy_row_count(lf),
         "symbols": lazy_n_unique_symbol(lf),
     }
+
+
+def _partition_stats(root: Path, partition_col: str, value: str) -> dict[str, int | None]:
+    """Rows and symbols in one partition: its files, or its period's rows when it has none.
+
+    A revision published only into the lake catalog has no partition
+    directories; the date-aware scan reads that period from the catalog.
+    """
+    files = partition_parquet_files(root, partition_col, value)
+    if files:
+        return partition_row_stats(files)
+    period = parse_partition(value)
+    if period is None or not dataset_has_parquet(root):
+        return {"rows": 0, "symbols": None}
+    lf = scan_parquet_root(root, partition_col=partition_col, start=period.start, end=period.end)
+    return {"rows": lazy_row_count(lf), "symbols": lazy_n_unique_symbol(lf)}
 
 
 # Duplicate keys named individually in one pk_unique finding.
@@ -788,6 +809,21 @@ def audit_curated_dataset(
             extra_columns="ignore",
         )
 
+    placeholders = placeholder_counts(audit_lf, dataset)
+    if placeholders:
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "warning",
+                "check": "stored_value_placeholders",
+                "message": (
+                    f"{dataset}: {sum(placeholders.values())} stored value(s) are vendor "
+                    "placeholders that read as null; `cne migrate --apply` rewrites them"
+                ),
+                "fields": placeholders,
+            }
+        )
+
     # Sample rows, not sample files: a single intraday Parquet file can hold
     # millions of rows, so collecting the first twenty files would defeat the
     # bounded-memory contract of the full audit.
@@ -889,12 +925,8 @@ def audit_curated_dataset(
 
     if partition_col is not None and partition_value is not None and previous_value is not None:
         try:
-            current_stats = partition_row_stats(
-                partition_parquet_files(root, partition_col, partition_value)
-            )
-            previous_stats = partition_row_stats(
-                partition_parquet_files(root, partition_col, previous_value)
-            )
+            current_stats = _partition_stats(root, partition_col, partition_value)
+            previous_stats = _partition_stats(root, partition_col, previous_value)
         except (OSError, pl.exceptions.PolarsError, ValueError):
             # The contract finding above is the actionable result for a bad
             # file. Do not let the secondary period-over-period sentinel hide

@@ -7,7 +7,6 @@ import pytest
 
 import cnequity.steps  # noqa: F401
 from cnequity.config import Config
-from cnequity.query.universe import UniverseCoverageError, tradable_symbols_on_date
 from cnequity.steps.common import instrument_metadata, load_symbols
 from cnequity.steps.finalize import step_compact
 from cnequity.storage import StagingWriter
@@ -92,6 +91,31 @@ def test_compact_instruments_preserves_missing_symbols_and_marks_delist(tmp_path
 
     active = merged.filter(pl.col("symbol") == "600519.SH")
     assert active["delist_date"][0] is None
+
+
+def test_recompacting_one_snapshot_counts_its_absence_once(tmp_path):
+    cfg = Config(data_root=tmp_path / "data")
+    path = cfg.curated_root / "instruments" / "part-merged.parquet"
+    path.parent.mkdir(parents=True)
+    rows = [_instrument(f"600{i:03d}.SH", list_date=date(2000, 1, 1)) for i in range(100)]
+    pl.DataFrame(rows).write_parquet(path)
+    writer = StagingWriter(cfg.staging_root)
+    writer.write_batch("instruments", "run-a", "batch-0", pl.DataFrame(rows[1:]))
+    writer.write_batch("instruments", "run-b", "batch-0", pl.DataFrame(rows[1:]))
+
+    # A retry of run-a and a second run on the same day are the same evidence.
+    for run_id in ("run-a", "run-a", "run-b"):
+        _, findings = compact_instruments(
+            cfg.staging_root, cfg.curated_root, run_id, date(2024, 6, 28)
+        )
+        assert findings and findings[0]["check"] == "instruments_delist_pending"
+    missing = pl.read_parquet(path).filter(pl.col("symbol") == "600000.SH")
+    assert missing["delist_date"][0] is None
+
+    writer.write_batch("instruments", "run-c", "batch-0", pl.DataFrame(rows[1:]))
+    compact_instruments(cfg.staging_root, cfg.curated_root, "run-c", date(2024, 7, 1))
+    missing = pl.read_parquet(path).filter(pl.col("symbol") == "600000.SH")
+    assert missing["delist_date"][0] is not None
 
 
 def test_partial_instrument_snapshots_do_not_accumulate_delist_evidence(tmp_path):
@@ -385,90 +409,6 @@ def test_audit_emits_instruments_delist_suppressed_error(tmp_path):
     assert suppressed[0]["severity"] == "error"
 
 
-def test_tradable_universe_excludes_delisted_symbol(tmp_path):
-    root = tmp_path / "data"
-    cfg = Config(data_root=root)
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
-    pl.DataFrame(
-        [
-            _instrument("600519.SH", list_date=date(2001, 8, 27)),
-            _instrument(
-                "600000.SH",
-                list_date=date(1999, 11, 10),
-                delist_date=date(2024, 6, 27),
-            ),
-        ]
-    ).write_parquet(curated_path)
-
-    out = tradable_symbols_on_date(cfg, date(2024, 6, 28))
-    assert out is not None
-    assert set(out["symbol"].to_list()) == {"600519.SH"}
-
-
-def test_tradable_universe_uses_latest_status_fragment(tmp_path):
-    cfg = Config(data_root=tmp_path / "data")
-    instruments = cfg.curated_root / "instruments"
-    instruments.mkdir(parents=True)
-    pl.DataFrame([_instrument("600519.SH", list_date=date(2001, 8, 27))]).write_parquet(
-        instruments / "part-merged.parquet"
-    )
-    status = cfg.curated_root / "trading_status" / "trade_date=2024-06"
-    status.mkdir(parents=True)
-    base = {
-        "symbol": "600519.SH",
-        "trade_date": date(2024, 6, 28),
-        "source": "eastmoney",
-        "data_version": "v1",
-    }
-    pl.DataFrame(
-        [
-            {
-                **base,
-                "is_trading": False,
-                "status": "suspended",
-                "fetched_at": "2024-06-28T00:00:00+00:00",
-            }
-        ]
-    ).write_parquet(status / "part-old.parquet")
-    nested = status / ".fragments"
-    nested.mkdir()
-    pl.DataFrame(
-        [
-            {
-                **base,
-                "is_trading": True,
-                "status": "normal",
-                "fetched_at": "2024-06-28T01:00:00+00:00",
-            }
-        ]
-    ).write_parquet(nested / "part-new.parquet")
-
-    out = tradable_symbols_on_date(cfg, date(2024, 6, 28))
-
-    assert out is not None
-    assert out["symbol"].to_list() == ["600519.SH"]
-
-
-def test_tradable_universe_dedupes_nested_instrument_fragments(tmp_path):
-    cfg = Config(data_root=tmp_path / "data")
-    root = cfg.curated_root / "instruments"
-    root.mkdir(parents=True)
-    pl.DataFrame([_instrument("600519.SH", list_date=date(2001, 8, 27))]).write_parquet(
-        root / "part-merged.parquet"
-    )
-    nested = root / ".old-fragments"
-    nested.mkdir()
-    pl.DataFrame([_instrument("600519.SH", list_date=date(2001, 8, 27))]).write_parquet(
-        nested / "part-old.parquet"
-    )
-
-    out = tradable_symbols_on_date(cfg, date(2024, 6, 28))
-
-    assert out is not None
-    assert out["symbol"].to_list() == ["600519.SH"]
-
-
 def test_step_instrument_reads_preserve_nested_catalog_rows(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
     root = cfg.curated_root / "instruments"
@@ -512,82 +452,6 @@ def test_symbol_universe_ignores_padded_subscription_placeholders(tmp_path):
 
     assert load_symbols(cfg) == ["600519.SH"]
     assert instrument_metadata(cfg)["symbol"].to_list() == ["600519.SH"]
-
-
-def test_tradable_universe_excludes_cdr(tmp_path):
-    root = tmp_path / "data"
-    cfg = Config(data_root=root)
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
-    # exclusion is prefix-based, so even a stale asset_type="stock" row is dropped
-    pl.DataFrame(
-        [
-            _instrument("600519.SH", list_date=date(2001, 8, 27)),
-            _instrument("689009.SH", list_date=date(2020, 10, 29)),
-        ]
-    ).write_parquet(curated_path)
-
-    out = tradable_symbols_on_date(cfg, date(2024, 6, 28))
-    assert out is not None
-    assert set(out["symbol"].to_list()) == {"600519.SH"}
-
-
-def test_tradable_universe_excludes_etf(tmp_path):
-    root = tmp_path / "data"
-    cfg = Config(data_root=root)
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
-    pl.DataFrame(
-        [
-            _instrument("600519.SH", list_date=date(2001, 8, 27)),
-            _instrument("510300.SH", list_date=date(2012, 5, 28)),
-            _instrument("159915.SZ", list_date=date(2011, 12, 9)),
-        ]
-    ).write_parquet(curated_path)
-
-    out = tradable_symbols_on_date(cfg, date(2024, 6, 28))
-    assert out is not None
-    assert set(out["symbol"].to_list()) == {"600519.SH"}
-
-
-def test_strict_tradable_universe_requires_status_coverage(tmp_path):
-    cfg = Config(data_root=tmp_path / "data")
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
-    pl.DataFrame([_instrument("600519.SH", list_date=date(2001, 8, 27))]).write_parquet(
-        curated_path
-    )
-
-    with pytest.raises(UniverseCoverageError, match="trading_status coverage"):
-        tradable_symbols_on_date(cfg, date(2024, 6, 28), strict=True)
-
-
-def test_strict_tradable_universe_rejects_partial_status_coverage(tmp_path):
-    cfg = Config(data_root=tmp_path / "data")
-    curated_path = cfg.curated_root / "instruments" / "part-merged.parquet"
-    curated_path.parent.mkdir(parents=True)
-    pl.DataFrame(
-        [
-            _instrument("600519.SH", list_date=date(2001, 8, 27)),
-            _instrument("600000.SH", list_date=date(1999, 11, 10)),
-        ]
-    ).write_parquet(curated_path)
-    status_path = cfg.curated_root / "trading_status" / "trade_date=2024-06-28" / "part-0.parquet"
-    status_path.parent.mkdir(parents=True)
-    pl.DataFrame(
-        {
-            "symbol": ["600519.SH"],
-            "trade_date": [date(2024, 6, 28)],
-            "is_trading": [True],
-            "status": ["normal"],
-            "source": ["eastmoney"],
-            "data_version": ["v1"],
-            "fetched_at": [date(2024, 6, 28)],
-        }
-    ).write_parquet(status_path)
-
-    with pytest.raises(UniverseCoverageError, match=r"missing 1 symbol\(s\)"):
-        tradable_symbols_on_date(cfg, date(2024, 6, 28), strict=True)
 
 
 def test_tdx_instrument_frame_marks_cdr_asset_type():
@@ -947,9 +811,9 @@ def test_absence_does_not_delist_a_security_that_never_traded(tmp_path, pending_
     ).write_parquet(bars / "part-merged.parquet")
 
     writer = StagingWriter(staging)
-    for run in ("run-nt-1", "run-nt-2"):
+    for run, day in (("run-nt-1", date(2026, 9, 10)), ("run-nt-2", date(2026, 9, 11))):
         writer.write_batch("instruments", run, "batch-0", pl.DataFrame(filler))
-        compact_instruments(staging, curated, run, date(2026, 9, 10))
+        compact_instruments(staging, curated, run, day)
 
     out = pl.read_parquet(curated / "instruments" / "part-merged.parquet")
     marks = dict(zip(out["symbol"].to_list(), out["delist_date"].to_list(), strict=True))

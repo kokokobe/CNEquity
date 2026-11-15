@@ -7,7 +7,12 @@
 | `cne audit` | 条件 | 读取湖、输出审计；启用外部对照时访问源 |
 | `cne backfill` | 执行时 | 补历史并写暂存与发布数据；--plan 仅读配置和状态 |
 | `cne check` | 无 | 读取状态、新鲜度、审计结果与统计；统计过期时重算，--full 重跑全湖审计 |
-| `cne config` | 无 | create 写继承内置默认值的个人配置；upgrade 备份后补调度 step，--minimize 备份后改写为继承默认值；validate/diff/show/path 仅读 |
+| `cne config create` | 无 | 写一个继承内置默认值的个人配置；已存在时需 --force |
+| `cne config diff` | 无 | 只读：报告配置相对内置默认值缺少的步骤和设置 |
+| `cne config path` | 无 | 只读：显示生效的配置、来源和指向的湖 |
+| `cne config show` | 无 | 只读：打印生效配置，--defaults 列出全部默认值 |
+| `cne config upgrade` | 无 | 先备份再加入新版本的调度步骤；--minimize 改写为继承默认值；--dry-run 不写文件 |
+| `cne config validate` | 无 | 只读：校验配置 |
 | `cne contract diff` | 无 | 读取契约并输出差异 |
 | `cne contract show` | 无 | 读取契约；指定输出路径时写文件 |
 | `cne contract validate` | 无 | 校验契约 |
@@ -40,6 +45,8 @@
 | `cne repair layout` | 无 | 默认只预览；--apply 发布新版本，保留旧版本和重复观察证据 |
 | `cne repair payment-dates` | 仅 --apply 时 | 默认只读预览；--apply 用已审发行人公告（巨潮、北交所）与 Baostock 修复现金到账日，经回填门禁发布 |
 | `cne repair phantom-bars` | 执行时 | 预演也取数（baostock/tdx/qmt 核对该日无行）；--apply 在湖锁下删除无一手佐证的零成交或复制伪影行，发布新版本并登记负证据防重抓 |
+| `cne repair qmt-amounts` | 仅 --apply 时 | 默认只读预览；--apply 请求 BigQMT 桥核对 Sina 行的开高低收与成交量后只补成交额，不改价格与成交量 |
+| `cne repair qmt-bars` | 仅 --apply 时 | 默认只读预览；--apply 用 BigQMT 桥补缺失的北交所日线，只写湖里没有的键 |
 | `cne repair repartition` | 无 | 默认只读列出或预览；--apply 在湖锁下按登记粒度改写分区并整体换上 |
 | `cne repair status-traded` | 无 | 默认只读预览；--apply 用已提交成交日线补缺失状态键，ST 保持未知，发布新版本并保留旧版本 |
 | `cne repair stock-listing-dates` | 仅 --refresh-sources 联网 | 默认离线回放 IPO 日历；--apply 补官方上市事件证实的股票上市日期，经修复门禁发布并保留旧版本 |
@@ -55,6 +62,7 @@
 | `cne schedule status` | 无 | 只读：系统定时任务状态与最近一次检查 |
 | `cne serve` | 条件 | 启动湖面板。回环地址可从操作页发起白名单内的取数与日更；--read-only 关闭写入口；远程取数须 --allow-remote-ops；存储清理仍须网页确认；取数开关经预览确认后写回配置并备份，不因此启动取数 |
 | `cne snapshot create` | 无 | 创建本地快照 |
+| `cne snapshot delete` | 无 | 删除本地快照，并解除它带来的失效保留引用 |
 | `cne snapshot delta apply` | 无 | 应用本地增量包；--dry-run 仅校验 |
 | `cne snapshot delta create` | 无 | 创建本地增量包 |
 | `cne snapshot delta verify` | 无 | 校验本地增量包 |
@@ -71,13 +79,19 @@
 | `cne stats rebuild` | 无 | 重建本地统计 |
 | `cne stats show` | 无 | 读取本地统计；过期或明细视图需要时自动重算 |
 | `cne status` | 无 | 读取运行状态与数据集覆盖 |
-| `cne storage apply` | 无 | 复核版本计划并 mark；CLI purge 禁用，删除须在 serve 网页确认 |
+| `cne storage apply` | 无 | 已移除（随标记观察期一起）；只报错并说明替代做法 |
+| `cne storage catalog-retention` | 无 | 预演只读；--apply 让湖目录过期旧快照，并删除超过宽限期的文件 |
 | `cne storage explain` | 无 | 读取版本保留依据 |
-| `cne storage hold` | 无 | 增加对象保护并取消待删除标记 |
+| `cne storage hold` | 无 | 增加对象保护；自动清理不再删除它 |
 | `cne storage import` | 无 | 校验并登记引用清单；只增加保护 |
 | `cne storage inspect` | 无 | 读取版本与保留原因 |
-| `cne storage plan` | 无 | 校验保留依赖并保存版本计划；不删除数据 |
+| `cne storage merge-files` | 无 | 预演只读；--apply 合并多文件分区并发布新版本，行内容不变 |
+| `cne storage plan` | 无 | 预览自动清理现在会删除哪些代；不删除数据 |
 | `cne storage raw-external` | 无 | 登记外置原文目录；本地保留来源记录，不移动或删除文件 |
+| `cne storage refresh` | 无 | 重新扫描引用目录，为其中提到的版本增加保留；不会解除保留 |
+| `cne storage release` | 无 | 解除指定版本的手动保留与失效引用；案例依赖和仍有效的引用保留 |
+| `cne storage sync-catalog` | 无 | 把湖目录同步到已发布版本；只读版本库，只写 lake/ 目录 |
+| `cne storage verify-catalog` | 无 | 只读；核对发布进湖目录的每个修订，其快照里的行与发布时记录的摘要是否一致 |
 | `cne ths-official backfill` | 执行时 | 调用凭证源并补缺 |
 | `cne ths-official capture` | 执行时 | 调用凭证源并写对照证据 |
 | `cne ths-official repair-bars` | 执行时 | 预演也取数；--apply 写修复 |

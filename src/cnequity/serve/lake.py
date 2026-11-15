@@ -36,14 +36,14 @@ from cnequity.domain.datasets import (
     DATASETS,
     TIER_LABELS,
     TIERS,
-    empty_freshness_label,
-    freshness_state,
     history_mode_for,
-    is_dataset_enabled,
 )
-from cnequity.domain.market_time import is_session_final, shanghai_today
+from cnequity.domain.market_time import shanghai_today
 from cnequity.domain.partitions import parse_partition
 from cnequity.i18n import _, current_language
+from cnequity.orchestrator.run_window import current_anchor
+from cnequity.quality.freshness import dataset_freshness
+from cnequity.sqlite_readonly import connect_readonly
 from cnequity.storage.stats import (
     load_partition_stats,
     load_provenance_stats,
@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 # The catalog walks partition directories. Cheap, but the overview page fans out
 # to several endpoints at once and they would each redo it.
 _CACHE_TTL_SECONDS = 30.0
+
 
 # Heatmap cell alphabet. One char per (dataset, day) keeps a 40x250 grid a few
 # kilobytes instead of ten thousand JSON objects.
@@ -173,6 +174,7 @@ class LakeView:
         self._lock = threading.Lock()
         self._cache: dict[str, _Cached] = {}
         self._inflight: dict[str, threading.Event] = {}
+        self._session_days_cache: dict[str, tuple[object, frozenset[date]]] = {}
         self._refresh_lock = threading.Lock()
         self._refreshing = False
         self.maintenance_gate = None
@@ -279,20 +281,8 @@ class LakeView:
     # --- primitives --------------------------------------------------------
 
     def anchor(self) -> date:
-        """Last trading day — the date freshness is judged against."""
-
-        def _build() -> date:
-            from cnequity.steps.common import is_trading_day
-
-            today = shanghai_today()
-            day = today if is_session_final(today) else today - timedelta(days=1)
-            for _day in range(15):
-                if is_trading_day(self.config, day):
-                    return day
-                day -= timedelta(days=1)
-            return shanghai_today()
-
-        return self._cached("anchor", _build)
+        """Last trading day, the date freshness is judged against (``current_anchor``)."""
+        return self._cached("anchor", lambda: current_anchor(self.config))
 
     def _catalog(self) -> pl.DataFrame:
         """``list_datasets()`` joined with the measured rows and bytes."""
@@ -333,20 +323,8 @@ class LakeView:
         return self._cached("health_findings", _build)
 
     def _freshness_of(self, row: dict, anchor: date) -> str:
-        """fresh / STALE / empty / n/a, on the same rules as ``cne status``."""
-        if not row["has_data"]:
-            # A demo or sample lake leaves most of the registry empty on
-            # purpose. `cne status` calls those n/a; reporting them here as
-            # empty-and-required painted a first-run lake red.
-            if getattr(self.config, "lake_profile", None) in {"demo", "sample"}:
-                return "n/a"
-            return empty_freshness_label(row["dataset"])
-        if not is_dataset_enabled(row["dataset"], self.config):
-            return "n/a"
-        if not row["watermarked"]:
-            return "n/a"
-        mark = row["watermark"] or row["coverage_end"]
-        return freshness_state(row["dataset"], mark, anchor, self.config)
+        """The label ``cne status --datasets`` prints, in lower case."""
+        return dataset_freshness(self.config, row, anchor)
 
     def _rows(self) -> list[dict]:
         """One enriched dict per registered dataset."""
@@ -394,10 +372,14 @@ class LakeView:
             "stale": counts.get("stale", 0),
             "empty": counts.get("empty", 0),
             # Registered, permanently sourceless (see `empty_freshness_label`).
-            # Counted apart from `empty` so the four buckets still add up to
+            # Counted apart from `empty` so the buckets still add up to
             # `datasets` and nothing reads it as work someone forgot to do.
             "no_source": counts.get("no source", 0),
             "not_applicable": counts.get("n/a", 0),
+            # See `dataset_freshness`: not owed anything, but not current either.
+            "retired": counts.get("retired", 0),
+            "removed": counts.get("removed", 0),
+            "sample": counts.get("sample", 0),
             "stale_datasets": sorted(r["dataset"] for r in rows if r["freshness"] == "stale"),
             # Empty is not automatically a problem: an opt-in dataset nobody
             # enabled and a required one that failed look identical on disk.
@@ -498,6 +480,54 @@ class LakeView:
             .to_dicts()
         )
 
+    def _session_days(self, spec) -> frozenset[date] | None:
+        """Days *spec* holds rows on, for a session dataset not partitioned by day.
+
+        None when the directory names already answer it (day partitions) or the
+        dataset is not judged per session: the registry says which are, through
+        ``session_rows`` or ``coverage_mode="session_dense"``. A month or year
+        directory says nothing about one missing day inside it, so these read
+        the days that actually hold rows. Cached per committed generation, so a
+        dashboard pays one column scan per publish rather than per request.
+        """
+        judged_per_session = spec.session_rows or spec.coverage_mode == "session_dense"
+        if not judged_per_session or spec.partition_granularity == "day":
+            return None
+        from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+        from cnequity.storage.locator import logical_root
+        from cnequity.storage.revisions import RevisionStore
+
+        root = logical_root(self.config, spec)
+        pointer = RevisionStore(
+            self.config.meta_root,
+            self.config.curated_root,
+            self.config.derived_root,
+            create=False,
+        ).current_pointer(spec.name)
+        key = (pointer or {}).get("revision_id") or (
+            root.stat().st_mtime_ns if root.exists() else None
+        )
+        with self._lock:
+            hit = self._session_days_cache.get(spec.name)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        if not dataset_has_parquet(root):
+            days: frozenset[date] = frozenset()
+        else:
+            column = spec.partition_col
+            frame = (
+                scan_parquet_root(
+                    root, partition_col=column, dataset=spec.name, meta_root=self.config.meta_root
+                )
+                .select(column)
+                .unique()
+                .collect()
+            )
+            days = frozenset(frame[column].drop_nulls().to_list())
+        with self._lock:
+            self._session_days_cache[spec.name] = (key, days)
+        return days
+
     def _gaps(self, spec, parts: list[dict]) -> dict:
         """Periods inside the covered span that hold no partition.
 
@@ -512,8 +542,13 @@ class LakeView:
         present = {p["partition"] for p in dated}
         first, last = dated[0]["period_start"], max(p["period_end"] for p in dated)
         missing: list[str] = []
+        session_days = self._session_days(spec)
+        if session_days is not None:
+            present = {day.isoformat() for day in session_days}
+            if session_days:
+                first, last = min(session_days), max(session_days)
 
-        if spec.partition_granularity == "day":
+        if spec.partition_granularity == "day" or session_days is not None:
             # Only sessions count as missing; a weekend is not a gap.
             from cnequity.query.calendar import _load_trading_calendar_df
 
@@ -543,7 +578,7 @@ class LakeView:
         return {
             "missing": missing[:60],
             "total": len(missing),
-            "unit": spec.partition_granularity,
+            "unit": "day" if session_days is not None else spec.partition_granularity,
         }
 
     def _resample_backlog(self, dataset: str) -> dict | None:
@@ -561,7 +596,7 @@ class LakeView:
     ) -> list[dict]:
         """What to run, and why. ``op`` is set only when the operations page can start it."""
         from cnequity.domain.datasets import RESAMPLED_MINUTE_DATASETS
-        from cnequity.serve.ops.catalog import DERIVE_NAMES, backfill_datasets
+        from cnequity.ops.catalog import DERIVE_NAMES, backfill_datasets
 
         name = spec.name
         out: list[dict] = []
@@ -762,7 +797,7 @@ class LakeView:
             return []
         conn = None
         try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn = connect_readonly(path)
             conn.row_factory = sqlite3.Row
             with conn:
                 return [dict(row) for row in conn.execute(sql, params).fetchall()]
@@ -789,7 +824,7 @@ class LakeView:
             return ()
         conn = None
         try:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn = connect_readonly(path)
             conn.row_factory = sqlite3.Row
             orphans, _locked = Manifest.orphaned_running_runs(
                 conn,
@@ -869,6 +904,75 @@ class LakeView:
             (*status_params, *bound, limit, offset),
         )
         return total, self._decorate_runs(runs), None
+
+    def daily_matrix(self, sessions: int = 14) -> dict:
+        """The latest attempt of each ``daily:*`` group for the newest sessions.
+
+        A session is a ``trade_date`` some daily run recorded. Skipped runs (a
+        holiday, a session another run already covered) are not attempts and
+        do not add a column. ``attempts`` counts every try of that group on
+        that session, so a retried cell can say so.
+        """
+        ignored = ",".join("?" * len(_NON_ATTEMPT_STATUSES))
+        status, status_params = self._status_sql(self._orphaned_runs())
+        rows = self._manifest_rows(
+            f"""
+            WITH dated AS (
+                SELECT run_id, job_name, {status} AS status, started_at, finished_at,
+                       rows_written, json_extract(metadata_json, '$.trade_date') AS trade_date
+                FROM ingestion_runs
+                WHERE job_name LIKE 'daily:%'
+            ),
+            attempts AS (
+                SELECT * FROM dated
+                WHERE trade_date IS NOT NULL AND status NOT IN ({ignored})
+            ),
+            days AS (
+                SELECT DISTINCT trade_date FROM attempts ORDER BY trade_date DESC LIMIT ?
+            ),
+            ranked AS (
+                SELECT attempts.*,
+                       COUNT(*) OVER (PARTITION BY job_name, trade_date) AS tries,
+                       MIN(started_at) OVER (PARTITION BY job_name, trade_date) AS first_try,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY job_name, trade_date
+                           ORDER BY started_at DESC, run_id DESC
+                       ) AS rn
+                FROM attempts
+                WHERE trade_date IN (SELECT trade_date FROM days)
+            )
+            SELECT run_id, job_name, status, started_at, finished_at, rows_written,
+                   trade_date, tries, first_try
+            FROM ranked WHERE rn = 1
+            ORDER BY trade_date, started_at
+            """,
+            (*status_params, *_NON_ATTEMPT_STATUSES, sessions),
+        )
+        days = sorted({str(row["trade_date"]) for row in rows})
+        # Groups in the order they first ran on the newest session they appear in;
+        # a retry later that day does not move a group down.
+        first_seen: dict[str, tuple[str, str]] = {}
+        for row in rows:
+            group = str(row["job_name"]).removeprefix("daily:")
+            key = (str(row["trade_date"]), str(row["first_try"] or ""))
+            seen = first_seen.get(group)
+            if seen is None or key[0] > seen[0] or (key[0] == seen[0] and key[1] < seen[1]):
+                first_seen[group] = key
+        groups = sorted(first_seen, key=lambda name: (first_seen[name][1][11:], name))
+        cells = [
+            {
+                "group": str(row["job_name"]).removeprefix("daily:"),
+                "trade_date": str(row["trade_date"]),
+                "status": row["status"],
+                "run_id": row["run_id"],
+                "attempts": int(row["tries"] or 1),
+                "rows_written": row["rows_written"],
+                "started_at": row["started_at"],
+                "finished_at": row["finished_at"],
+            }
+            for row in rows
+        ]
+        return {"sessions": days, "groups": groups, "cells": cells}
 
     def _open_attention_runs(self) -> list[dict]:
         """Latest still-open attempt of each job, newest first."""
@@ -1266,9 +1370,14 @@ class LakeView:
             }
 
         values = [p["partition"] for p in reversed(parts) if p["partition"] is not None]
+        session_days = self._session_days(spec)
+        if session_days is not None:
+            values = [day.isoformat() for day in sorted(session_days, reverse=True)]
         if spec.partition_col == "report_period":
             kind = "report_period"
-        elif spec.partition_granularity == "day" and spec.partition_col == "trade_date":
+        elif session_days is not None or (
+            spec.partition_granularity == "day" and spec.partition_col == "trade_date"
+        ):
             kind = "trading_day"
         elif spec.partition_granularity == "day":
             kind = "event_day"
@@ -1280,7 +1389,7 @@ class LakeView:
             note = _(
                 "snapshot_only: each run lands one snapshot of that day. A day that did not run has no snapshot and cannot be made up; replaying would fabricate rows. The list only has dates that really exist."
             )
-        elif spec.partition_granularity != "day":
+        elif spec.partition_granularity != "day" and session_days is None:
             note = _(
                 "Partitioned by {partition_granularity}: pick a period to get back all its rows."
             ).format(partition_granularity=spec.partition_granularity)
@@ -1323,9 +1432,9 @@ class LakeView:
 
         if period:
             part = parse_partition(period)
-            if spec.partition_col == "report_period":
-                # A String column: the period *is* the value, and a date range
-                # over it would compare text to dates.
+            if spec.partition_col == "report_period" and not (spec.pit and part):
+                # A String column: the period *is* the value, filtered below.
+                # A PIT load maps its dates to report-period labels itself.
                 pass
             elif part is None:
                 raise ValueError(f"{period!r} is not a period for {dataset}")
@@ -1338,6 +1447,7 @@ class LakeView:
             kwargs["pit_mode"] = pit_mode or "best_effort"
         if adjust:
             kwargs["adjust"] = adjust
+        self._refuse_oversized_page(dataset, kwargs, period=period)
 
         try:
             adjustment = None
@@ -1367,6 +1477,54 @@ class LakeView:
             "limit": limit,
             "adjustment": adjustment,
         }
+
+    def _refuse_oversized_page(self, dataset: str, kwargs: dict, *, period: str | None) -> None:
+        """Refuse a page whose read would not be bounded, the way MCP does.
+
+        ``load()`` holds the whole selection before the page is cut: one
+        ``trade_ticks`` day peaked at 5.2 GB for 200 rows, and a request with
+        no period would select all of it. A point-in-time read is sized by the
+        partitions ``load()`` scans for it; a report-period read of any other
+        dataset loads the whole dataset whatever the period, so it is sized whole.
+        """
+        from cnequity.query.read_budget import oversized_read
+        from cnequity.query.reader import pit_scan_window
+
+        spec = DATASETS[dataset]
+        start, end = kwargs.get("start"), kwargs.get("end")
+        if spec.pit:
+            start, end = pit_scan_window(dataset, start, end, kwargs.get("as_of"))
+            # Whether a period would narrow the scan at all.
+            day = date.today()
+            whole = pit_scan_window(dataset, day, day, day) == (None, None)
+        else:
+            whole = spec.partition_col == "report_period"
+        if whole:
+            start = end = None
+        over = oversized_read(
+            self.config, dataset, start=start, end=end, symbols=kwargs.get("symbols")
+        )
+        if over is None:
+            return
+        values = {
+            "dataset": dataset,
+            "size": f"{over.selected_rows:,}",
+            "budget": f"{over.budget_rows:,}",
+        }
+        if not whole and not period and over.fits:
+            raise ValueError(
+                _(
+                    "{dataset} would read {size} rows for this page (budget {budget}), "
+                    "and every row is held in memory before the page is cut. "
+                    "Pick a period or enter a symbol."
+                ).format(**values)
+            )
+        raise ValueError(
+            _(
+                "{dataset} would read {size} rows for this page (budget {budget}), "
+                "and every row is held in memory before the page is cut. Enter a symbol."
+            ).format(**values)
+        )
 
     def heatmap(self, *, days: int = 90) -> dict:
         """Coverage grid: one row per dataset, one cell per recent trading day.
@@ -1406,6 +1564,9 @@ class LakeView:
         for row in self._rows():
             name = row["dataset"]
             intervals = sorted(spans.get(name, []))
+            session_days = self._session_days(DATASETS[name])
+            if session_days is not None:
+                intervals = sorted((day, day) for day in session_days)
             if row["granularity"] is None:
                 cells = CELL_UNPARTITIONED * len(trading_days)
             elif not intervals:

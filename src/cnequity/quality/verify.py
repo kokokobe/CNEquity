@@ -42,9 +42,9 @@ from cnequity.domain.datasets import (
     DatasetSpec,
     history_mode_for,
     is_dataset_enabled,
-    is_stale,
     staleness_counts_trading_sessions,
 )
+from cnequity.quality.freshness import is_stale
 from cnequity.query.parquet_scan import (
     dataset_has_parquet,
     list_partitions,
@@ -52,7 +52,9 @@ from cnequity.query.parquet_scan import (
     scan_parquet_root,
     uses_hive_partitions,
 )
+from cnequity.storage.locator import logical_root
 from cnequity.storage.observation import freshness_mark
+from cnequity.storage.published import catalog_published, published
 
 logger = logging.getLogger(__name__)
 
@@ -136,8 +138,7 @@ def _effective_anchor(spec: DatasetSpec, anchor: date) -> date:
 
 
 def _dataset_root(config: Config, spec: DatasetSpec):
-    root = config.derived_root if spec.layer == "derived" else config.curated_root
-    return root / spec.name
+    return logical_root(config, spec)
 
 
 def _nonempty_day_partition_dates(root, partition_col: str) -> list[date]:
@@ -182,23 +183,55 @@ def _covered_days(config: Config, spec: DatasetSpec) -> list[date]:
     if (
         spec.name != "daily_bars"
         and spec.partition_granularity == "day"
+        and catalog_published(config, spec.name) is None
         and uses_hive_partitions(root, spec.partition_col)
         and not list(root.glob("*.parquet"))
     ):
         return _nonempty_day_partition_dates(root, spec.partition_col)
     if not dataset_has_parquet(root):
         return []
-    lf = scan_parquet_root(
-        root,
-        partition_col=spec.partition_col,
-        hive=False,
-        traded_only=spec.name == "daily_bars",
+    return _scanned_covered_days(config, spec, root)
+
+
+def _scanned_covered_days(config: Config, spec: DatasetSpec, root) -> list[date]:
+    """Dates present in a dense dataset, one partition at a time, cached.
+
+    The key of every dense dataset includes its partition column, so a date's
+    rows — and the dedupe that decides whether ``daily_bars`` traded that day —
+    never span partitions. Decoding all 19M daily bars on every compact (~6 s)
+    is therefore the same answer as decoding only the partitions whose files
+    changed; see ``storage.partition_cache``.
+    """
+
+    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
+    from cnequity.query.parquet_scan import _scan_parquet_paths
+    from cnequity.storage.partition_cache import cached_partition_values
+
+    store = published(config, spec.name)
+    partitions = {group.key: list(group.files) for group in store.groups}
+    if store.from_catalog and not store.unique_keys:
+        # A key's rows can sit in several catalog files; dedupe needs them together.
+        partitions = {"": store.files}
+    column = spec.partition_col
+    traded_only = spec.name == "daily_bars"
+
+    def dates_in(files: list) -> list[str]:
+        lf = _scan_parquet_paths(files, hive=False)
+        names = set(lf.collect_schema().names())
+        if column not in names:
+            return []
+        if traded_only:
+            if {"symbol", "trade_date"} <= names:
+                lf = dedupe_lazy_by_primary_key(lf, "daily_bars")
+            if "volume" in names:
+                lf = lf.filter((pl.col("volume") > 0) | pl.col("volume").is_null())
+        values = lf.select(column).drop_nulls().unique().collect()[column].to_list()
+        return sorted(value.isoformat() for value in values)
+
+    answers = cached_partition_values(
+        config.meta_root, store.root, f"covered_days-{spec.name}", partitions, dates_in
     )
-    if spec.partition_col not in lf.collect_schema().names():
-        return []
-    return sorted(
-        lf.select(spec.partition_col).drop_nulls().unique().collect()[spec.partition_col].to_list()
-    )
+    return sorted({date.fromisoformat(day) for days in answers.values() for day in days})
 
 
 def _complete_derived_days(config: Config, spec: DatasetSpec) -> list[date]:

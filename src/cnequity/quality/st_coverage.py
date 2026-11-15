@@ -22,9 +22,9 @@ from typing import Any
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.domain.market_profile import unserved_exchanges
 from cnequity.domain.symbols import is_all_a_symbol, is_cdr_symbol, parse_symbol
-from cnequity.query.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.query.parquet_scan import (
     collect_parquet_root,
     dataset_has_parquet,
@@ -77,24 +77,11 @@ def symbol_scope_hash(symbols: list[str]) -> str:
 
 
 def _trading_status_fingerprint(config: Config, read_context: ReadContext | None = None) -> str:
-    """Fingerprint Parquet layout metadata for receipt-cache invalidation."""
-    root = read_root(config, "trading_status", read_context)
-    if not root.exists():
-        return "missing"
-    entries: list[tuple[str, int, int]] = []
-    for path in sorted(root.rglob("*.parquet")):
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        entries.append(
-            (
-                path.relative_to(root).as_posix(),
-                int(stat.st_size),
-                int(stat.st_mtime_ns),
-            )
-        )
-    return _canonical_hash({"root": str(root.resolve()), "files": entries})
+    """Identity of the published trading_status files, for receipt-cache invalidation."""
+    from cnequity.storage.published import published
+
+    store = published(config, "trading_status", read_context)
+    return store.identity() if store.groups else "missing"
 
 
 def current_st_universe(
@@ -156,7 +143,7 @@ def current_st_universe(
         ]
 
     bars_root = read_root(config, "daily_bars", read_context)
-    if bars_root.exists() and any(bars_root.rglob("*.parquet")):
+    if dataset_has_parquet(bars_root, committed=False):
         try:
             # Let the partition-aware scanner prune the requested bar window
             # and build one schema-aware lazy plan. The previous per-file
@@ -555,16 +542,21 @@ def _st_row_counts(
     """Count persisted Baostock facts in curated plus one resumable run."""
     if not symbols:
         return {}
-    files = list(read_root(config, "trading_status", read_context).rglob("*.parquet"))
+    from cnequity.storage.published import published
+
+    scans = [published(config, "trading_status", read_context).scan()]
     if staging_run_id:
         from cnequity.storage import StagingWriter
 
-        files.extend(
-            StagingWriter(config.staging_root).list_run_files("trading_status", staging_run_id)
-        )
-    if not files:
+        staged = StagingWriter(config.staging_root).list_run_files("trading_status", staging_run_id)
+        if staged:
+            scans.append(
+                scan_parquet_files(staged, missing_columns="insert", extra_columns="ignore")
+            )
+    scans = [scan for scan in scans if scan is not None]
+    if not scans:
         return {}
-    frame = scan_parquet_files(files, missing_columns="insert", extra_columns="ignore")
+    frame = scans[0] if len(scans) == 1 else pl.concat(scans, how="diagonal_relaxed")
     schema = frame.collect_schema().names()
     frame = frame.filter(
         pl.col("symbol").is_in(sorted(symbols)),
@@ -675,6 +667,48 @@ def publish_bse_st_observation_receipt(config: Config) -> Path | None:
     universe = getattr(config, "ingest_universe", "all_a")
     if universe not in ST_EVIDENCE_COMPATIBLE_UNIVERSES:
         universe = "all_a"
+    # Everything below reads only these three datasets. Every compact used to
+    # rebuild the receipt from them (~5 s), and almost every compact leaves
+    # them where they were; a lake without revision pointers always rebuilds.
+    inputs = _bse_observation_inputs(config, universe)
+    marker = config.meta_root / "state" / ST_COVERAGE_CLAIM / "bse_observation_inputs.json"
+    if inputs is not None:
+        try:
+            previous = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = {}
+        if previous.get("inputs") == inputs:
+            receipt = previous.get("receipt")
+            if receipt is None:
+                return None
+            if Path(receipt).is_file():
+                return Path(receipt)
+    published = _publish_bse_st_observation_receipt(config, universe)
+    if inputs is not None:
+        _atomic_json(
+            marker, {"inputs": inputs, "receipt": None if published is None else str(published)}
+        )
+    return published
+
+
+def _bse_observation_inputs(config: Config, universe: str) -> dict | None:
+    """Revision identity of what the BJ observation receipt is built from."""
+    from cnequity.storage.revisions import RevisionStore
+
+    store = RevisionStore(config.meta_root, config.curated_root, config.derived_root, create=False)
+    identity: dict = {"universe": universe, "evidence_version": ST_EVIDENCE_VERSION}
+    for dataset in ("instruments", "daily_bars", "trading_status"):
+        try:
+            pointer = store.current_pointer(dataset)
+        except Exception:  # noqa: BLE001 — an unreadable pointer means "rebuild"
+            return None
+        if not pointer or not pointer.get("revision_id"):
+            return None
+        identity[dataset] = pointer["revision_id"]
+    return identity
+
+
+def _publish_bse_st_observation_receipt(config: Config, universe: str) -> Path | None:
     symbols = current_st_universe(config, universe=universe)
     window = bse_st_observed_window(config, symbols)
     if window is None:

@@ -42,7 +42,7 @@ hide:
   </section>
 
   <section class="cne-metrics" aria-label="覆盖范围">
-    <div><strong>55</strong><span>登记数据集，47 个采集 + 8 个派生</span></div>
+    <div><strong>86</strong><span>登记数据集，78 个采集 + 8 个派生</span></div>
     <div><strong>沪深京</strong><span>股票、指数、ETF / LOF，可选商品期货与期权</span></div>
     <div><strong>Parquet</strong><span>开放文件；Python、DuckDB、Polars 和只读 MCP 读同一份</span></div>
     <a href="datasets/catalog/">看完整目录 →</a>
@@ -135,7 +135,7 @@ cne check</code></pre>
           <span>01</span>
           <div>
             <h3>注册不等于已采集</h3>
-            <p>目前登记 57 个数据集（49 个 curated + 8 个 derived），其中有可选和占位入口。安装不会附带行情。</p>
+            <p>目前登记 86 个数据集（78 个 curated + 8 个 derived），其中有可选和占位入口。安装不会附带行情。</p>
             <a href="datasets/catalog/">看数据集目录</a>
           </div>
         </article>

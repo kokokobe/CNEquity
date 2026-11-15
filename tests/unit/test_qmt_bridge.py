@@ -23,6 +23,7 @@ from cnequity.adapters.qmt_bridge import (
 from cnequity.config import Config
 from cnequity.domain.schemas import data_version_for, with_provenance
 from cnequity.orchestrator.worker_pool import _fetch_daily_bars_with_priority
+from cnequity.run_scope import set_backfill
 from cnequity.steps import events, reference
 
 
@@ -869,10 +870,13 @@ def test_instruments_step_raises_when_tdx_fails_and_qmt_disabled(tmp_path, monke
 
 def test_corporate_actions_backfill_prefers_clean_qmt_sweep(tmp_path, monkeypatch):
     cfg = Config(data_root=tmp_path / "lake", raw_archive_enabled=False)
-    cfg._backfill = True
-    cfg._backfill_start = date(2024, 1, 1)
-    cfg._backfill_end = date(2026, 12, 31)
-    cfg._backfill_symbols = ["600000.SH"]
+    set_backfill(
+        cfg,
+        active=True,
+        start=date(2024, 1, 1),
+        end=date(2026, 12, 31),
+        symbols=["600000.SH"],
+    )
     cfg.qmt_bridge_enabled = True
     qmt_frame = with_provenance(
         pl.DataFrame(

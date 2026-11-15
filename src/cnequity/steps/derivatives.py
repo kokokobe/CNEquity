@@ -50,6 +50,7 @@ from cnequity.domain.datasets import is_dataset_enabled
 from cnequity.domain.derivatives import PUBLISHED_FUTURES_ANOMALIES
 from cnequity.orchestrator.outcomes import SourceUnavailableError, error_kind
 from cnequity.orchestrator.registry import register_step
+from cnequity.run_scope import backfill_of, run_flags_of, set_backfill
 from cnequity.steps.common import walk_day_backfill
 from cnequity.steps.http_common import run_incremental_fetched, write_fetched
 
@@ -147,7 +148,7 @@ def fetch_session(
         if (
             exchange == "DCE"
             and config.futures_dce_route == "sina"
-            and not getattr(config, "_derivatives_refresh", False)
+            and not run_flags_of(config).derivatives_refresh
         ):
             from cnequity.domain.market_time import shanghai_today
             from cnequity.storage.derivative_evidence import session_matches
@@ -229,20 +230,18 @@ def fetch_session(
 
 def _completed_sessions(config: Config, kind: Kind, days: list[date]) -> set[date]:
     """Sessions where every exchange expected that day already has rows."""
-    from cnequity.storage.read_context import read_root
+    from cnequity.storage.published import published
 
-    root = read_root(config, _BARS_DATASET[kind])
-    files = list(root.glob("**/*.parquet")) if root.exists() else []
-    if not files:
+    bars = published(config, _BARS_DATASET[kind]).scan()
+    if bars is None:
         return set()
-    from cnequity.query.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import scan_parquet_files
+    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
     from cnequity.storage.derivative_evidence import session_matches
 
-    if getattr(config, "_derivatives_refresh", False):
+    if run_flags_of(config).derivatives_refresh:
         return set()
     frame = dedupe_lazy_by_primary_key(
-        scan_parquet_files(files).filter(pl.col("trade_date").is_in(days)), _BARS_DATASET[kind]
+        bars.filter(pl.col("trade_date").is_in(days)), _BARS_DATASET[kind]
     ).collect()
     return {
         day
@@ -286,20 +285,24 @@ def _run_bars(config: Config, trade_date: date, run_id: str, kind: Kind) -> dict
     dataset = _BARS_DATASET[kind]
     if not is_dataset_enabled(dataset, config):
         return _disabled(dataset)
-    if getattr(config, "_derivative_http_run", None) != getattr(
-        config, "_derivative_batch", run_id
-    ):
-        config._derivative_http_run = getattr(config, "_derivative_batch", run_id)
-        config._derivative_refreshed_requests = set()
-        config._derivative_blocked_hosts = set()
+    # futures_bars and option_bars run side by side and share these caches;
+    # initialise them atomically so one cannot reset what the other recorded.
+    from cnequity.run_scope import ensure_run_scoped
+
+    ensure_run_scoped(
+        config,
+        "_derivative_http_run",
+        (run_flags_of(config).derivative_batch or run_id),
+        {"_derivative_refreshed_requests": set, "_derivative_blocked_hosts": set},
+    )
     findings: list[dict] = []
-    if getattr(config, "_backfill", False):
+    if backfill_of(config).active:
         floor = earliest_session(config, kind)
         if floor is None:
             return {"rows_read": 0, "rows_written": 0, "note": "no enabled exchange lists these"}
-        start = getattr(config, "_backfill_start", None)
+        start = backfill_of(config).start
         if start is not None and start < floor:
-            config._backfill_start = floor
+            set_backfill(config, start=floor)
         result = walk_day_backfill(
             config,
             trade_date,
@@ -341,25 +344,86 @@ def step_futures_bars(config: Config, trade_date: date, run_id: str, context: di
 
 @register_step("option_bars", group="derivatives")
 def step_option_bars(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    """Per-contract option daily bars from the exchanges' session files."""
+    """Per-contract option daily bars from the exchanges' session files.
+
+    ``cne backfill option_bars --source tushare`` instead fills the SSE/SZSE
+    ETF options, which no exchange archive covers.
+    """
+    if backfill_of(config).active and run_flags_of(config).option_source == "tushare":
+        return _backfill_etf_options(config, trade_date, run_id)
     return _run_bars(config, trade_date, run_id, "options")
 
 
-def _scan_bars(config: Config, dataset: str, run_id: str | None = None) -> pl.LazyFrame | None:
-    from cnequity.storage.read_context import read_root
+def _backfill_etf_options(config: Config, trade_date: date, run_id: str) -> dict:
+    """SSE/SZSE ETF option bars and contracts from Tushare (optional token)."""
+    from cnequity.adapters.tushare.client import tushare_enabled
+    from cnequity.adapters.tushare.etf_options import (
+        ETF_OPTIONS_FLOOR,
+        fetch_contracts,
+        fetch_day,
+    )
+    from cnequity.adapters.tushare.etf_options import (
+        SOURCE as TUSHARE,
+    )
+    from cnequity.orchestrator.outcomes import SourceUnavailableError
+    from cnequity.steps.common import walk_day_backfill
 
-    root = read_root(config, dataset)
-    files = list(root.glob("**/*.parquet")) if root.exists() else []
+    if not tushare_enabled(config):
+        raise SourceUnavailableError("option_bars: --source tushare needs a Tushare token")
+    contracts = fetch_contracts(config)
+    if contracts.is_empty():
+        raise SourceUnavailableError("option_bars: tushare returned no ETF option contracts")
+    written = write_fetched(config, run_id, "option_contracts", contracts, source=TUSHARE)
+    result = walk_day_backfill(
+        config,
+        trade_date,
+        run_id,
+        "option_bars",
+        lambda day: fetch_day(day, contracts, config=config),
+        source=TUSHARE,
+        floor=ETF_OPTIONS_FLOOR,
+        existing_dates_fn=lambda days: _etf_option_days(config, days),
+        allow_empty_days=True,
+    )
+    result["contracts_written"] = written.get("rows_written", 0)
+    return result
+
+
+def _etf_option_days(config: Config, days: list[date]) -> set[date]:
+    """Sessions that already hold SSE/SZSE option rows (resume point)."""
+    from cnequity.adapters.tushare.etf_options import ETF_OPTION_EXCHANGES
+
+    bars = _scan_bars(config, "option_bars")
+    if bars is None or not days:
+        return set()
+    return set(
+        bars.filter(
+            pl.col("exchange").is_in(list(ETF_OPTION_EXCHANGES))
+            & pl.col("trade_date").is_between(min(days), max(days))
+        )
+        .select("trade_date")
+        .unique()
+        .collect()["trade_date"]
+        .to_list()
+    )
+
+
+def _scan_bars(config: Config, dataset: str, run_id: str | None = None) -> pl.LazyFrame | None:
+    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
+    from cnequity.query.parquet_scan import scan_parquet_files
+    from cnequity.storage.published import published
+
+    scans = [published(config, dataset).scan()]
     if run_id is not None:
         from cnequity.storage.parquet import StagingWriter
 
-        files.extend(StagingWriter(config.staging_root).list_run_files(dataset, run_id))
-    if not files:
+        staged = StagingWriter(config.staging_root).list_run_files(dataset, run_id)
+        scans.append(scan_parquet_files(staged) if staged else None)
+    scans = [scan for scan in scans if scan is not None]
+    if not scans:
         return None
-    from cnequity.query.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import scan_parquet_files
-
-    return dedupe_lazy_by_primary_key(scan_parquet_files(files), dataset)
+    frame = scans[0] if len(scans) == 1 else pl.concat(scans, how="diagonal_relaxed")
+    return dedupe_lazy_by_primary_key(frame, dataset)
 
 
 def _reference(config: Config, bars: pl.LazyFrame, findings: list[dict], dataset: str):
@@ -370,8 +434,8 @@ def _reference(config: Config, bars: pl.LazyFrame, findings: list[dict], dataset
         .select("exchange", "trade_date")
         .unique()
     )
-    start = getattr(config, "_backfill_start", None)
-    end = getattr(config, "_backfill_end", None)
+    start = backfill_of(config).start
+    end = backfill_of(config).end
     if start is not None or end is not None:
         if start is not None:
             selected = selected.filter(pl.col("trade_date") >= start)
@@ -466,6 +530,12 @@ def _run_contracts(config: Config, run_id: str, dataset: str) -> dict:
     bars = _scan_bars(config, "option_bars" if kind == "option" else "futures_bars", run_id)
     if bars is None:
         return {"rows_read": 0, "rows_written": 0, "note": "no bars observed yet"}
+    if kind == "option":
+        from cnequity.adapters.tushare.etf_options import ETF_OPTION_EXCHANGES
+
+        # ETF option contracts come from the exchanges' own list (via Tushare),
+        # not from parsing futures-style codes; their rows are left as written.
+        bars = bars.filter(~pl.col("exchange").is_in(list(ETF_OPTION_EXCHANGES)))
     findings: list[dict] = []
     reference = _reference(config, bars, findings, dataset)
     if reference is not None:

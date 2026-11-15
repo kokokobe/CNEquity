@@ -17,6 +17,8 @@ Targets:
 * ``cli-options`` — ``docs/zh/reference/cli-options.md`` from Click's registry;
 * ``cli-surface`` — ``docs/zh/reference/cli-surface.md``, the reviewed side-effect
   inventory; a new command fails until its row is written below;
+* ``counts:<file>`` — the dataset counts quoted in the README pair, the home
+  pages, the guides and the runbooks (patterns in ``doc_counts.py``);
 * ``pypi-readme`` — ``README.pypi.md`` is ``README.md`` with every relative link
   made absolute, since PyPI resolves none of them.
 
@@ -55,6 +57,9 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import doc_counts  # noqa: E402
 
 from cnequity.adapters.futures_exchange.registry import capabilities  # noqa: E402
 from cnequity.cli.main import cli  # noqa: E402
@@ -308,10 +313,15 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "audit": ("条件", "读取湖、输出审计；启用外部对照时访问源"),
     "backfill": ("执行时", "补历史并写暂存与发布数据；--plan 仅读配置和状态"),
     "check": ("无", "读取状态、新鲜度、审计结果与统计；统计过期时重算，--full 重跑全湖审计"),
-    "config": (
+    "config create": ("无", "写一个继承内置默认值的个人配置；已存在时需 --force"),
+    "config diff": ("无", "只读：报告配置相对内置默认值缺少的步骤和设置"),
+    "config path": ("无", "只读：显示生效的配置、来源和指向的湖"),
+    "config show": ("无", "只读：打印生效配置，--defaults 列出全部默认值"),
+    "config upgrade": (
         "无",
-        "create 写继承内置默认值的个人配置；upgrade 备份后补调度 step，--minimize 备份后改写为继承默认值；validate/diff/show/path 仅读",
+        "先备份再加入新版本的调度步骤；--minimize 改写为继承默认值；--dry-run 不写文件",
     ),
+    "config validate": ("无", "只读：校验配置"),
     "contract diff": ("无", "读取契约并输出差异"),
     "contract show": ("无", "读取契约；指定输出路径时写文件"),
     "contract validate": ("无", "校验契约"),
@@ -366,6 +376,14 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "repair bse-tip-turnover": (
         "仅 --apply 时",
         "默认只读预览；--apply 请求北交所行情板，只补最近一个交易日的成交额",
+    ),
+    "repair qmt-amounts": (
+        "仅 --apply 时",
+        "默认只读预览；--apply 请求 BigQMT 桥核对 Sina 行的开高低收与成交量后只补成交额，不改价格与成交量",
+    ),
+    "repair qmt-bars": (
+        "仅 --apply 时",
+        "默认只读预览；--apply 用 BigQMT 桥补缺失的北交所日线，只写湖里没有的键",
     ),
     "repair valuation-outage": (
         "仅 --apply 时",
@@ -434,6 +452,7 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "schedule remove": ("无", "确认后停用定时并注销系统任务；正在运行的任务继续"),
     "schedule status": ("无", "只读：系统定时任务状态与最近一次检查"),
     "snapshot create": ("无", "创建本地快照"),
+    "snapshot delete": ("无", "删除本地快照，并解除它带来的失效保留引用"),
     "snapshot delta apply": ("无", "应用本地增量包；--dry-run 仅校验"),
     "snapshot delta create": ("无", "创建本地增量包"),
     "snapshot delta verify": ("无", "校验本地增量包"),
@@ -450,13 +469,25 @@ EFFECTS: dict[str, tuple[str, str]] = {
     "stats rebuild": ("无", "重建本地统计"),
     "stats show": ("无", "读取本地统计；过期或明细视图需要时自动重算"),
     "status": ("无", "读取运行状态与数据集覆盖"),
-    "storage apply": ("无", "复核版本计划并 mark；CLI purge 禁用，删除须在 serve 网页确认"),
+    "storage apply": ("无", "已移除（随标记观察期一起）；只报错并说明替代做法"),
     "storage explain": ("无", "读取版本保留依据"),
-    "storage hold": ("无", "增加对象保护并取消待删除标记"),
+    "storage hold": ("无", "增加对象保护；自动清理不再删除它"),
+    "storage release": ("无", "解除指定版本的手动保留与失效引用；案例依赖和仍有效的引用保留"),
+    "storage refresh": ("无", "重新扫描引用目录，为其中提到的版本增加保留；不会解除保留"),
     "storage import": ("无", "校验并登记引用清单；只增加保护"),
     "storage inspect": ("无", "读取版本与保留原因"),
-    "storage plan": ("无", "校验保留依赖并保存版本计划；不删除数据"),
+    "storage merge-files": ("无", "预演只读；--apply 合并多文件分区并发布新版本，行内容不变"),
+    "storage plan": ("无", "预览自动清理现在会删除哪些代；不删除数据"),
     "storage raw-external": ("无", "登记外置原文目录；本地保留来源记录，不移动或删除文件"),
+    "storage catalog-retention": (
+        "无",
+        "预演只读；--apply 让湖目录过期旧快照，并删除超过宽限期的文件",
+    ),
+    "storage sync-catalog": ("无", "把湖目录同步到已发布版本；只读版本库，只写 lake/ 目录"),
+    "storage verify-catalog": (
+        "无",
+        "只读；核对发布进湖目录的每个修订，其快照里的行与发布时记录的摘要是否一致",
+    ),
     "ths-official backfill": ("执行时", "调用凭证源并补缺"),
     "ths-official capture": ("执行时", "调用凭证源并写对照证据"),
     "ths-official repair-bars": ("执行时", "预演也取数；--apply 写修复"),
@@ -623,6 +654,25 @@ def _cli_surface(lang: str = "zh") -> tuple[Path, str, list[str]]:
     return REPO_ROOT / f"docs/{lang}/reference/cli-surface.md", render_cli_surface(lang), []
 
 
+def dataset_counts() -> dict[str, int]:
+    from cnequity.domain.datasets import DATASETS, datasets_by_support
+
+    return {
+        "total": len(DATASETS),
+        "curated": sum(spec.layer == "curated" for spec in DATASETS.values()),
+        "derived": sum(spec.layer == "derived" for spec in DATASETS.values()),
+        "core": len(datasets_by_support()["core"]),
+    }
+
+
+def _counts(name: str) -> tuple[Path, str, list[str]]:
+    path = REPO_ROOT / name
+    text, found = doc_counts.render(path.read_text(encoding="utf-8"), dataset_counts())
+    if not found:
+        raise SystemExit(f"{name} quotes no dataset count any more; update doc_counts.FILES")
+    return path, text, []
+
+
 def _pypi_readme() -> tuple[Path, str, list[str]]:
     return REPO_ROOT / "README.pypi.md", render_pypi_readme(), []
 
@@ -637,6 +687,8 @@ TARGETS: dict[str, Callable[[], tuple[Path, str, list[str]]]] = {
     "cli-options-en": lambda: _cli_options("en"),
     "cli-surface": _cli_surface,
     "cli-surface-en": lambda: _cli_surface("en"),
+    # Before pypi-readme, which renders from README.md as written.
+    **{f"counts:{name}": (lambda name=name: _counts(name)) for name in doc_counts.FILES},
     "pypi-readme": _pypi_readme,
 }
 
