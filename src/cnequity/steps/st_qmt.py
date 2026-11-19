@@ -40,7 +40,7 @@ def _scope_symbols(config, trade_date: date) -> list[str]:
 
 
 @register_step("st_qmt", group="core", requires_workers=False,
-               input_datasets=("instruments",))
+               input_datasets=("instruments",), outputs=("trading_status",))
 def step_st_qmt(config, trade_date: date, run_id: str, context: dict) -> dict:
     if not config.sources.get("qmt", False):
         return {"rows_written": 0, "status": "skipped",
