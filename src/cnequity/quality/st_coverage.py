@@ -178,13 +178,30 @@ def current_st_universe(
     return sorted(set(resolved_symbols))
 
 
-def _qmt_st_enabled(config: Config | None) -> bool:
-    """QMT 历史 ST 是否作为主源启用。
+#: 源切换必须对"裸 Config"可见：`CNEquityProductionReader` 只用 data_root 构造
+#: Config，读不到 TOML 的 `[sources.qmt]`。标记文件是湖自己的状态，任何持有
+#: meta_root 的读者都能读到，也让切换这件事留下可审计的痕迹。
+ST_SOURCE_MARKER = Path("state") / "st_sources.json"
 
-    只有终端已下载 ST 数据时才有意义；下载状态由 sweep 的 canary 检查，
-    这里只看配置开关，不做任何"猜一个默认值"的动作。
+
+def _qmt_st_enabled(config: Config | None) -> bool:
+    """QMT 历史 ST 是否作为沪深主源。
+
+    判定顺序：显式配置 → 湖内标记文件。都没有就是关闭——不猜默认值。
     """
-    return bool(config is not None and config.sources.get("qmt", False))
+    if config is None:
+        return False
+    if config.sources.get("qmt", False):
+        return True
+    marker = config.meta_root / ST_SOURCE_MARKER
+    if not marker.exists():
+        return False
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return bool(payload.get("qmt"))
+
 
 
 def _tushare_st_enabled(config: Config | None) -> bool:

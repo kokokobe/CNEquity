@@ -121,7 +121,8 @@ def fetch_st_rows(
                     "symbol": symbol,
                     "trade_date": day,
                     "is_trading": True,
-                    "status": "risk_warning" if risk else "normal",
+                    # ST 只影响 risk_warning；status 词表只有 normal/suspended/delisted
+                    "status": "normal",
                     "risk_warning": risk,
                     "source": ST_QMT_SOURCE,
                 }
