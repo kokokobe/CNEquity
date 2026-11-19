@@ -44,7 +44,10 @@ ST_EVIDENCE_UNSUPPORTED_EXCHANGES = frozenset(unserved_exchanges("baostock"))
 #: date it did not observe, so it is evidence for a trailing window only —
 #: never for the deep history Baostock and Tushare serve.
 BSE_ST_SOURCE = "bse"
-ST_EVIDENCE_SOURCES = ("baostock", "tushare", BSE_ST_SOURCE)
+#: QMT 本地终端的历史 ST 区间（右开、含「仍在生效」哨兵）。它是沪深的主源：
+#: 启用后 baostock 不再认领沪深，避免"两个源都要收据"把一次 20 秒的扫描拖成十小时。
+QMT_ST_SOURCE = "qmt"
+ST_EVIDENCE_SOURCES = (QMT_ST_SOURCE, "baostock", "tushare", BSE_ST_SOURCE)
 ST_EVIDENCE_COMPATIBLE_UNIVERSES = frozenset({"all_a", "all_a_sz", "all_a_sh_sz"})
 _RECEIPT_INTEGRITY_CACHE_LIMIT = 64
 _receipt_integrity_cache: dict[tuple[str, str, str, str], bool] = {}
@@ -173,6 +176,15 @@ def current_st_universe(
             return []
         resolved_symbols = [symbol for symbol in resolved_symbols if symbol in bars]
     return sorted(set(resolved_symbols))
+
+
+def _qmt_st_enabled(config: Config | None) -> bool:
+    """QMT 历史 ST 是否作为主源启用。
+
+    只有终端已下载 ST 数据时才有意义；下载状态由 sweep 的 canary 检查，
+    这里只看配置开关，不做任何"猜一个默认值"的动作。
+    """
+    return bool(config is not None and config.sources.get("qmt", False))
 
 
 def _tushare_st_enabled(config: Config | None) -> bool:
@@ -380,6 +392,18 @@ def st_evidence_source_symbols(
 ) -> list[str]:
     """Return the portion of a scope owned by one historical ST source."""
     if source == "baostock":
+        if _qmt_st_enabled(config):
+            # 沪深由 QMT 承担。两个源同时认领会让 receipts_complete 要求两份收据，
+            # 而 baostock 逐只限速 10 小时——那不是"更严格"，只是把同一个事实问两遍。
+            return []
+        return sorted(
+            symbol
+            for symbol in symbols
+            if parse_symbol(symbol).exchange not in ST_EVIDENCE_UNSUPPORTED_EXCHANGES
+        )
+    if source == QMT_ST_SOURCE:
+        if not _qmt_st_enabled(config):
+            return []
         return sorted(
             symbol
             for symbol in symbols
