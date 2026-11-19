@@ -13,6 +13,7 @@ from cnequity.steps import (  # noqa: F401
     macro_risk,
     newsboard,
     reference,
+    st_qmt,
     research,
     rotation,
     structure,
