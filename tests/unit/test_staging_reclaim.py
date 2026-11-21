@@ -8,14 +8,10 @@ without a lake.
 
 from __future__ import annotations
 
-import json
-import os
 
-from cnequity.storage.staging_reclaim import (
-    active_lock_runs,
-    iter_staging_runs,
-    ready_for_cleanup,
-)
+from cnequity.file_lock import exclusive_lock
+from cnequity.storage.staging_cleanup import active_lock_runs, ready_from_state
+from cnequity.storage.staging_reclaim import iter_staging_runs
 
 
 def _state(**overrides):
@@ -24,35 +20,33 @@ def _state(**overrides):
 
 
 def test_finished_and_compacted_is_ready():
-    assert ready_for_cleanup({"r": _state(status="success", incomplete=0, compacted=True)}, "r")
+    assert ready_from_state({"r": _state(status="success", incomplete=0, compacted=True)}, "r")
 
 
 def test_unfinished_batches_are_never_ready():
     # compact skips these, so the only copy may still be in staging.
-    assert not ready_for_cleanup({"r": _state(incomplete=1, compacted=True)}, "r")
+    assert not ready_from_state({"r": _state(incomplete=1, compacted=True)}, "r")
 
 
 def test_without_a_successful_compact_batch_nothing_is_ready():
-    assert not ready_for_cleanup({"r": _state(incomplete=0, compacted=False)}, "r")
+    assert not ready_from_state({"r": _state(incomplete=0, compacted=False)}, "r")
 
 
 def test_running_and_unknown_runs_are_not_ready():
-    assert not ready_for_cleanup({"r": _state(status="running", incomplete=0, compacted=True)}, "r")
-    assert not ready_for_cleanup({}, "missing")
+    assert not ready_from_state({"r": _state(status="running", incomplete=0, compacted=True)}, "r")
+    assert not ready_from_state({}, "missing")
 
 
-def test_lock_counts_as_active_only_while_the_holder_lives(tmp_path):
+def test_a_lock_counts_as_active_only_while_it_is_held(tmp_path):
     locks = tmp_path / "locks"
     locks.mkdir()
-    (locks / "alive.lock").write_text("", encoding="utf-8")
-    (locks / "alive.lock.holder.json").write_text(
-        json.dumps({"pid": os.getpid()}), encoding="utf-8")
-    (locks / "dead.lock").write_text("", encoding="utf-8")
-    (locks / "dead.lock.holder.json").write_text(
-        json.dumps({"pid": 999_999_999}), encoding="utf-8")
-    (locks / "unrecorded.lock").write_text("", encoding="utf-8")
+    (locks / "free.lock").write_text("", encoding="utf-8")
 
-    assert active_lock_runs(tmp_path) == {"alive"}
+    with exclusive_lock(locks / "held.lock"):
+        assert active_lock_runs(tmp_path) == {"held"}
+
+    # 释放之后同一个文件还在，但已经不该算活跃
+    assert active_lock_runs(tmp_path) == set()
 
 
 def test_staging_runs_are_found_with_their_size(tmp_path):

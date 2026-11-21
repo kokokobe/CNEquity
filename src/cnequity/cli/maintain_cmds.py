@@ -776,23 +776,38 @@ def _confirm(text: str) -> bool:
         return False
 
 
-def _staging_in_use_reason(cfg, run_id: str, holds: set[str]) -> str | None:
-    """Why this staging run is still part of the live lake, or None if it is redundant."""
-    from cnequity.file_lock import is_locked
-    from cnequity.orchestrator.manifest import Manifest
-    from cnequity.storage.staging_cleanup import run_ready_for_staging_cleanup
+def _staging_in_use_reason(
+    cfg,
+    run_id: str,
+    holds: set[str],
+    *,
+    state: dict | None = None,
+    active_locks: set[str] | None = None,
+) -> str | None:
+    """Why this staging run is still part of the live lake, or None if it is redundant.
+
+    ``state`` and ``active_locks`` let a caller that is already looking at many
+    runs share one snapshot; building them per run costs a database round trip
+    and a two-second lock probe each.
+    """
+    from cnequity.storage.staging_cleanup import (
+        active_lock_runs,
+        manifest_state,
+        ready_from_state,
+    )
 
     if f"staging/{run_id}" in holds:
         return "hold"
-    if is_locked(cfg.meta_root / "locks" / f"{run_id}.lock"):
+    locks = active_locks if active_locks is not None else active_lock_runs(cfg.meta_root)
+    if run_id in locks:
         return "active_run_lock"
-    manifest = Manifest(cfg.manifest_path)
-    run = manifest.get_run(run_id)
+    snapshot = state if state is not None else manifest_state(cfg.manifest_path)
+    run = snapshot.get(run_id)
     if run is None:
         return "orphan"
     if run["status"] == "running":
         return "running"
-    if not run_ready_for_staging_cleanup(manifest, run_id):
+    if not ready_from_state(snapshot, run_id):
         return "unfinished_or_not_compacted"
     return None
 
@@ -807,11 +822,17 @@ def _delete_preview_selection(cfg, selection: _Selection) -> None:
     """
     from cnequity.storage.lifecycle.resources import resource_holds
 
+    from cnequity.storage.staging_cleanup import active_lock_runs, manifest_state
+
     deleted: dict = {}
     with resource_holds(cfg.meta_root, dry_run=True) as holds:
         idle = []
+        state = manifest_state(cfg.manifest_path)
+        active_locks = active_lock_runs(cfg.meta_root)
         for run_id in selection.staging_run_ids:
-            reason = _staging_in_use_reason(cfg, run_id, holds)
+            reason = _staging_in_use_reason(
+                cfg, run_id, holds, state=state, active_locks=active_locks
+            )
             if reason is None:
                 idle.append(run_id)
                 continue

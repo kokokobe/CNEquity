@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
 
 from cnequity.config import Config
 from cnequity.domain.datasets import DATASETS
@@ -25,6 +29,8 @@ from cnequity.storage.state import StateStore
 # revision" evidence. Compact pops a run's entry when it publishes that run's
 # staging in full; nothing else did, so a run whose staging was removed
 # without a full publish left its entry behind for good.
+TERMINAL_RUN_STATUSES = ("success", "warning", "degraded", "failed")
+
 _RUN_KEYED_STATE_FIELDS = (
     "staged_request_days",
     "staged_units",
@@ -170,6 +176,72 @@ def run_ready_for_staging_cleanup(manifest: Manifest, run_id: str) -> bool:
     return _has_successful_step(manifest, run_id, "compact")
 
 
+def manifest_state(manifest_path: Path) -> dict[str, dict]:
+    """Every run's status, incomplete batches and compact outcome, in three queries.
+
+    The preview needs all three for every staged run. Asking per run
+    (``get_run`` / ``incomplete_batch_count`` / ``_has_successful_step``) opens a
+    connection each time; over several hundred runs that is the difference
+    between a preview that finishes and one that outlives the operator's patience.
+    """
+    if not Path(manifest_path).exists():
+        return {}
+    con = sqlite3.connect(f"file:{Path(manifest_path).as_posix()}?mode=ro", uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        state = {
+            row["run_id"]: {
+                "status": row["status"],
+                "started_at": row["started_at"],
+                "finished_at": row["finished_at"],
+                "incomplete": 0,
+                "compacted": False,
+            }
+            for row in con.execute(
+                "SELECT run_id, status, started_at, finished_at FROM ingestion_runs"
+            )
+        }
+        for row in con.execute(
+            "SELECT run_id, COUNT(*) AS n FROM ingestion_batches "
+            "WHERE status NOT IN ('success','superseded') GROUP BY run_id"
+        ):
+            if row["run_id"] in state:
+                state[row["run_id"]]["incomplete"] = int(row["n"])
+        for row in con.execute(
+            "SELECT DISTINCT run_id FROM ingestion_batches "
+            "WHERE dataset='compact' AND status='success'"
+        ):
+            if row["run_id"] in state:
+                state[row["run_id"]]["compacted"] = True
+    finally:
+        con.close()
+    return state
+
+
+def ready_from_state(state: dict, run_id: str) -> bool:
+    """``run_ready_for_staging_cleanup`` answered from :func:`manifest_state`."""
+    info = state.get(run_id)
+    if info is None or info["status"] not in TERMINAL_RUN_STATUSES:
+        return False
+    return info["incomplete"] == 0 and info["compacted"]
+
+
+def active_lock_runs(meta_root: Path) -> set[str]:
+    """Runs whose ``.lock`` is held right now.
+
+    ``is_locked`` is authoritative but opens the file, so probing several hundred
+    of them one after another spends the whole preview on lock checks; the probes
+    are independent I/O, so they run in a small pool instead.
+    """
+    lock_dir = Path(meta_root) / "locks"
+    locks = sorted(lock_dir.glob("*.lock")) if lock_dir.exists() else []
+    if not locks:
+        return set()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        held = list(pool.map(is_locked, locks))
+    return {path.stem for path, flag in zip(locks, held) if flag}
+
+
 def _run_age_days(run_row, now: datetime) -> float | None:
     anchor = run_row["finished_at"] or run_row["started_at"]
     if not anchor:
@@ -253,9 +325,12 @@ def preview_staging_cleanup(
 def _preview_staging(
     config: Config, *, orphan_retention_days: int, force: bool, holds: set[str]
 ) -> StagingCleanupResult:
-    manifest = Manifest(config.manifest_path)
     staging_root = config.staging_root
     now = datetime.now(timezone.utc)
+    # One snapshot for the whole preview: per-run queries and a two-second lock
+    # probe each made a several-hundred-run preview take longer than anyone waits.
+    state = manifest_state(config.manifest_path)
+    locks = active_lock_runs(config.meta_root)
 
     candidates: list[str] = []
     orphans: list[str] = []
@@ -269,17 +344,17 @@ def _preview_staging(
         paths = staging_run_paths(staging_root, run_id)
         if not paths:
             continue
-        run = manifest.get_run(run_id)
+        run = state.get(run_id)
         entry = {
             "run_id": run_id,
             "status": run["status"] if run else "orphan",
             "bytes": _dir_size(paths),
-            "incomplete_batches": manifest.incomplete_batch_count(run_id) if run else 0,
+            "incomplete_batches": run["incomplete"] if run else 0,
             "age_days": _run_age_days(run, now) if run else _staging_age_days(paths, now),
         }
         inventory.append(entry)
         reason = None
-        if is_locked(config.meta_root / "locks" / f"{run_id}.lock"):
+        if run_id in locks:
             reason = "active_run_lock"
         elif f"staging/{run_id}" in holds:
             reason = "lifecycle_hold"
@@ -289,7 +364,7 @@ def _preview_staging(
             else:
                 orphans.append(run_id)
                 entry["decision"] = "orphan_candidate"
-        elif run_ready_for_staging_cleanup(manifest, run_id):
+        elif ready_from_state(state, run_id):
             candidates.append(run_id)
             entry["decision"] = "compacted_candidate"
         elif force and run["status"] != "running":

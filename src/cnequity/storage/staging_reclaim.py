@@ -34,19 +34,20 @@ from __future__ import annotations
 
 import json
 import shutil
-import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
 import polars as pl
-import psutil
 
 from cnequity.domain.datasets import DATASETS
 from cnequity.storage.lifecycle.resources import resource_holds
-
-TERMINAL_STATUSES = ("success", "warning", "degraded", "failed")
+from cnequity.storage.staging_cleanup import (
+    active_lock_runs,
+    manifest_state,
+    ready_from_state,
+)
 
 # Datasets whose primary key is exactly (symbol, trade_date): a staged row is
 # covered when the lake holds the same key. For anything else the key cannot
@@ -124,64 +125,6 @@ def iter_staging_runs(staging_root: Path):
                 )
 
 
-def bulk_state(manifest_path: Path) -> dict[str, dict]:
-    """Status, incomplete batches and successful compact, in three queries.
-
-    The lake asks these one run at a time -- ``incomplete_batch_count`` and
-    ``_has_successful_step`` each open their own connection -- which is most of
-    the cost of a preview over several hundred runs.
-    """
-    con = sqlite3.connect(f"file:{Path(manifest_path).as_posix()}?mode=ro", uri=True)
-    try:
-        state = {
-            run_id: {"status": status, "incomplete": 0, "compacted": False}
-            for run_id, status in con.execute("SELECT run_id, status FROM ingestion_runs")
-        }
-        for run_id, count in con.execute(
-            "SELECT run_id, COUNT(*) FROM ingestion_batches "
-            "WHERE status NOT IN ('success','superseded') GROUP BY run_id"
-        ):
-            if run_id in state:
-                state[run_id]["incomplete"] = int(count)
-        for (run_id,) in con.execute(
-            "SELECT DISTINCT run_id FROM ingestion_batches "
-            "WHERE dataset='compact' AND status='success'"
-        ):
-            if run_id in state:
-                state[run_id]["compacted"] = True
-    finally:
-        con.close()
-    return state
-
-
-def ready_for_cleanup(state: dict, run_id: str) -> bool:
-    """``staging_cleanup.run_ready_for_staging_cleanup``, answered from bulk_state."""
-    info = state.get(run_id)
-    if info is None or info["status"] not in TERMINAL_STATUSES:
-        return False
-    return info["incomplete"] == 0 and info["compacted"]
-
-
-def active_lock_runs(meta_root: Path) -> set[str]:
-    """Run locks whose recorded holder is still alive.
-
-    ``is_locked`` probes a lock for about two seconds; over five hundred runs that
-    is twenty minutes of preview, and probing them in threads only trades the wait
-    for GIL contention. The holder note answers the same question in milliseconds,
-    and a lock file without one belongs to a short-lived task that never recorded
-    itself -- none of those can still be running the terminal runs reclaimed here.
-    """
-    active: set[str] = set()
-    for holder in (Path(meta_root) / "locks").glob("*.lock.holder.json"):
-        try:
-            pid = int(json.loads(holder.read_text(encoding="utf-8"))["pid"])
-            if psutil.pid_exists(pid) and psutil.Process(pid).is_running():
-                active.add(holder.name.split(".lock.holder.json")[0])
-        except (OSError, ValueError, KeyError, psutil.Error):
-            continue
-    return active
-
-
 def _lake_keys(cfg, dataset: str, cache: dict[str, pl.DataFrame | None]):
     if dataset in cache:
         return cache[dataset]
@@ -234,7 +177,7 @@ def plan(
     time_budget: float = 300.0,
 ) -> ReclaimPlan:
     """Which staging can be reclaimed, and why the rest cannot."""
-    state = bulk_state(Path(cfg.manifest_path))
+    state = manifest_state(Path(cfg.manifest_path))
     locks = active_lock_runs(Path(cfg.meta_root))
     result = ReclaimPlan()
     cache: dict[str, pl.DataFrame | None] = {}
@@ -257,7 +200,7 @@ def plan(
                 result.kept.append({**run.to_dict(), "reason": "running"})
                 continue
 
-            if kind in ("compacted", "all") and ready_for_cleanup(state, run.run_id):
+            if kind in ("compacted", "all") and ready_from_state(state, run.run_id):
                 result.compacted.append(run)
                 continue
 
