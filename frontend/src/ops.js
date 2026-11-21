@@ -238,6 +238,7 @@ function opNote(opId) {
     "backfill.run": tr("一段历史走回填。一次只能回填一个数据集。交易状态这类快照漏掉的日子，改一个旧日期也补不回来。", "A history range is a backfill, one dataset at a time. A missed snapshot day, such as trading status, cannot be recovered by picking an old date."),
     "derive.run": tr("从已发布的数据重算。全量会重写分区。15 / 30 / 60 分钟线也在这里入湖。", "Recompute from published data. A full range rewrites partitions. 15/30/60-minute bars are stored from here too."),
     "daily.stale": tr("没有日期。只重抓仍然落后的数据集。快照漏掉的当天只在当天再试。", "No date. Refetch only datasets that are still stale. A missed snapshot day can only be retried that day."),
+    "maint.staging_reclaim": tr("把失败作业留下的半截 staging、以及已经进湖的批次挪到回收站。不删除，湖里没有的键会整只保留。", "Moves staging left by failed runs, and batches already in the lake, to a trash folder. Nothing is deleted; a run whose keys the lake lacks is kept whole."),
   }[opId] || "";
 }
 
@@ -246,7 +247,7 @@ function commandGroups() {
     [tr("初始化", "Initialize"), ["diag.doctor", "init.start", "init.resume"]],
     [tr("日更", "Daily"), ["daily.full", "daily.group", "daily.stale", "events.run"]],
     [tr("补数", "Backfill"), ["backfill.run", "derive.run"]],
-    [tr("运行", "Runs"), ["run.retry", "run.retry_failed_groups", "run.compact"]],
+    [tr("运行", "Runs"), ["run.retry", "run.retry_failed_groups", "run.compact", "maint.staging_reclaim"]],
     [tr("巡检", "Checks"), ["check.status", "check.verify", "check.audit", "check.sources_probe", "maint.stats_rebuild", "config.upgrade_preview"]],
   ];
 }
