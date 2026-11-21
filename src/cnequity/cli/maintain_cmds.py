@@ -92,6 +92,59 @@ def compact(config_path: str, run_id: str | None):
         raise SystemExit(worst)
 
 
+@run.command("reclaim")
+@config_option
+@click.option(
+    "--kind",
+    type=click.Choice(("all", "compacted", "failed")),
+    default="all",
+    show_default=True,
+    help=N_("Which leftovers to reclaim."),
+)
+@click.option(
+    "--apply",
+    "apply_",
+    is_flag=True,
+    default=False,
+    help=N_("Move them to meta/staging_reclaim instead of only listing them."),
+)
+@click.option(
+    "--time-budget",
+    type=float,
+    default=300.0,
+    show_default=True,
+    help=N_("Seconds to spend checking whether the lake already covers a failed run."),
+)
+def reclaim(config_path: str, kind: str, apply_: bool, time_budget: float):
+    """Discard staging that neither cleanup nor compact will ever take.
+
+    \b
+    `cne run clean` only deletes staging a successful compact already merged, and
+    `cne run compact` only publishes runs whose batches finished. A killed run's
+    half-written batches therefore stay forever, and every storage preview has to
+    read them again. This moves them to meta/staging_reclaim -- nothing is deleted
+    -- and keeps any run whose keys the lake does not already hold.
+
+    """
+    from cnequity.storage import staging_reclaim
+
+    cfg = _cfg(config_path)
+    attach_log_file(cfg, "run-reclaim")
+    plan = staging_reclaim.plan(cfg, kind=kind, time_budget=time_budget)
+    reclaimed = None
+    if apply_:
+        reclaimed = staging_reclaim.apply(cfg, plan.selected(kind), tag=kind)
+        click.echo(
+            _("reclaimed {runs} runs / {files} files / {mb:.1f} MB").format(
+                runs=reclaimed["moved"],
+                files=reclaimed["files"],
+                mb=reclaimed["reclaimed_bytes"] / 1e6,
+            ),
+            err=True,
+        )
+    emit_json({"plan": plan.to_dict(), "reclaimed": reclaimed}, indent=2, default=str)
+
+
 def _unpublished_runs(cfg, engine: JobEngine) -> list[str]:
     """Finished runs with staged files and no successful compact, oldest first.
 

@@ -332,6 +332,27 @@ def _ops() -> tuple[OpSpec, ...]:
             result="run_json",
         ),
         OpSpec(
+            id="maint.staging_reclaim",
+            title=N_("Discard reclaimable staging"),
+            summary=N_(
+                "Move staging that cleanup and compact both refuse -- half-written batches of failed runs, and batches already in the lake -- into a trash folder. Nothing is deleted, and a run whose keys the lake does not hold is kept."
+            ),
+            group=N_("Catch-up and recovery"),
+            command=("run", "reclaim"),
+            params=(
+                Param(
+                    "kind",
+                    "choice",
+                    N_("Leftovers"),
+                    flag="--kind",
+                    choices=("all", "compacted", "failed"),
+                ),
+                Param("apply", "bool", N_("Move them aside"), flag="--apply"),
+            ),
+            lock_class="lake-write",
+            result="run_json",
+        ),
+        OpSpec(
             id="diag.doctor",
             title=N_("Environment health check"),
             summary=N_(
@@ -916,6 +937,10 @@ def confirm_level(spec: OpSpec, params: dict[str, Any]) -> str:
             return "heavy"
         return "standard"
     if spec.id == "derive.run" and params.get("full"):
+        return "heavy"
+    # Moving staging aside is the only operation here that removes data from the
+    # lake's working set; a preview plus a checkbox matches what it costs to undo.
+    if spec.id == "maint.staging_reclaim" and params.get("apply"):
         return "heavy"
     return spec.confirm
 
