@@ -410,6 +410,7 @@ const CHECK_IDS = [
   "run.retry_failed_groups",
   "run.retry",
   "run.compact",
+  "maint.staging_reclaim",
 ];
 
 function launchButton(card, disabled, escapeHtml) {
