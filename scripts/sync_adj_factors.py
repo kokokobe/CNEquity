@@ -29,7 +29,11 @@ if str(ROOT / "src") not in sys.path:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
-    parser.add_argument("--symbols", required=True, help="逗号分隔")
+    parser.add_argument("--symbols", default=None,
+                        help="逗号分隔；省略时走增量模式（不抓网络）")
+    parser.add_argument("--incremental", action="store_true",
+                        help="只跑 append-only 增量：补 watermark 当天缺因子"
+                             "的标的（_bars_missing_factor_partition），不 refetch")
     parser.add_argument("--no-realign", action="store_true",
                         help="缺省 realign（保留已算因子，只补缺的会话）")
     args = parser.parse_args()
@@ -37,8 +41,23 @@ def main() -> int:
     from cnequity.cli._shared import _cfg
     from cnequity.cli.backfill_cmds import _sync_adj_factors
 
-    symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
     cfg = _cfg(args.config)
+    if args.incremental or not args.symbols:
+        from cnequity.derive.adj_factors import compute_adj_factors
+        from cnequity.cli.maintain_cmds import _published_derive
+
+        print(f"config: {args.config}", file=sys.stderr)
+        print("mode: incremental（append-only，补 watermark 当天缺因子的标的）", file=sys.stderr)
+        with _published_derive(cfg, "adj_factors") as outcome:
+            derived = compute_adj_factors(cfg)
+            outcome["rows_written"] = derived.rows
+            if derived.failed:
+                outcome["status"] = "degraded"
+        print(json.dumps({"rows": derived.rows, "failed": list(derived.failed)[:5]},
+                         ensure_ascii=False, indent=2, default=str))
+        return 0
+
+    symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
     print(f"config: {args.config}", file=sys.stderr)
     print(f"symbols: {symbols} | realign={not args.no_realign}", file=sys.stderr)
 
