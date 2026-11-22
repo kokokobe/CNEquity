@@ -1973,6 +1973,10 @@ msgstr ""
 "正在跑的 run 和 init run（由 `cne init` 自己续跑）不动；每个数据集仍受 compact\n"
 "门禁保护，有未完成批次的数据集留给 `cne run retry`。"
 
+#: cnequity/ops/catalog.py
+msgid "Compacted handles batches a merge already published; failed also checks whether the lake holds every key a broken run staged."
+msgstr "「已合并」只处理合并已经发布进湖的批次；「失败作业」还会核对湖里是否已持有那条坏掉的 run 写过的每一条键。"
+
 #: cnequity/cli/govern_cmds.py
 msgid "Compare OLD_CONTRACT with NEW_CONTRACT (the current registry by default)."
 msgstr "比较 OLD_CONTRACT 与 NEW_CONTRACT（默认用当前注册表）。"
@@ -2473,6 +2477,26 @@ msgstr "已在 {data_root} 建好目录结构"
 #: cnequity/diagnostics/source_health.py
 msgid "Disabled in the config"
 msgstr "配置里已关闭"
+
+#: cnequity/ops/catalog.py
+msgid "Discard reclaimable staging"
+msgstr "丢弃可回收的 staging"
+
+#: cnequity/cli/maintain_cmds.py
+msgid ""
+"Discard staging that neither cleanup nor compact will ever take.\n"
+"\n"
+"\n"
+"`cne run clean` only deletes staging a successful compact already merged, and\n"
+"`cne run compact` only publishes runs whose batches finished. A killed run's\n"
+"half-written batches therefore stay forever, and every storage preview has to\n"
+"read them again. This moves them to meta/staging_reclaim -- nothing is deleted\n"
+"-- and keeps any run whose keys the lake does not already hold."
+msgstr "丢弃 clean 与 compact 都不接手的 staging。
+""
+""`cne run clean` 只删已成功合并进湖的批次，`cne run compact` 只发布批次已完成的
+""run；被中断的 run 留下的半截批次因此永远留着，而每次存储预览都要重新读一遍。
+""本命令把它们移到 meta/staging_reclaim（不删除任何数据），湖里缺键的 run 整只保留。"
 
 #: cnequity/cli/schedule_cmds.py
 msgid "Do not retry missed snapshots after [job.stale].run_at."
@@ -3552,6 +3576,10 @@ msgstr "不选则跑全部调度组和事件流。选择后只跑对应调度组
 msgid "Left staging run {run_id} in place because it is still in use ({reason})."
 msgstr "staging run {run_id} 仍在使用（{reason}），已留下。"
 
+#: cnequity/ops/catalog.py
+msgid "Leftovers"
+msgstr "回收对象"
+
 #: cnequity/cli/schedule_cmds.py
 #, python-brace-format
 msgid "Legacy scripts/scheduler jobs are also installed: {names}. Unload them (launchctl bootout gui/$(id -u)/<name>) and delete their plists in ~/Library/LaunchAgents so the lake is not updated twice."
@@ -3722,6 +3750,22 @@ msgstr "把存成摘牌日的退市日期改回最后一个上市交易日"
 #, python-format
 msgid "Move it to a file and set [%s].%s = <path> (chmod 600), or export %s"
 msgstr "把它移到文件里并设置 [%s].%s = <路径>（chmod 600），或 export %s"
+
+#: cnequity/ops/catalog.py
+msgid "Move staging that cleanup and compact both refuse -- half-written batches of failed runs, and batches already in the lake -- into a trash folder. Nothing is deleted, and a run whose keys the lake does not hold is kept."
+msgstr "把清理与合并都不接手的 staging 挪进回收站：失败作业留下的半截批次，以及已经进湖的批次。不删除任何数据；湖里缺键的 run 整只保留。"
+
+#: cnequity/ops/catalog.py
+msgid "Move them aside"
+msgstr "移到回收站"
+
+#: cnequity/cli/maintain_cmds.py
+msgid "Move them to meta/staging_reclaim instead of only listing them."
+msgstr "把它们移到 meta/staging_reclaim，而不只是列出来。"
+
+#: cnequity/ops/catalog.py
+msgid "Move them under meta/staging_reclaim instead of only listing them. Nothing is deleted."
+msgstr "把它们移到 meta/staging_reclaim 下，而不只是列出来。不删除任何数据。"
 
 #: cnequity/diagnostics/source_health.py
 msgid "NBS (PMI release)"
@@ -5298,6 +5342,10 @@ msgstr "定时任务没有安装：{exc}"
 msgid "Scheduled update: {state} ({backend})"
 msgstr "定时更新：{state}（{backend}）"
 
+#: cnequity/cli/maintain_cmds.py
+msgid "Seconds to spend checking whether the lake already covers a failed run."
+msgstr "核对失败作业是否已被湖覆盖的时间上限（秒）。"
+
 #: cnequity/ops/settings.py
 msgid "Sector quotes. When off, THS public pages are no longer requested."
 msgstr "板块行情。关掉后不再请求同花顺公开页。"
@@ -6736,6 +6784,10 @@ msgstr "年度包包含哪类日线。"
 msgid "Which egress location (vantage) report to read."
 msgstr "读哪个出口位置（vantage）的报告。"
 
+#: cnequity/cli/maintain_cmds.py
+msgid "Which leftovers to reclaim."
+msgstr "选择要回收哪一类残留。"
+
 #: cnequity/cli/ths_official_cmds.py
 msgid "Which peer snapshot to fetch."
 msgstr "抓取哪一种对端快照。"
@@ -6925,8 +6977,8 @@ msgstr "申万 / 国证成分历史的 XLS·XLSX 解析"
 
 #: cnequity/cli/backfill_cmds.py
 #, python-brace-format
-msgid "[{dataset}] owes {value} keys across {value2} symbols; repairing in {value3} monthly batches"
-msgstr "[{dataset}] 共有 {value} 个键、{value2} 只标的欠账；按 {value3} 个月度批次修复"
+msgid "[{dataset}] repairing {value} keys across {value2} symbols in {value3} monthly batches"
+msgstr "[{dataset}] 正在修补 {value} 条键，涉及 {value2} 只标的、{value3} 个月分区"
 
 #: cnequity/cli/backfill_cmds.py
 #, python-brace-format
@@ -6957,6 +7009,11 @@ msgstr "[{dataset}] 有 {deferred} 个 key 属于尚未收定的交易日；继�
 #, python-brace-format
 msgid "[{dataset}] {index}/{value} {month}: {value2} symbols {lo}..{hi}"
 msgstr "[{dataset}] {index}/{value} {month}：{value2} 只标的 {lo}..{hi}"
+
+#: cnequity/cli/backfill_cmds.py
+#, python-brace-format
+msgid "[{dataset}] {parked} keys have missed {limit} attempts; skipped this run but kept in the ledger (--retry-parked forces a retry)"
+msgstr "[{dataset}] {parked} 条键已连续 {limit} 次未成功，本次跳过但保留在账本里（--retry-parked 可强制重试）"
 
 #: cnequity/cli/setup_cmds.py
 #, python-brace-format
@@ -7418,6 +7475,11 @@ msgstr "只读（--read-only）"
 #: cnequity/cli/repair_cmds.py
 msgid "reads"
 msgstr "读取"
+
+#: cnequity/cli/maintain_cmds.py
+#, python-brace-format
+msgid "reclaimed {runs} runs / {files} files / {mb:.1f} MB"
+msgstr "已回收 {runs} 个 run / {files} 个文件 / {mb:.1f} MB"
 
 #: cnequity/serve/lake.py
 msgid "recomputed from curated"

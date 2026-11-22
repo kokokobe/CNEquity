@@ -346,8 +346,19 @@ def _ops() -> tuple[OpSpec, ...]:
                     N_("Leftovers"),
                     flag="--kind",
                     choices=("all", "compacted", "failed"),
+                    help=N_(
+                        "Compacted handles batches a merge already published; failed also checks whether the lake holds every key a broken run staged."
+                    ),
                 ),
-                Param("apply", "bool", N_("Move them aside"), flag="--apply"),
+                Param(
+                    "apply",
+                    "bool",
+                    N_("Move them aside"),
+                    flag="--apply",
+                    help=N_(
+                        "Move them under meta/staging_reclaim instead of only listing them. Nothing is deleted."
+                    ),
+                ),
             ),
             lock_class="lake-write",
             result="run_json",

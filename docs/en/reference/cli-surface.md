@@ -56,6 +56,7 @@ Checked against the Click command registry by `scripts/dev/sync_docs.py`. “Whe
 | `cne run daily` | when run | Fetches incrementally and writes the lake; includes all schedule groups and event streams by default |
 | `cne run events` | when run | Fetches events and writes the lake |
 | `cne run maintain` | when run | Post-update maintenance: audit, freshness gate, source probes and SLO, run-evidence check (read-only); writes a metadata backup and rotates old ones by retention; expired files are only previewed |
+| `cne run reclaim` | none | Moves staging from failed runs, and batches already in the lake, to meta/staging_reclaim; deletes nothing; a run whose keys the lake lacks is kept whole |
 | `cne run retry` | when run | Retries failed scopes and writes the lake |
 | `cne schedule install` | none | After confirmation, registers the current user's system timer (launchd/cron/Task Scheduler) and writes schedule settings; keeps the backup and event schedules set on the dashboard; --events runs event streams on the config's [[job.events.schedules]] |
 | `cne schedule remove` | none | After confirmation, pauses scheduling and unregisters the system task; jobs already running continue |

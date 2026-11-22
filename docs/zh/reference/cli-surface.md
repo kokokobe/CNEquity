@@ -56,6 +56,7 @@
 | `cne run daily` | 执行时 | 增量取数并写湖；默认含全部调度组与事件流 |
 | `cne run events` | 执行时 | 事件取数并写湖 |
 | `cne run maintain` | 执行时 | 日更后的维护：审计、新鲜度门禁、源探针与 SLO、运行证据核验（只读），写元数据备份并按保留期轮换旧备份，过期文件仅预览 |
+| `cne run reclaim` | 无 | 把失败作业的半截 staging、以及已合并进湖的批次移到 meta/staging_reclaim；不删除；湖里缺键的 run 整只保留 |
 | `cne run retry` | 执行时 | 重试失败范围并写湖 |
 | `cne schedule install` | 无 | 确认后为当前用户注册系统定时任务（launchd/cron/任务计划），写定时设置；保留面板设置的备份与事件流；--events 按配置的 [[job.events.schedules]] 运行事件流 |
 | `cne schedule remove` | 无 | 确认后停用定时并注销系统任务；正在运行的任务继续 |

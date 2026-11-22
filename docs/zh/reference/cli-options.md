@@ -521,6 +521,15 @@
 | `--groups` | `—` | 新鲜度门禁判失败的调度组（空格或逗号分隔）。默认：定时日更实际运行的组。 |
 | `--notify` | `False` | 有问题时同时弹出桌面通知（macOS）。 |
 
+## `cne run reclaim`
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--config` | `configs/cnequity.toml, else ~/.config/cnequity/config.toml` | 配置文件路径。 |
+| `--kind` | `all` | 选择要回收哪一类残留。 |
+| `--apply` | `False` | 把它们移到 meta/staging_reclaim，而不只是列出来。 |
+| `--time-budget` | `300.0` | 核对失败作业是否已被湖覆盖的时间上限（秒）。 |
+
 ## `cne run retry`
 
 | 参数 | 默认值 | 说明 |

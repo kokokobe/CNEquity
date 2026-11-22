@@ -434,6 +434,10 @@ EFFECTS: dict[str, tuple[str, str]] = {
         "先预览过期文件；交互终端分两次确认历史版本和已合并且不在使用中的 staging；正在使用的数据和 staging 不自动删除；定时和非交互只预览；显式 --reconcile-runs 可修改运行状态",
     ),
     "run compact": ("无", "将已结束、未发布的暂存数据发布到湖"),
+    "run reclaim": (
+        "无",
+        "把失败作业的半截 staging、以及已合并进湖的批次移到 meta/staging_reclaim；不删除；湖里缺键的 run 整只保留",
+    ),
     "run daily": ("执行时", "增量取数并写湖；默认含全部调度组与事件流"),
     "run events": ("执行时", "事件取数并写湖"),
     "run maintain": (

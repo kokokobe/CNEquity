@@ -45,6 +45,7 @@ repair phantom-bars: ["when run", "Preview also fetches (baostock/tdx/qmt verify
 repair repartition: ["none", "Read-only listing or preview by default; --apply rewrites partitions at the registered granularity under the lake lock and swaps them in"]
 run clean: ["none", "Previews expired files first; an interactive terminal confirms historical generations and compacted staging that is not in use as two separate questions; data and staging currently in use are never deleted automatically; a scheduled or non-interactive run only previews; an explicit --reconcile-runs may modify run state"]
 run compact: ["none", "Publishes finished, unpublished staging data to the lake"]
+run reclaim: ["none", "Moves staging from failed runs, and batches already in the lake, to meta/staging_reclaim; deletes nothing; a run whose keys the lake lacks is kept whole"]
 run daily: ["when run", "Fetches incrementally and writes the lake; includes all schedule groups and event streams by default"]
 run events: ["when run", "Fetches events and writes the lake"]
 run maintain: ["when run", "Post-update maintenance: audit, freshness gate, source probes and SLO, run-evidence check (read-only); writes a metadata backup and rotates old ones by retention; expired files are only previewed"]
