@@ -556,7 +556,16 @@ def _gapfill_missing_keys_via_ths(
     rows: list[dict] = []
     empty: list[str] = []
     failed: dict[str, str] = {}
+    skipped: list[str] = []
+    consecutive_failures = 0
     for symbol, required_dates in sorted(by_symbol.items()):
+        if consecutive_failures >= _THS_CONSECUTIVE_FAILURE_LIMIT:
+            # A blocked endpoint fails every symbol the same way, and each try
+            # spends a full retry round (about ten seconds). Several in a row
+            # says the endpoint is down, not that the next symbol differs; the
+            # rest stays missing for the next run instead of burning an hour.
+            skipped.append(symbol)
+            continue
         try:
             fetched = fetch_stock_bars(
                 symbol,
@@ -566,14 +575,24 @@ def _gapfill_missing_keys_via_ths(
             )
         except Exception as exc:  # noqa: BLE001 — final fallback is isolated per symbol
             failed[symbol] = type(exc).__name__
+            consecutive_failures += 1
             logger.warning("THS final daily-bar fallback failed for %s: %s", symbol, exc)
             continue
+        consecutive_failures = 0
         selected = [row for row in fetched if (symbol, row.get("trade_date")) in missing_keys]
         if not selected:
             empty.append(symbol)
             continue
         rows.extend(selected)
 
+    if skipped:
+        logger.warning(
+            "THS final daily-bar fallback stopped after %d consecutive failure(s); "
+            "%d symbol(s) left for the next run (e.g. %s)",
+            _THS_CONSECUTIVE_FAILURE_LIMIT,
+            len(skipped),
+            skipped[:5],
+        )
     frame = pl.DataFrame(rows) if rows else pl.DataFrame()
     written = _stage_daily_gap_batch(
         config,
@@ -595,11 +614,13 @@ def _gapfill_missing_keys_via_ths(
                 "check": "daily_bars_ths_gapfill",
                 "message": (
                     f"THS final fallback wrote {written} row(s) for {len(by_symbol)} "
-                    f"remaining symbol(s); empty={len(empty)}, failed={len(failed)}"
+                    f"remaining symbol(s); empty={len(empty)}, failed={len(failed)}, "
+                    f"skipped={len(skipped)}"
                 ),
                 "rows_written": written,
                 "empty_symbols": sorted(empty),
                 "failed_symbols": sorted(failed),
+                "skipped_symbols": sorted(skipped),
             }
         )
     return {
@@ -607,6 +628,7 @@ def _gapfill_missing_keys_via_ths(
         "rows_written": written,
         "empty_symbols": sorted(empty),
         "failed_symbols": failed,
+        "skipped_symbols": skipped,
         "audit_findings": findings,
         "source_outcomes": {
             "ths": {
@@ -623,6 +645,9 @@ def _gapfill_missing_keys_via_ths(
 # Bounds the slowest link in the chain. Baostock paces at one request per
 # second, so an unbounded residue (a dead primary, not a few stragglers) would
 # add over an hour to a run that is already failing.
+# Consecutive THS failures after which the link is treated as down for this run.
+_THS_CONSECUTIVE_FAILURE_LIMIT = 5
+
 _BAOSTOCK_GAPFILL_MAX_SYMBOLS = 300
 
 

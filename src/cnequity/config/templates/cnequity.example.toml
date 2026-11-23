@@ -105,9 +105,12 @@ enabled = false
 timeout_seconds = 30.0
 download_timeout_seconds = 180.0
 data_wait_seconds = 10.0
-# 0 keeps the bridge's default batching.  50-100 is a safer choice for wide
-# full-market sweeps.
-chunk_size = 100
+# 0 keeps the bridge's default batching.  The bridge downloads one symbol at a
+# time inside each batch, so a wide window needs small batches: at 100 the tail of
+# a batch never gets downloaded inside download_timeout_seconds, and the read that
+# follows sees holes it then hands to the last-resort fallback.  20 finishes more
+# batches whole; a single-day backfill is one row per symbol either way.
+chunk_size = 20
 # "auto" infers 股/手 from amount / close / volume; "share" and "lot" pin it.
 volume_unit = "auto"
 
