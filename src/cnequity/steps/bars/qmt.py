@@ -423,9 +423,28 @@ def fetch_index_bars_with_priority(
         logger.warning("Trading calendar unavailable for QMT index-bars diff: %s", exc)
         sessions = []
 
+    # A symbol has no bars before it was listed; QMT naturally has none there, and
+    # asking the fallback source for those sessions only produces empty answers.
+    first_bar: dict[str, date] = {}
+    if not qmt_df.is_empty():
+        for row in (
+            qmt_df.group_by("symbol")
+            .agg(pl.col("trade_date").min().alias("first"))
+            .iter_rows(named=True)
+        ):
+            first_bar[row["symbol"]] = row["first"]
+
+    def _missing_on(session: date, observed: set[str]) -> list[str]:
+        return [
+            symbol
+            for symbol in symbols
+            if symbol not in observed
+            and (symbol not in first_bar or session >= first_bar[symbol])
+        ]
+
     if not sessions:
         observed = set(qmt_df["symbol"].unique().to_list())
-        missing = [symbol for symbol in symbols if symbol not in observed]
+        missing = _missing_on(start, observed)
         gap_specs = [(start, end, missing)] if missing else []
     else:
         gap_specs = []
@@ -436,12 +455,25 @@ def fetch_index_bars_with_priority(
                 .unique()
                 .to_list()
             )
-            missing = [symbol for symbol in symbols if symbol not in observed]
+            missing = _missing_on(session, observed)
             if missing:
                 gap_specs.append((session, session, missing))
 
     fallback_frames: list[pl.DataFrame] = []
-    for gap_start, gap_end, missing in gap_specs:
+    if gap_specs:
+        # One round trip for the whole gap. The old per-session loop asked TDX once
+        # per missing session, and a symbol the source cannot answer for costs
+        # three server rotations every time: 000688.SH over a six-month window
+        # meant ~200 rotations and an hour of warnings. The answer is the same
+        # every call, so ask once and let the step record what stays missing.
+        wanted = pl.DataFrame(
+            {
+                "symbol": [symbol for _s, _e, miss in gap_specs for symbol in miss],
+                "trade_date": [s for s, _e, miss in gap_specs for _symbol in miss],
+            }
+        ).unique()
+        gap_start = min(s for s, _e, _miss in gap_specs)
+        gap_end = max(e for _s, e, _miss in gap_specs)
         try:
             fallback_df = fetch_index_bars(
                 gap_start,
@@ -453,13 +485,23 @@ def fetch_index_bars_with_priority(
                 config=config,
             )
         except Exception as exc:
-            logger.warning("TDX index-bars gap fill failed: %s", exc)
-            continue
-        fallback_df = fallback_df.filter(pl.col("symbol").is_in(missing))
-        if not fallback_df.is_empty():
-            fallback_frames.append(
-                normalize_with_source(fallback_df, "tdx_protocol", dataset="index_bars")
+            logger.warning(
+                "TDX index-bars gap fill failed for %s..%s (%d session(s), %d symbol(s)): %s",
+                gap_start,
+                gap_end,
+                len(gap_specs),
+                wanted["symbol"].n_unique(),
+                exc,
             )
+            fallback_df = pl.DataFrame()
+        if not fallback_df.is_empty():
+            fallback_df = fallback_df.join(
+                wanted, on=["symbol", "trade_date"], how="semi"
+            )
+            if not fallback_df.is_empty():
+                fallback_frames.append(
+                    normalize_with_source(fallback_df, "tdx_protocol", dataset="index_bars")
+                )
 
     if not fallback_frames:
         return qmt_df, "qmt_bridge"
