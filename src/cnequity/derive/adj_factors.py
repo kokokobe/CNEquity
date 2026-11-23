@@ -2248,9 +2248,8 @@ def _compute_adj_factors_locked(
             tasks.append((sym, adj, sym_bars, force))
     if skipped_cdr:
         logger.info(
-            "adj_factors: skipping %d CDR symbol(s) %s — sina has no CDR factor "
-            "adj_factors: skipping %d CDR symbol(s) %s — the configured source has no CDR factor "
-            "coverage and all_a excludes CDRs; loads report adj_is_exact=False",
+            "adj_factors: skipping %d CDR symbol(s) %s — the configured source has no CDR "
+            "factor coverage and all_a excludes CDRs; loads report adj_is_exact=False",
             len(skipped_cdr),
             skipped_cdr,
         )
