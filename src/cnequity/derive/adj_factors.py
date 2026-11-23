@@ -2256,17 +2256,36 @@ def _compute_adj_factors_locked(
 
     qmt_factors: dict[str, pl.DataFrame] | None = None
     if config.adj_factors_source == "qmt_bridge" and config.qmt_bridge_enabled:
+        # A symbol whose factor cache predates its latest ex-date has to be
+        # rebuilt from the start: the hfq series is anchored at the first bar, so
+        # one new event moves every earlier factor. Everybody else only needs the
+        # sessions not derived yet. Asking QMT for the whole span on all of them
+        # meant ~29M rows (5,571 x 2,643) to produce a few thousand new factors;
+        # the ratio back/raw is window-independent, so narrowing the window
+        # changes no value (verified on 000001.SZ: identical factors either way).
+        refresh_syms = sorted({sym for sym, _adj, _bars, force in tasks if force})
+        window_syms = sorted({sym for sym, _adj, _bars, force in tasks if not force})
         logger.info(
-            "adj_factors: QMT bridge enabled; fetching raw/back closes for %d symbol(s)",
-            len(tasks),
+            "adj_factors: QMT bridge enabled; %d symbol(s) need full history, "
+            "%d only the new sessions",
+            len(refresh_syms),
+            len(window_syms),
         )
         try:
-            qmt_frame = fetch_adj_factors_qmt(
-                [sym for sym, _adj, _bars, _force in tasks],
-                bars["trade_date"].min(),
-                bars["trade_date"].max(),
-                config=config,
-            )
+            pieces: list[pl.DataFrame] = []
+            for group in (refresh_syms, window_syms):
+                if not group:
+                    continue
+                span = bars.filter(pl.col("symbol").is_in(group))
+                pieces.append(
+                    fetch_adj_factors_qmt(
+                        group,
+                        span["trade_date"].min(),
+                        span["trade_date"].max(),
+                        config=config,
+                    )
+                )
+            qmt_frame = pl.concat(pieces) if pieces else pl.DataFrame()
             qmt_factors = {
                 (key[0] if isinstance(key, tuple) else key): group.sort("trade_date")
                 for key, group in qmt_frame.partition_by("symbol", as_dict=True).items()
