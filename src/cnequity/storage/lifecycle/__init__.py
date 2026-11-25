@@ -4,7 +4,13 @@ One retention model: keep the newest N generations per dataset
 (``[storage.retention].keep_generations``). Backfill and the daily run delete
 the rest right away (``revisions.retain_revision_generations``); a person can
 also delete chosen history earlier, through an immutable plan and a journalled
-purge on the dashboard. Current versions, holds and references always stay.
+purge on the dashboard. Current versions and holds always stay.
+
+A hold is placed on purpose: ``cne storage hold`` (with an optional last day,
+after which it lapses) or a reviewed case's dependency. Releases before 0.25.0
+also held every revision whose id appeared in any text file under ``meta/`` or
+the operator's notes; those holds never lapsed, pinned most of the lake's old
+files, and are released by the ``explicit-holds`` migration.
 
 A seven-day mark-and-wait phase used to sit beside this. Automatic retention
 deleted the marked generations before their wait ended, so it protected
@@ -20,10 +26,11 @@ import os
 import re
 import stat
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from cnequity.config.retention import DEFAULT_KEEP_GENERATIONS, revision_keep
 from cnequity.file_lock import lake_mutation_lock
 from cnequity.storage.atomic import write_json_atomic
 from cnequity.storage.revisions import (
@@ -33,7 +40,6 @@ from cnequity.storage.revisions import (
     sha256_file,
 )
 
-TEXT_SUFFIXES = {".json", ".jsonl", ".md", ".py", ".toml", ".yaml", ".yml"}
 _TOKEN = re.compile(r"[a-zA-Z0-9_-]+\Z")
 
 
@@ -47,18 +53,34 @@ def digest(value: Any) -> str:
     ).hexdigest()
 
 
+#: Hold kinds releases before 0.25.0 derived from a revision id seen in a file.
+#: They protect until the ``explicit-holds`` migration releases them.
+RETIRED_HOLD_KINDS = frozenset({"reference", "unresolved_legacy_reference"})
+
+
+def retired_hold(reason) -> bool:
+    """Whether *reason* is one of :data:`RETIRED_HOLD_KINDS`."""
+    return isinstance(reason, dict) and reason.get("kind") in RETIRED_HOLD_KINDS
+
+
 def _releasable(reason: dict) -> bool:
-    """A manual hold, or a reference whose citing file no longer cites it."""
+    """A manual hold, or one of the retired kinds: anything but a case's dependency."""
+    if not isinstance(reason, dict):
+        return False
     if "reason" in reason and "kind" not in reason:
         return True
-    if reason.get("kind") != "reference":
+    return reason.get("kind") in RETIRED_HOLD_KINDS
+
+
+def _lapsed(reason: dict, today: date) -> bool:
+    """Whether a manual hold's last day (``expires_at``) has passed."""
+    until = reason.get("expires_at") if isinstance(reason, dict) else None
+    if until is None:
         return False
-    source = Path(reason.get("source", ""))
     try:
-        text = source.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return True
-    return reason.get("revision_id") not in set(_REVISION_ID.findall(text))
+        return date.fromisoformat(until) < today
+    except (TypeError, ValueError) as exc:
+        raise LifecycleError(f"Invalid hold expiry: {until!r}") from exc
 
 
 def case_holds(cases: list[dict]) -> dict[str, list[dict]]:
@@ -114,87 +136,6 @@ def _read(path: Path) -> dict:
         raise LifecycleError(f"Cannot read lifecycle metadata: {path}") from exc
 
 
-#: What the lake rewrites under its own ``meta`` on every run: source caches,
-#: watermarks and current-pointer mirrors, checkpoints, locks, health and
-#: quality reports, and the derivatives capture records. None of it is a
-#: reference a reviewer registered, and scanning it made every run invalidate
-#: the import, so cleanup refused from the first run after one.
-_REVISION_ID = re.compile(r"(?<![a-f0-9])[a-f0-9]{32}(?![a-f0-9])")
-
-RUNTIME_META_PATHS = (
-    "adj_factor_arbitration_cache",
-    "checkpoints",
-    "derivations",
-    "derivatives/annual_archives",
-    "derivatives/futures_bars",
-    "derivatives/greeks_dependencies",
-    "derivatives/http_cache",
-    "derivatives/option_bars",
-    "instruments_absence_streak.json",
-    "lifecycle",
-    "locks",
-    "payment_date_repairs",
-    "quality",
-    "rate_limits",
-    "raw",
-    "raw_storage.json",
-    "repairs",
-    "revisions",
-    "source_cache",
-    "source_health",
-    "source_snapshots",
-    "stability",
-    "state",
-    "stats",
-    # Tushare's per-interface permission cache, rewritten by the peer audit.
-    "tushare",
-)
-
-
-def reference_files(roots: list[dict], *, meta_root: Path | None = None) -> list[Path]:
-    """Enumerate registered evidence roots, including newly added reports.
-
-    Exclusions are explicit root-relative paths, saved in the import report.
-    A root that is the lake's own *meta_root* also skips
-    :data:`RUNTIME_META_PATHS`. Missing roots, unreadable files and links never
-    mean 'no references'.
-    """
-    found: set[Path] = set()
-    lake_meta = Path(meta_root).resolve() if meta_root is not None else None
-    for spec in roots:
-        root = Path(spec["path"])
-        _reject_symlink_path(root)
-        if not root.is_absolute() or not root.is_dir():
-            raise LifecycleError(f"Reference root unavailable: {root}")
-        excluded = [Path(p) for p in spec.get("exclude", [])]
-        if any(p.is_absolute() or ".." in p.parts or not p.parts for p in excluded):
-            raise LifecycleError("Invalid reference exclusion")
-        if lake_meta is not None and root.resolve() == lake_meta:
-            excluded += [Path(p) for p in RUNTIME_META_PATHS]
-
-        def onerror(error: OSError) -> None:
-            raise LifecycleError(f"Reference scan failed: {error}") from error
-
-        for directory, dirs, names in os.walk(root, followlinks=False, onerror=onerror):
-            parent = Path(directory)
-            for name in list(dirs) + names:
-                path = parent / name
-                relative = path.relative_to(root)
-                if any(relative == p or p in relative.parents for p in excluded):
-                    if name in dirs:
-                        dirs.remove(name)
-                    continue
-                if path.is_symlink():
-                    raise LifecycleError(f"Reference scan contains a link: {path}")
-                if name in names and path.suffix in TEXT_SUFFIXES:
-                    found.add(path)
-    return sorted(found)
-
-
-def reference_fingerprint(roots: list[dict], *, meta_root: Path | None = None) -> str:
-    return digest([(str(p), sha256_file(p)) for p in reference_files(roots, meta_root=meta_root)])
-
-
 def _tree_signature(root: Path) -> str:
     """Bind a marking plan to the exact directory and file identities."""
     records = []
@@ -243,14 +184,18 @@ class LifecycleStore:
         value = _read(self.registry_path)
         if (
             value.get("schema_version") != 1
-            or value.get("meta_root") != str(self.meta)
+            or not isinstance(value.get("meta_root"), str)
             or not isinstance(value.get("lake_id"), str)
             or not isinstance(value.get("holds"), dict)
             or not isinstance(value.get("pending", {}), dict)
-            or not isinstance(value.get("reference_roots"), list)
-            or not isinstance(value.get("reference_fingerprint"), str)
         ):
             raise LifecycleError("Invalid lifecycle registry or copied lake identity")
+        if value["meta_root"] != str(self.meta):
+            raise LifecycleError(
+                f"Copied lake identity: {self.registry_path} records "
+                f"meta_root={value['meta_root']!r}, not {str(self.meta)!r}; "
+                "update meta_root there if you moved or copied this lake on purpose"
+            )
         for oid, reasons in value["holds"].items():
             if not isinstance(oid, str) or not isinstance(reasons, list) or not reasons:
                 raise LifecycleError("Invalid lifecycle hold")
@@ -267,36 +212,55 @@ class LifecycleStore:
         # case manifests are immutable and still name them.
         for retired in ("pending", "experiments", "artifacts", "experiment_pending"):
             value.pop(retired, None)
+        # A hold past its last day protects nothing; the next save records its release.
+        today = date.today()
+        for oid in list(value["holds"]):
+            lapsed = [r for r in value["holds"][oid] if _lapsed(r, today)]
+            if lapsed:
+                self._drop(value, oid, "hold expired", lambda r, gone=lapsed: r in gone)
         return value
+
+    def _new_registry(self) -> dict:
+        """An empty registry, carrying the protection a restored snapshot brought.
+
+        Of a snapshot taken before 0.25.0, only manual holds and cases carry over:
+        the retired reference holds named files of the lake the snapshot came from.
+        """
+        from cnequity.storage.lifecycle.snapshot import read_dependencies
+
+        restored = read_dependencies(self.meta)
+        inherited = restored["protection"] if restored else {}
+        holds = {}
+        for oid, reasons in inherited.get("holds", {}).items():
+            kept = [r for r in reasons if not retired_hold(r)]
+            if kept:
+                holds[oid] = kept
+        return {
+            "schema_version": 1,
+            "lake_id": uuid.uuid4().hex,
+            "meta_root": str(self.meta),
+            "holds": holds,
+            "cases": inherited.get("cases", []),
+        }
 
     def _save(self, value: dict) -> None:
         _reject_symlink_path(self.registry_path)
         write_json_atomic(self.registry_path, value, indent=2, ensure_ascii=False)
 
     def import_manifest(self, manifest: dict) -> dict:
-        """Merge protection; imports never silently release an earlier hold."""
+        """Merge reviewed holds and cases; an import never releases an earlier hold."""
         if (
             manifest.get("schema_version") != 1
             or manifest.get("meta_root") != str(self.meta)
             or not isinstance(manifest.get("holds"), dict)
-            or not isinstance(manifest.get("reference_roots"), list)
         ):
-            raise LifecycleError("Invalid reference import manifest")
+            raise LifecycleError("Invalid hold import manifest")
+        if manifest.get("reference_roots"):
+            raise LifecycleError(
+                "Reference roots are retired: hold each revision with `cne storage hold`"
+            )
         with lake_mutation_lock(self.meta):
-            fingerprint = reference_fingerprint(manifest["reference_roots"], meta_root=self.meta)
-            if fingerprint != manifest.get("reference_fingerprint"):
-                raise LifecycleError("References changed since inventory; refresh the import")
-            from cnequity.storage.lifecycle.snapshot import read_dependencies
-
-            restored = read_dependencies(self.meta)
-            inherited = restored["protection"] if restored else {}
-            value = self.registry() or {
-                "schema_version": 1,
-                "lake_id": uuid.uuid4().hex,
-                "meta_root": str(self.meta),
-                "holds": inherited.get("holds", {}),
-                "cases": inherited.get("cases", []),
-            }
+            value = self.registry() or self._new_registry()
             cases = {case["case_id"]: case for case in value.get("cases", [])}
             incoming_cases = manifest.get("cases", [])
             if not isinstance(incoming_cases, list):
@@ -319,14 +283,16 @@ class LifecycleStore:
             for oid, reasons in imported_holds.items():
                 if not isinstance(oid, str) or not isinstance(reasons, list) or not reasons:
                     raise LifecycleError("Invalid imported hold")
+                if any(
+                    not isinstance(r, dict) or r.get("kind") in RETIRED_HOLD_KINDS for r in reasons
+                ):
+                    raise LifecycleError("Reference holds are retired; import explicit holds")
                 value["holds"].setdefault(oid, [])
                 for reason in reasons:
                     if reason not in value["holds"][oid]:
                         value["holds"][oid].append(reason)
             value.update(
                 {
-                    "reference_roots": manifest["reference_roots"],
-                    "reference_fingerprint": fingerprint,
                     "cases": list(cases.values()),
                     "imported_at": datetime.now(timezone.utc).isoformat(),
                     "import_digest": digest(manifest),
@@ -335,92 +301,38 @@ class LifecycleStore:
             self._save(value)
             return value
 
-    def refresh_references(self) -> dict | None:
-        """Re-scan the registered reference roots and hold what they now cite.
+    def _catalog_revisions(self) -> set[tuple[str, str]]:
+        """Revisions the lake catalog records and still holds: they have no receipt file."""
+        from cnequity.storage.revision_records import records_for
 
-        Every retained revision whose 32-hex id appears in a reference file is
-        held, exactly as a reviewed import would hold it, and the inventory
-        fingerprint is brought up to date. Imports only add protection, so
-        doing this automatically releases nothing: a revision a new note
-        cites becomes protected, and one a note stopped citing stays held
-        until someone releases it. Returns the summary, or None when no
-        reference inventory has ever been imported.
+        records = records_for(self.meta)
+        return set() if records is None else records.revision_ids()
 
-        Without this, retention refused to run from the first edit to any
-        file under the roots — a note in ``private/``, a snapshot manifest —
-        until someone re-ran a manual import, and old generations piled up.
-        """
-        registry = self.registry()
-        if registry is None:
-            return None
-        known: dict[str, set[str]] = {}
-        revisions = self.meta / "revisions"
-        for path in revisions.glob("*/*.json") if revisions.is_dir() else ():
-            if path.name == "current.json":
-                continue
-            try:
-                record = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(record, dict) and record.get("revision_id") and record.get("dataset"):
-                known.setdefault(record["revision_id"], set()).add(
-                    f"revision/{record['dataset']}/{record['revision_id']}"
-                )
-        roots = registry["reference_roots"]
-        holds: dict[str, list[dict]] = {}
-        fingerprints = []
-        for path in reference_files(roots, meta_root=self.meta):
-            raw = path.read_bytes()
-            fingerprints.append((str(path), hashlib.sha256(raw).hexdigest()))
-            cited = set(_REVISION_ID.findall(raw.decode("utf-8", errors="replace")))
-            for revision_id in sorted(cited & known.keys()):
-                # Stable across edits of the citing file, so a re-scan after
-                # an unrelated edit adds no duplicate reason.
-                reason = {"kind": "reference", "source": str(path), "revision_id": revision_id}
-                for object_id in known[revision_id]:
-                    holds.setdefault(object_id, []).append(reason)
-        before = set(registry["holds"])
-        self.import_manifest(
-            {
-                "schema_version": 1,
-                "meta_root": str(self.meta),
-                "reference_roots": roots,
-                "reference_fingerprint": digest(fingerprints),
-                "holds": holds,
-            }
-        )
-        return {
-            "reference_files": len(fingerprints),
-            "cited_revisions": len(holds),
-            "new_holds": sorted(set(holds) - before),
-        }
-
-    def hold(self, object_id: str, reason: str) -> None:
+    def hold(self, object_id: str, reason: str, *, until: date | None = None) -> None:
+        """Keep *object_id* from retention, until the end of *until* if given."""
         if not reason.strip():
             raise LifecycleError("A hold requires a reason")
+        if until is not None and until < date.today():
+            raise LifecycleError("A hold's last day cannot be in the past")
         with lake_mutation_lock(self.meta):
-            value = self.registry(required=True)
-            assert value is not None
-            known = {o["object_id"] for o in self.inventory()}
+            value = self.registry() or self._new_registry()
+            known = {o["object_id"] for o in self.inventory(measure=False)}
+            known |= {f"revision/{d}/{rid}" for d, rid in self._catalog_revisions()}
             from cnequity.storage.lifecycle.resources import resource_exists
 
             if object_id not in known and not resource_exists(self.meta, object_id):
                 raise LifecycleError(f"Unknown retained object: {object_id}")
-            value["holds"].setdefault(object_id, []).append(
-                {
-                    "reason": reason,
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                }
-            )
+            entry = {"reason": reason, "created_at": datetime.now(timezone.utc).isoformat()}
+            if until is not None:
+                entry["expires_at"] = until.isoformat()
+            value["holds"].setdefault(object_id, []).append(entry)
             self._save(value)
 
     def release(self, object_id: str, note: str) -> dict:
-        """Drop the holds on one object that no longer protect anything real.
+        """Drop the manual holds on one object, and any retired reference holds.
 
-        Removes every manual hold, and every reference whose source file is
-        gone or no longer cites the revision. Case dependencies and live
-        references stay; they are reported so the caller sees why the object
-        is still kept. Each release is logged in the registry.
+        Case dependencies stay; they are reported so the caller sees why the
+        object is still kept. Each release is logged in the registry.
         """
         if not note.strip():
             raise LifecycleError("A release requires a note")
@@ -432,35 +344,6 @@ class LifecycleStore:
             kept, dropped = self._drop(value, object_id, note, _releasable)
             self._save(value)
         return {"object_id": object_id, "dropped": len(dropped), "still_held_by": kept}
-
-    def release_references_under(self, root: Path, note: str) -> list[dict]:
-        """Drop stale references whose citing file lay below ``root``.
-
-        Used after a snapshot directory is deleted: only the references it
-        contributed go, so manual holds and other citations are untouched.
-        """
-        root = Path(root).absolute()
-
-        def stale_below(reason: dict) -> bool:
-            if reason.get("kind") != "reference" or "reason" in reason:
-                return False
-            source = Path(reason.get("source", ""))
-            return source.is_relative_to(root) and _releasable(reason)
-
-        with lake_mutation_lock(self.meta):
-            value = self.registry()
-            if value is None:
-                return []
-            results = []
-            for object_id in sorted(value["holds"]):
-                if any(stale_below(r) for r in value["holds"][object_id]):
-                    kept, dropped = self._drop(value, object_id, note, stale_below)
-                    results.append(
-                        {"object_id": object_id, "dropped": len(dropped), "still_held": bool(kept)}
-                    )
-            if results:
-                self._save(value)
-        return results
 
     @staticmethod
     def _drop(value: dict, object_id: str, note: str, releasable) -> tuple[list, list]:
@@ -508,109 +391,181 @@ class LifecycleStore:
             value["cases"] = list(cases.values())
             self._save(value)
 
-    def inventory(self) -> list[dict]:
-        root = self.meta / "revisions"
-        _reject_symlink_path(root)
-        if not root.exists():
+    def _catalog_inventory(self, seen: set[tuple[str, str]]) -> list[dict]:
+        """Live revisions stored in the lake catalog (not legacy generation directories)."""
+        from cnequity.meta_layout import LAKE_DIR
+        from cnequity.storage import revision_records
+        from cnequity.storage.catalog_bridge import revision_read_snapshots
+        from equitylake_core.catalog import ALIAS, CATALOG_FILE, Catalog
+        from equitylake_core.lock import lake_read
+
+        if not revision_records.enabled(self.meta):
             return []
-        store = RevisionStore(self.meta, self.meta.parent / "curated", create=False)
-        data = root / "data"
-        _reject_symlink_path(data)
-        datasets = {p.name for p in root.iterdir() if p.name != "data" and p.is_dir()}
-        if data.exists():
-            datasets.update(p.name for p in data.iterdir() if p.is_dir())
-        result = []
-        for dataset in sorted(datasets):
-            if not _TOKEN.fullmatch(dataset):
-                raise LifecycleError(f"Invalid dataset directory: {dataset}")
-            _reject_symlink_path(root / dataset)
-            generation_root = data / dataset
-            _reject_symlink_path(generation_root)
-            pointer = store.current_pointer(dataset)
-            receipts = {}
-            for path in sorted((root / dataset).glob("*.json")):
-                if path.name == "current.json":
+        lake_dir = self.meta.parent / LAKE_DIR
+        if not (lake_dir / CATALOG_FILE).is_file():
+            return []
+        records = revision_records.records_for(self.meta)
+        if records is None:
+            return []
+        with lake_read(lake_dir), Catalog(lake_dir, read_only=True) as catalog:
+            live_snaps = {
+                int(row[0])
+                for row in catalog.execute(
+                    f"SELECT snapshot_id FROM ducklake_snapshots('{ALIAS}')"
+                ).fetchall()
+            }
+            snap_by_rev: dict[tuple[str, str], int] = {}
+            for dataset, rid, snap, _unique in revision_read_snapshots(catalog):
+                if int(snap) in live_snaps:
+                    snap_by_rev[(dataset, rid)] = int(snap)
+        items: list[dict] = []
+        for dataset in sorted({ds for ds, _ in snap_by_rev}):
+            current = records.current.get(dataset)
+            pointer = current.pointer() if current is not None else None
+            history_by_id = {rec.revision_id: rec for rec in records.history(dataset)}
+            for (ds, rid), snap in sorted(
+                ((k, v) for k, v in snap_by_rev.items() if k[0] == dataset),
+                key=lambda kv: (
+                    history_by_id[kv[0][1]].revision if kv[0][1] in history_by_id else 0,
+                    kv[1],
+                ),
+            ):
+                if (ds, rid) in seen:
                     continue
-                record = _read(path)
-                rid, number = record.get("revision_id"), record.get("revision")
-                if (
-                    not isinstance(rid, str)
-                    or not _TOKEN.fullmatch(rid)
-                    or type(number) is not int
-                    or number < 1
-                    or record.get("dataset") != dataset
-                    or path.name != f"{number:08d}-{rid}.json"
-                ):
-                    raise LifecycleError(f"Invalid revision receipt: {path}")
-                # Receipts without retained bytes remain provenance only.
-                receipts[rid] = (record, sha256_file(path))
-            if not generation_root.exists():
-                continue
-            for path in sorted(generation_root.iterdir()):
-                _reject_symlink_path(path)
-                if not path.is_dir():
-                    raise LifecycleError(f"Unexpected generation entry: {path}")
-                rid = path.name
-                record, receipt_digest = receipts.get(rid, ({}, None))
-                relative = path.relative_to(self.meta).as_posix()
-                reasons = []
-                if not pointer:
-                    reasons.append("missing_current_pointer")
-                if not record:
-                    reasons.append("unreceipted_generation")
-                elif record.get("generation_path") != relative:
-                    raise LifecycleError(f"Generation path disagrees with receipt: {path}")
-                files = record.get("generation_files")
-                if not isinstance(files, list):
-                    reasons.append("missing_file_manifest")
-                    files = []
-                for item in files:
-                    file_path = Path(item["path"])
-                    if (
-                        file_path.is_absolute()
-                        or ".." in file_path.parts
-                        or len(file_path.parts) < 2
-                        or file_path.parts[0] != dataset
-                        or type(item.get("size_bytes")) is not int
-                        or item["size_bytes"] < 0
-                        or not re.fullmatch(r"[0-9a-f]{64}", item.get("sha256", ""))
-                    ):
-                        raise LifecycleError(f"Invalid generation file manifest: {path}")
-                info = path.stat()
-                result.append(
+                rec = history_by_id.get(rid)
+                meta = (rec.metadata or {}) if rec is not None else {}
+                items.append(
                     {
-                        "object_id": f"revision/{dataset}/{rid}",
-                        "dataset": dataset,
+                        "object_id": f"revision/{ds}/{rid}",
+                        "dataset": ds,
                         "revision_id": rid,
-                        "revision": record.get("revision", 0),
-                        "path": relative,
-                        "receipt_digest": receipt_digest,
-                        "directory_identity": [info.st_dev, info.st_ino, info.st_mtime_ns],
-                        "logical_bytes": sum(f["size_bytes"] for f in files),
-                        "exclusive_bytes": _exclusive_tree_bytes(path),
-                        "current": bool(pointer and pointer["revision_id"] == rid),
-                        # A merge that rewrote files without changing a row
-                        # says so in its receipt; see `inspect`.
-                        "content_changed": (record.get("metadata") or {}).get("content_changed")
-                        is not False,
+                        "revision": rec.revision if rec is not None else 0,
+                        "storage": "catalog",
+                        "snapshot": snap,
+                        "path": f"lake/catalog.sqlite@{snap}",
+                        "receipt_digest": None,
+                        "directory_identity": None,
+                        "logical_bytes": int(meta.get("total_bytes") or 0),
+                        "exclusive_bytes": 0,
+                        "current": bool(current and current.revision_id == rid),
+                        "content_changed": meta.get("content_changed") is not False,
                         "pointer_digest": digest(pointer),
-                        "blocked_reasons": reasons,
+                        "blocked_reasons": [],
                     }
                 )
+        return items
+
+    def inventory(self, *, measure: bool = True) -> list[dict]:
+        """Every retained revision; *measure* False leaves ``exclusive_bytes`` as None.
+
+        Measuring walks every file of every legacy generation directory (a
+        third of a storage page's build on a real lake) for a figure only the
+        raw ``cne storage inspect`` report shows; plans measure it again.
+        """
+        root = self.meta / "revisions"
+        _reject_symlink_path(root)
+        result = []
+        seen: set[tuple[str, str]] = set()
+        if root.exists():
+            store = RevisionStore(self.meta, self.meta.parent / "curated", create=False)
+            data = root / "data"
+            _reject_symlink_path(data)
+            datasets = {p.name for p in root.iterdir() if p.name != "data" and p.is_dir()}
+            if data.exists():
+                datasets.update(p.name for p in data.iterdir() if p.is_dir())
+            for dataset in sorted(datasets):
+                if not _TOKEN.fullmatch(dataset):
+                    raise LifecycleError(f"Invalid dataset directory: {dataset}")
+                _reject_symlink_path(root / dataset)
+                generation_root = data / dataset
+                _reject_symlink_path(generation_root)
+                pointer = store.current_pointer(dataset)
+                receipts = {}
+                for path in sorted((root / dataset).glob("*.json")):
+                    if path.name == "current.json":
+                        continue
+                    record = _read(path)
+                    rid, number = record.get("revision_id"), record.get("revision")
+                    if (
+                        not isinstance(rid, str)
+                        or not _TOKEN.fullmatch(rid)
+                        or type(number) is not int
+                        or number < 1
+                        or record.get("dataset") != dataset
+                        or path.name != f"{number:08d}-{rid}.json"
+                    ):
+                        raise LifecycleError(f"Invalid revision receipt: {path}")
+                    # Receipts without retained bytes remain provenance only.
+                    receipts[rid] = (record, sha256_file(path))
+                if not generation_root.exists():
+                    continue
+                for path in sorted(generation_root.iterdir()):
+                    _reject_symlink_path(path)
+                    if not path.is_dir():
+                        raise LifecycleError(f"Unexpected generation entry: {path}")
+                    rid = path.name
+                    record, receipt_digest = receipts.get(rid, ({}, None))
+                    relative = path.relative_to(self.meta).as_posix()
+                    reasons = []
+                    if not pointer:
+                        reasons.append("missing_current_pointer")
+                    if not record:
+                        reasons.append("unreceipted_generation")
+                    elif record.get("generation_path") != relative:
+                        raise LifecycleError(f"Generation path disagrees with receipt: {path}")
+                    files = record.get("generation_files")
+                    if not isinstance(files, list):
+                        reasons.append("missing_file_manifest")
+                        files = []
+                    for item in files:
+                        file_path = Path(item["path"])
+                        if (
+                            file_path.is_absolute()
+                            or ".." in file_path.parts
+                            or len(file_path.parts) < 2
+                            or file_path.parts[0] != dataset
+                            or type(item.get("size_bytes")) is not int
+                            or item["size_bytes"] < 0
+                            or not re.fullmatch(r"[0-9a-f]{64}", item.get("sha256", ""))
+                        ):
+                            raise LifecycleError(f"Invalid generation file manifest: {path}")
+                    info = path.stat()
+                    seen.add((dataset, rid))
+                    result.append(
+                        {
+                            "object_id": f"revision/{dataset}/{rid}",
+                            "dataset": dataset,
+                            "revision_id": rid,
+                            "revision": record.get("revision", 0),
+                            "path": relative,
+                            "receipt_digest": receipt_digest,
+                            "directory_identity": [info.st_dev, info.st_ino, info.st_mtime_ns],
+                            "logical_bytes": sum(f["size_bytes"] for f in files),
+                            "exclusive_bytes": _exclusive_tree_bytes(path) if measure else None,
+                            "current": bool(pointer and pointer["revision_id"] == rid),
+                            # A merge that rewrote files without changing a row
+                            # says so in its receipt; see `inspect`.
+                            "content_changed": (record.get("metadata") or {}).get("content_changed")
+                            is not False,
+                            "pointer_digest": digest(pointer),
+                            "blocked_reasons": reasons,
+                        }
+                    )
+        result.extend(self._catalog_inventory(seen))
         return result
 
-    def inspect(self, *, keep: int = 5) -> dict:
-        if keep < 1:
-            raise LifecycleError("keep must be at least 1")
+    def inspect(self, *, keep: int = DEFAULT_KEEP_GENERATIONS, measure: bool = True) -> dict:
+        keep = revision_keep(None, keep)
         registry = self.registry()
-        objects = self.inventory()
+        objects = self.inventory(measure=measure)
         for dataset in {o["dataset"] for o in objects}:
             valid = sorted(
                 (o for o in objects if o["dataset"] == dataset and not o["blocked_reasons"]),
                 key=lambda o: o["revision"],
             )
-            for obj in _recent(valid, keep):
-                obj["blocked_reasons"].append("recent_generation")
+            if keep:
+                for obj in _recent(valid, keep):
+                    obj["blocked_reasons"].append("recent_generation")
         for obj in objects:
             oid = obj["object_id"]
             if obj["current"]:
@@ -638,29 +593,36 @@ class LifecycleStore:
             "purge_available": True,
         }
 
+    def retention_registry(self) -> dict | None:
+        """The holds an expiry plan keeps; refused while a purge is unfinished."""
+        from cnequity.storage.lifecycle.purge import unfinished
+
+        if unfinished(self):
+            raise LifecycleError("Resume unfinished purge before revision retention")
+        return self.registry()
+
     def _plan(self, keep: int) -> dict:
-        registry = self.registry(required=True)
-        assert registry is not None
-        if (
-            reference_fingerprint(registry["reference_roots"], meta_root=self.meta)
-            != registry["reference_fingerprint"]
-        ):
-            raise LifecycleError("Reference inventory changed; refresh holds before planning")
         report = self.inspect(keep=keep)
         candidates = [o for o in report["objects"] if not o["blocked_reasons"]]
         for obj in candidates:
-            obj["tree_signature"] = _tree_signature(self.meta / obj["path"])
+            if obj.get("storage") == "catalog":
+                obj["tree_signature"] = f"catalog-snapshot:{obj['snapshot']}"
+            else:
+                obj["tree_signature"] = _tree_signature(self.meta / obj["path"])
         report["candidate_ids"] = [o["object_id"] for o in candidates]
         report["logical_bytes_selected"] = sum(o["logical_bytes"] for o in candidates)
         return report
 
-    def plan(self, *, selected_ids: list[str], keep: int = 5) -> dict:
+    def plan(self, *, selected_ids: list[str], keep: int = DEFAULT_KEEP_GENERATIONS) -> dict:
         """Save an immutable plan to delete exactly *selected_ids*; deletes nothing."""
         from cnequity.storage.lifecycle.purge import prepare_selected, unfinished
 
         with lake_mutation_lock(self.meta):
             if unfinished(self):
                 raise LifecycleError("Resume unfinished purge before creating another plan")
+            if self.registry() is None:
+                # No hold was ever placed: an empty registry names the lake the plan binds to.
+                self._save(self._new_registry())
             report = prepare_selected(self, self._plan(keep), selected_ids)
             report["phase"] = "purge"
             report["created_at"] = datetime.now(timezone.utc).isoformat()

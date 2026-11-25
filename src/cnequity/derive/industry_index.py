@@ -345,6 +345,7 @@ def derive_industry_index(
     start: date | None = None,
     end: date | None = None,
     full: bool = False,
+    output,
 ) -> dict:
     """Compute and write ``industry_index``, partitioned by year.
 
@@ -353,30 +354,12 @@ def derive_industry_index(
     written days do not change — ``full`` is for a weighting or definition
     change, not for routine catch-up.
     """
-    from cnequity.file_lock import lake_mutation_lock
-
-    # This derive merges existing yearly partitions and must share compact's
-    # mutation lock with other curated/derived writers.
-    with lake_mutation_lock(config.meta_root, blocking=True):
-        return _derive_industry_index_locked(config, start=start, end=end, full=full)
-
-
-def _derive_industry_index_locked(
-    config: Config,
-    *,
-    start: date | None = None,
-    end: date | None = None,
-    full: bool = False,
-) -> dict:
-    """Implementation of :func:`derive_industry_index` under the mutation lock."""
     from cnequity.domain.schemas import with_provenance
-    from cnequity.quality.verify import last_contiguous_dense_date
+    from cnequity.quality.verify import covered_through
     from cnequity.storage.parquet import write_partition_rows
-    from cnequity.storage.state import StateStore
 
-    state = StateStore(config.meta_root)
     if start is None:
-        watermark = None if full else state.get_date("industry_index")
+        watermark = None if full else covered_through(config, "industry_index")
         start = (
             date(2020, 1, 1) if watermark is None else date.fromordinal(watermark.toordinal() + 1)
         )
@@ -399,7 +382,6 @@ def _derive_industry_index_locked(
     frame = with_provenance(frame, source="derived", data_version="v1")
     frame = dedupe_by_primary_key(frame, "industry_index")
 
-    root = config.derived_root / "industry_index"
     written = 0
     spec = DATASETS["industry_index"]
     for (period,), group in (
@@ -410,8 +392,7 @@ def _derive_industry_index_locked(
         .items()
     ):
         group = group.drop("_p")
-        out_dir = root / f"{spec.partition_col}={period}"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = output.partition(f"{spec.partition_col}={period}")
         stored = sorted(out_dir.glob("*.parquet"))
         if stored:
             # Keep one type per column across the partition's files: a rerun
@@ -439,13 +420,6 @@ def _derive_industry_index_locked(
             merged_name="part-000.parquet",
         )
         written += group.height
-    # This derive writes directly to the derived tree instead of going through
-    # the generic compact step. Do not advance past an interior session gap:
-    # the next incremental run starts at watermark + 1, so a raw max would make
-    # a missing day permanently invisible.
-    safe_watermark = last_contiguous_dense_date(config, DATASETS["industry_index"])
-    if safe_watermark is not None:
-        state.set_date("industry_index", safe_watermark)
     return {
         "rows": frame.height,
         "rows_on_disk": written,

@@ -44,13 +44,24 @@ negative_evidence_ttl_days = 7
 # arrives — only the lake's completeness lags.
 deep_reconciliation_dow = 6
 
+# Optional command logging settings. Heartbeats report work after a quiet interval.
+# [logging]
+# console_level = "INFO"
+# file_level = "INFO"
+# heartbeat_seconds = 30  # 0 disables heartbeats
+# retention_days = 30    # 0 skips log cleanup
+
 [quality]
+# Consecutive unhealthy runs inside this window trigger a job health finding.
+# 0 disables this finding. The daily maintenance gate uses trading sessions.
+# run_failure_window_hours = 24
+# run_failure_streak = 3
 # What a run does when the lake audit reports `error` findings.
 #   off    — record nothing, never fail (pre-0.8.2 behaviour)
 #   shadow — record what would have been blocked, but let the run succeed
 #   block  — fail the run, so `cne status` and the pipeline exit code see it
-# The audit step depends on `compact`, so it runs *after* the rows are in
-# curated: blocking fails the run, it does not prevent the write. Shadow mode
+# The audit step depends on `compact`, so it runs *after* the rows are
+# published: blocking fails the run, it does not prevent the write. Shadow mode
 # appends one line per affected run to `meta/quality/audit_gate.jsonl`, which
 # is what to read before switching this to "block" — a gate turned on without
 # knowing how often it fires is a gate that gets turned off again.
@@ -291,6 +302,9 @@ enabled = false
 min_interval_seconds = 1.0
 # token_file = "~/.config/cnequity/tushare_token"
 # api_url = "https://api.tushare.pro"
+# Backfill-only by default. `daily = true` adds a `tushare` group to the daily
+# run, which runs only while the key passes its check (`cne serve` can check it).
+# daily = false
 
 # Optional 同花顺 official API (fuyao.aicubes.cn) — a licensed peer source, never
 # a primary. With no key every path that uses it degrades to silence and the lake
@@ -299,7 +313,7 @@ min_interval_seconds = 1.0
 # (as for [sources.tushare] above).
 #
 # `verify` and `backfill` are deliberately separate. Verification writes source
-# snapshots and findings and never touches curated rows, so it is safe whenever a
+# snapshots and findings and never touches published rows, so it is safe whenever a
 # key is present. Backfill changes what the lake holds — the 2016-2024 balance
 # sheet and cash-flow gap — so it stays off until asked for.
 [sources.ths_official]
@@ -325,7 +339,7 @@ source = "exchange"
 [adj_factors]
 source = "sina"
 adjust_types = ["hfq"]
-# The factor series has one vendor, so each step is re-derived from curated
+# The factor series has one vendor, so each step is re-derived from published
 # `corporate_actions` (a different vendor) and the disagreement is reported.
 # Findings are advisory — they mark the run degraded, they never fail it.
 # Tolerance is materiality, not equality: the two sides round differently.
@@ -337,7 +351,7 @@ crosscheck_error_bps = 200
 [sentiment]
 # Batch path uses keyword lexicon only; SnowNLP is for on-demand stock_news.
 use_snownlp = false
-# HTTP stock_news fallback cap (primary news channel is curated news_headlines).
+# HTTP stock_news fallback cap (primary news channel is the published news_headlines).
 news_symbol_limit = 50
 
 [minute_bars]
@@ -403,7 +417,7 @@ max_symbols = 200
 fetch_workers = 4
 
 [futures]
-# Per-contract futures and option chains (ADR-0013): futures_contracts,
+# Per-contract futures and option chains: futures_contracts,
 # option_contracts, futures_bars, option_bars. Off by default and not part of
 # `cne init`; nothing here costs anything until you turn it on.
 #
@@ -485,7 +499,7 @@ revision_gate = true
 # arbitrated same-day; SZSE serves any past date.
 price_tolerance_bps = 10
 # Turnover is looser on purpose: the exchange daily total folds in trading a
-# continuous-auction bar excludes, so curated is legitimately a little lower.
+# continuous-auction bar excludes, so the lake's figure is legitimately a little lower.
 # The finding fires on the *share* of the universe, so a standing definitional
 # gap stays quiet while a widening one is caught.
 turnover_tolerance_bps = 100
@@ -510,6 +524,18 @@ max_payload_bytes = 33554432
 # files no kept generation still shares. An interactive `cne run clean` can
 # delete after its preview; a scheduled run only previews.
 keep_generations = 5
+# A superseded revision is kept only if it was current within this many days;
+# 0 sets no limit. The lake's history is lake-wide, so an old revision kept
+# for one dataset keeps every other table's replaced files of that time too.
+keep_days = 7
+
+[storage.free_space]
+# Free space on the lake's disk, in GB. Below warn_gb, catalog retention keeps
+# replaced revisions for one day instead of keep_days (current and held ones
+# stay) and `cne run maintain` reports a problem. Below stop_gb, runs, backfills,
+# derives and repairs refuse to fetch or publish anything. 0 turns either off.
+warn_gb = 50
+stop_gb = 10
 
 [universe]
 # Which instrument classes the daily fetch covers. The security master also
@@ -540,7 +566,17 @@ ingest_listed_funds = false
 # A group's own steps_add naming one also turns it on.
 best_effort = []
 
-# Wave DAG for daily job (see docs/zh/datasets/catalog.md)
+# Where this lake's history of a dataset begins, when it starts later than the
+# source does. The planner does not owe earlier days; move a date earlier to
+# backfill further back.
+# [datasets.history_from]
+# fund_flow = 2023-09-11
+# Where it ends, when its only source is gone. Later days are not owed; remove
+# the line once a new source is set up.
+# [datasets.history_until]
+# fund_flow = 2026-11-04
+
+# Wave DAG for the daily job
 [[job.daily.waves]]
 name = "reference"
 parallel = true
@@ -580,14 +616,14 @@ steps = [
 # Prefer one scheduler sequencing the required groups; do not assume a region
 # or worker count guarantees a particular runtime.
 # When the scheduled jobs run, in Beijing time — whatever the host timezone.
-# launchd/cron wake them hourly; each runs once per session after its run_at.
+# The system timer checks every minute; each job runs after its configured run_at.
 [job.daily]
 run_at = "17:30"
 [job.stale]
 # Only retries the snapshot datasets the day's run missed.
 run_at = "21:00"
 # `cne run maintain`, which the scheduled timer runs once after each session's
-# daily update: run audit (whole lake on full_audit_weekday), freshness gate,
+# daily update: run audit, freshness gate,
 # source probes and SLO, run-evidence check, metadata backup, expiry preview.
 [source_health]
 # Label of this machine's network egress, carried by every source probe and health
@@ -599,6 +635,7 @@ run_at = "21:00"
 [job.maintenance]
 # ISO weekday (1 = Monday … 7 = Sunday) of the whole-lake audit, which reads
 # every Parquet file and can take hours on a large lake; 0 never runs it.
+# The timer runs this as a separate calendar-day job, including weekends.
 full_audit_weekday = 6
 # Metadata archives (manifest DB, receipts, quality findings); default
 # {data.root}/backups. Keep it on another disk if you can.
@@ -610,7 +647,7 @@ backup_retention_count = 30
 gate_groups = ["core"]
 soft_fail_max_days = 3
 
-# Per-group fetch frequency (docs/zh/getting-started/configuration.md, 取数频率):
+# Per-group fetch frequency (docs/zh/getting-started/configuration.md):
 #   cadence = "daily"   (default) or "weekly"
 #   weekday = 5         weekly: run on the last session of the week up to this ISO weekday
 # A weekly group rests only its history datasets (they catch up by date on the
@@ -660,9 +697,9 @@ parallel = true
 # after each period end, so a daily re-sweep of the two most recent periods is
 # how newly-disclosed ones get picked up.
 #
-# top_holders is deliberately NOT here: its page walk is far larger than those
-# two and can overrun the gap to the next group. Run it on its own cadence:
-# `cne backfill top_holders --start ... --end ...`.
+# top_holders is deliberately NOT here. A run reads float notices from the
+# last 30 days and the total report only for those record dates; add the step
+# to a group, or fill history with `cne backfill top_holders --start ... --end ...`.
 steps = [
   "earnings_disclosure_schedule",
   "index_constituents", "industry_members",
@@ -698,16 +735,18 @@ steps = [
   "compact", "derive_futures_continuous", "derive_option_greeks",
 ]
 
-# Not scheduled by anything: `cne run daily --group intraday` only. Enable
-# [minute_bars] first, and read the horizon note there before expecting history.
+# Enable [minute_bars] to schedule capture. After compact, keep already-stored
+# resamples current. Each frequency is first created explicitly with cne derive.
 [job.daily.groups.intraday]
 at = "18:45"
 parallel = true
-steps = ["minute_bars", "minute_bars_5m", "compact"]
+steps = [
+  "minute_bars", "minute_bars_5m", "compact",
+  "derive_minute_bars_15m", "derive_minute_bars_30m", "derive_minute_bars_60m",
+]
 
-# Also unscheduled: `cne run daily --group ticks`. Its own group rather than a
-# fourth entry in `intraday` above, so that turning on minute bars cannot drag
-# transaction records along with it. Enable [trade_ticks] first.
+# Ticks have their own group, so enabling minute bars cannot enable transaction
+# capture. Enable [trade_ticks] to schedule it.
 [job.daily.groups.ticks]
 at = "19:00"
 parallel = true
@@ -788,10 +827,19 @@ names = [
 enabled = true
 datasets = ["stock_news", "research_reports"]
 
+# Web and MCP share this limit on the rows selected before paging.
+# [query]
+# scan_budget_rows = 4000000
+
 [duckdb]
 path = "{data.root}/duckdb/cnequity.duckdb"
 memory_limit = "2GB"
 threads = 4
+# Optional overrides for write, audit, export and maintenance connections.
+# Each accepts memory_limit, threads, temp_directory and max_temp_directory_size.
+# [duckdb.write]
+# memory_limit = "4GB"
+# max_temp_directory_size = "20GB"
 
 # Optional. `cne decision-data` refuses any window reaching this date, so a
 # research holdout stays unseen by evidence inventories. Unset: no limit.

@@ -21,23 +21,86 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import duckdb
 
 from equitylake_core.extensions import ensure_extensions
+from equitylake_core.lock import LAKE_LOCK_TIMEOUT, lake_lock, lake_operation, snapshot_lock
 
 CATALOG_FILE = "catalog.sqlite"
+REVISIONS_TABLE = "_revisions"
 DATA_DIR = "data"
+#: In a lake directory that has no data of its own: the data directory it reads.
+DATA_LINK = "data.at"
 ALIAS = "lake"
 METADATA = f"__ducklake_metadata_{ALIAS}"
 
 
+_INTEGERS = ("TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT")
+
+
+def _widens(found: str, wanted: str) -> bool:
+    """Whether a file column of type *found* is read exactly as a table column of type *wanted*."""
+    if found == wanted:
+        return True
+    if found in _INTEGERS and wanted in _INTEGERS:
+        return _INTEGERS.index(found) < _INTEGERS.index(wanted)
+    return found == "FLOAT" and wanted == "DOUBLE"
+
+
+#: Layouts of the catalog database whose per-file statistics this code reads
+#: directly. Anything else is read through the files' footers instead.
+KNOWN_METADATA_FORMATS = frozenset({"1.1"})
+
+
+def lake_data_root(root: str | Path) -> Path:
+    """The directory holding the data files of the lake at *root*."""
+    link = Path(root) / DATA_LINK
+    if link.is_file():
+        return Path(link.read_text(encoding="utf-8").strip())
+    return Path(root).expanduser().resolve() / DATA_DIR
+
+
+def copy_catalog(source: str | Path, target: str | Path) -> None:
+    """Make *target* a lake whose catalog is a copy of *source*'s and whose files are *source*'s.
+
+    What is written to the copy changes only the copy's catalog: a table
+    there can gain and drop files without *source* seeing any of it, and no
+    data file is copied. A file registered in the copy is placed in
+    *source*'s data directory, where it belongs to no snapshot of *source*;
+    the caller removes it when the copy is done with. Never expire snapshots
+    or clean up files through the copy: the files are not its own.
+    """
+    import sqlite3
+    from urllib.parse import quote
+
+    source, target = Path(source), Path(target)
+    target.mkdir(parents=True, exist_ok=True)
+    (target / CATALOG_FILE).unlink(missing_ok=True)
+    source_uri = f"file:{quote((source / CATALOG_FILE).as_posix(), safe='/:')}?mode=ro"
+    with (
+        closing(sqlite3.connect(source_uri, uri=True)) as original,
+        closing(sqlite3.connect(target / CATALOG_FILE)) as copied,
+    ):
+        original.backup(copied)
+        copied.execute("PRAGMA journal_mode=WAL")
+    (target / DATA_LINK).write_text(lake_data_root(source).as_posix(), encoding="utf-8")
+
+
 class CatalogError(RuntimeError):
     """The lake directory is missing, or is not a lake."""
+
+
+@dataclass
+class TransactionOutcome:
+    """Whether files staged for a transaction can be discarded after an exception."""
+
+    status: Literal["not_committed", "unknown", "committed"] = "not_committed"
 
 
 @dataclass(frozen=True)
@@ -68,6 +131,35 @@ def quote_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+#: A row's data file in the one spelling the lake compares: DuckLake on Windows
+#: reports a registered ``C:/lake/x.parquet`` back as ``C:\lake\x.parquet``.
+FILENAME = "replace(filename, '\\', '/')"
+
+
+def file_key(path: str | Path) -> str:
+    """*path* spelled as :data:`FILENAME` spells a data file."""
+    return str(path).replace("\\", "/")
+
+
+def files_literal(paths: Sequence[str | Path]) -> str:
+    """*paths* as a SQL list to compare with :data:`FILENAME`."""
+    return ", ".join(quote_literal(file_key(path)) for path in paths)
+
+
+def catalog_needs_initialization(path: Path) -> bool:
+    """A missing database or an empty SQLite file from an interrupted first open."""
+    if not path.exists():
+        return True
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as con:
+            return con.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None
+    except sqlite3.Error:
+        # Only a known empty database can be initialized. Attach will report
+        # any problem opening an existing catalog.
+        return False
+
+
 def _enable_wal(path: Path) -> None:
     """Journal mode is stored in the database file; set it before the first table exists."""
     con = sqlite3.connect(path)
@@ -77,6 +169,29 @@ def _enable_wal(path: Path) -> None:
         con.close()
     if str(mode).lower() != "wal":
         raise CatalogError(f"could not switch {path} to WAL journal mode (got {mode})")
+
+
+#: Read-only catalogs whose latest snapshot is held for the current block; see
+#: :func:`pinned_snapshots`.
+_PINNED: ContextVar[dict | None] = ContextVar("equitylake_pinned_snapshots", default=None)
+
+
+@contextmanager
+def pinned_snapshots() -> Iterator[None]:
+    """Answer :meth:`Catalog.snapshot` once per read-only catalog inside this block.
+
+    A summary that walks every table asks for the latest snapshot hundreds of
+    times, each a query on the catalog database, only to confirm nothing moved.
+    Inside this block the first answer stands, so the whole walk also reads one
+    consistent snapshot. Writers are never pinned. Nested blocks share the
+    outer one.
+    """
+    token = _PINNED.set({}) if _PINNED.get() is None else None
+    try:
+        yield
+    finally:
+        if token is not None:
+            _PINNED.reset(token)
 
 
 class Catalog:
@@ -95,34 +210,86 @@ class Catalog:
         read_only: bool = False,
         memory_limit: str | None = None,
         temp_directory: str | Path | None = None,
+        threads: int | None = None,
+        max_temp_directory_size: str | None = None,
         extension_dir: str | Path | None = None,
         extension_mirror: str | None = None,
+        lock_timeout: float = LAKE_LOCK_TIMEOUT,
     ):
         if create and read_only:
             raise ValueError("a read-only catalog cannot be created")
         self.root = Path(root).expanduser().resolve()
         self.read_only = read_only
+        # A writer holds the lake's one lock for as long as it is open.
+        self._lock = None
+        if not read_only:
+            self._lock = lake_lock(self.root, timeout=lock_timeout)
+            self._lock.__enter__()
+        try:
+            self._open(
+                create=create,
+                memory_limit=memory_limit,
+                temp_directory=temp_directory,
+                threads=threads,
+                max_temp_directory_size=max_temp_directory_size,
+                extension_dir=extension_dir,
+                extension_mirror=extension_mirror,
+            )
+        except BaseException:
+            self._release()
+            raise
+
+    def _open(
+        self,
+        *,
+        create,
+        memory_limit,
+        temp_directory,
+        threads,
+        max_temp_directory_size,
+        extension_dir,
+        extension_mirror,
+    ):
+        read_only = self.read_only
+        link = self.root / DATA_LINK
+        #: True for a copy of another lake's catalog that reads that lake's files.
+        self.borrows_data = link.is_file()
+        self.data_root = (
+            Path(link.read_text(encoding="utf-8").strip())
+            if self.borrows_data
+            else self.root / DATA_DIR
+        )
+        self._rows_in_files: bool | None = None
+        self._format: str | None = None
+        self._records: dict[tuple[str, str], tuple[int, Any]] = {}
         catalog_path = self.root / CATALOG_FILE
-        created = not catalog_path.exists()
-        if created:
-            if not create:
-                raise CatalogError(f"no lake catalog at {catalog_path}")
-            (self.root / DATA_DIR).mkdir(parents=True, exist_ok=True)
-            _enable_wal(catalog_path)
+        if not create and not catalog_path.exists():
+            raise CatalogError(f"no lake catalog at {catalog_path}")
+        created = create and catalog_needs_initialization(catalog_path)
         self.con = duckdb.connect()
         try:
+            # Instants read back in UTC whatever zone this machine is in, and a
+            # date taken from one (a partition, a filter) is the same everywhere.
+            self.con.execute("SET TimeZone = 'UTC'")
             if memory_limit:
                 self.con.execute(f"SET memory_limit = {quote_literal(memory_limit)}")
             if temp_directory:
                 self.con.execute(
                     f"SET temp_directory = {quote_literal(Path(temp_directory).as_posix())}"
                 )
+            if threads is not None:
+                self.con.execute("SET threads = ?", [threads])
+            if max_temp_directory_size is not None:
+                self.con.execute("SET max_temp_directory_size = ?", [max_temp_directory_size])
             ensure_extensions(self.con, local_dir=extension_dir, mirror=extension_mirror)
+            if created:
+                (self.root / DATA_DIR).mkdir(parents=True, exist_ok=True)
+                _enable_wal(catalog_path)
             # The catalog stores the absolute data path it was created with.
             # Always resolve files under this catalog's own directory instead,
             # so a lake that was moved, restored or cloned reads its own files
             # and never the original's.
-            data_path = f"DATA_PATH {quote_literal((self.root / DATA_DIR).as_posix() + '/')}"
+            data_path = f"DATA_PATH {quote_literal(self.data_root.as_posix() + '/')}"
             options = ("READ_ONLY, " if read_only else "") + f"{data_path}, OVERRIDE_DATA_PATH true"
             self.con.execute(
                 f"ATTACH {quote_literal('ducklake:sqlite:' + catalog_path.as_posix())} "
@@ -136,7 +303,15 @@ class Catalog:
             raise
 
     def close(self) -> None:
-        self.con.close()
+        try:
+            self.con.close()
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        lock, self._lock = self._lock, None
+        if lock is not None:
+            lock.__exit__(None, None, None)
 
     def __enter__(self) -> Catalog:
         return self
@@ -157,10 +332,33 @@ class Catalog:
         return self.con.sql(query, params=parameters) if parameters else self.con.sql(query)
 
     def snapshot(self) -> int:
-        """The number of the latest committed snapshot."""
-        return self.con.execute(
+        """The number of the latest committed snapshot (held inside :func:`pinned_snapshots`)."""
+        pinned = _PINNED.get() if self.read_only else None
+        if pinned is not None and self in pinned:
+            return pinned[self]
+        value = self.con.execute(
             f"SELECT max(snapshot_id) FROM ducklake_snapshots({quote_literal(ALIAS)})"
         ).fetchone()[0]
+        if pinned is not None:
+            pinned[self] = value
+        return value
+
+    @contextmanager
+    def pin_snapshot(self, snapshot: int | None = None) -> Iterator[int]:
+        """Keep a snapshot readable until the operation using its files ends."""
+        with lake_operation(self.root):
+            while True:
+                version = self.snapshot() if snapshot is None else snapshot
+                with snapshot_lock(self.root, version, shared=True):
+                    exists = self.execute(
+                        f"SELECT 1 FROM ducklake_snapshots({quote_literal(ALIAS)}) WHERE snapshot_id = ?",
+                        [version],
+                    ).fetchall()
+                    if exists:
+                        yield version
+                        return
+                if snapshot is not None:
+                    raise CatalogError(f"snapshot {snapshot} has expired or does not exist")
 
     def tables(self) -> list[str]:
         rows = self.con.execute(
@@ -172,11 +370,38 @@ class Catalog:
     def has_table(self, table: str) -> bool:
         return table in self.tables()
 
+    def records(self, table: str, columns: str = "*"):
+        """Every row of the small record table *table*, as a Polars frame; filter it in Python.
+
+        A filtered scan of any table makes DuckLake read the whole lake's file
+        list and per-file column statistics from SQLite: the backend does not
+        narrow that read to the table scanned. On a lake of 34,000 files that
+        is 0.13 s per query, while reading a record table whole costs a few
+        milliseconds. A read-only connection keeps the frame until the lake's
+        snapshot moves; a writer reads afresh, so it sees its own open
+        transaction. *columns* may name virtual columns such as ``snapshot_id``.
+        """
+        if self.read_only:
+            snapshot = self.snapshot()
+            kept = self._records.get((table, columns))
+            if kept is not None and kept[0] == snapshot:
+                return kept[1]
+        frame = self.relation(f"SELECT {columns} FROM {quote_identifier(table)}").pl()
+        if self.read_only:
+            self._records[(table, columns)] = (snapshot, frame)
+        return frame
+
     @contextmanager
     def transaction(
-        self, *, message: str | None = None, author: str | None = None
+        self,
+        *,
+        message: str | None = None,
+        author: str | None = None,
+        outcome: TransactionOutcome | None = None,
     ) -> Iterator[Catalog]:
         """Everything written inside becomes one snapshot, or nothing does."""
+        if outcome is not None:
+            outcome.status = "unknown"
         self.con.execute("BEGIN")
         try:
             if message is not None:
@@ -187,8 +412,12 @@ class Catalog:
             yield self
         except BaseException:
             self.con.execute("ROLLBACK")
+            if outcome is not None:
+                outcome.status = "not_committed"
             raise
         self.con.execute("COMMIT")
+        if outcome is not None:
+            outcome.status = "committed"
 
     def keep_rows_in_files(self) -> None:
         """Stop inlining small writes into the catalog database, and move any inlined rows to files."""
@@ -196,6 +425,117 @@ class Catalog:
             f"CALL ducklake_set_option({quote_literal(ALIAS)}, 'data_inlining_row_limit', 0)"
         )
         self.con.execute(f"CALL ducklake_flush_inlined_data({quote_literal(ALIAS)})")
+        self._rows_in_files = None
+
+    def table_dir(self, table: str) -> Path:
+        """Where a writer places the data files it will register for *table*."""
+        return self.data_root / "main" / table
+
+    def register_file(self, table: str, path: str | Path) -> None:
+        """Make the Parquet file *path* a data file of *table*, as it is.
+
+        The file must already be under this lake's data path and fit the
+        table (:meth:`file_fits`); from here on the catalog owns it. Columns
+        are matched by name, a column the file lacks reads as NULL, and
+        directory names are never read as column values.
+        """
+        target = Path(path).resolve()
+        if self.data_root.resolve() not in target.parents:
+            raise CatalogError(f"{target} is not under this lake's data path")
+        self.con.execute(
+            f"CALL ducklake_add_data_files({quote_literal(ALIAS)}, {quote_literal(table)}, "
+            f"{quote_literal(target.as_posix())}, hive_partitioning => false, "
+            "allow_missing => true)"
+        )
+
+    def column_types(self, table: str) -> dict[str, str]:
+        return {
+            row[0]: row[1]
+            for row in self.con.execute(f"DESCRIBE {ALIAS}.{quote_identifier(table)}").fetchall()
+        }
+
+    def file_types(self, paths: Sequence[str | Path]) -> dict[str, str]:
+        """The column types a table made from the Parquet files *paths* has, read by name."""
+        listed = ", ".join(quote_literal(Path(path).as_posix()) for path in paths)
+        return {
+            row[0]: row[1]
+            for row in self.con.execute(
+                f"DESCRIBE SELECT * FROM read_parquet([{listed}], union_by_name => true, "
+                "hive_partitioning => false)"
+            ).fetchall()
+        }
+
+    def file_fits(
+        self, table: str, path: str | Path, *, types: dict[str, str] | None = None
+    ) -> bool:
+        """Whether *path* can be registered for *table* as it is.
+
+        Every column the file shares with the table must have the table's
+        type or one it widens from without loss (a smaller signed integer, a
+        single float for a double): the catalog refuses anything else (a
+        wider type, an untyped all-null column, a timestamp without a zone),
+        and a refusal inside a transaction aborts it. A column only the file
+        has is the caller's to add first. *types* stands for a table that
+        does not exist yet.
+        """
+        if types is None:
+            if not self.has_table(table):
+                return True
+            types = self.column_types(table)
+        found = self.file_types([path])
+        return all(_widens(kind, types[name]) for name, kind in found.items() if name in types)
+
+    def conform_file(
+        self,
+        table: str,
+        source: str | Path,
+        target: str | Path,
+        *,
+        types: dict[str, str] | None = None,
+    ) -> None:
+        """Write *source* again at *target* with *table*'s column types, in the same row order."""
+        wanted = self.column_types(table) if types is None else types
+        columns = ", ".join(
+            f"CAST({quote_identifier(name)} AS {wanted[name]}) AS {quote_identifier(name)}"
+            if name in wanted
+            else quote_identifier(name)
+            for name in self.file_types([source])
+        )
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        self.con.execute(
+            f"COPY (SELECT {columns} FROM read_parquet({quote_literal(Path(source).as_posix())}, "
+            f"hive_partitioning => false)) TO {quote_literal(Path(target).as_posix())} "
+            "(FORMAT parquet, COMPRESSION zstd)"
+        )
+
+    def unpartition(self, table: str) -> None:
+        """Stop the catalog from partitioning *table*; its files stay as they are.
+
+        A table whose writer registers files keeps one file set per
+        partition of its own, so the catalog's partitioning adds nothing, and
+        it refuses a registered file that is not laid out its way. A snapshot
+        of its own: the catalog cannot commit this with a registered file.
+        """
+        self.con.execute(f"ALTER TABLE {ALIAS}.{quote_identifier(table)} RESET PARTITIONED BY")
+
+    def keep_rows_inline(self, table: str, rows: int = 100) -> None:
+        """Keep small writes to *table* in the catalog database instead of one file each.
+
+        For a table of records (a row per publish): written a row at a time
+        and read by key, it would otherwise grow by a tiny file per write and
+        slow down with every one. Data tables stay in files (``keep_rows_in_files``).
+        """
+        name = f"main.{table}"
+        set_already = self.con.execute(
+            f"SELECT 1 FROM ducklake_options({quote_literal(ALIAS)}) WHERE option_name = "
+            "'data_inlining_row_limit' AND scope = 'TABLE' AND scope_entry = ? AND value = ?",
+            [name, str(int(rows))],
+        ).fetchone()
+        if set_already is None:
+            self.con.execute(
+                f"CALL ducklake_set_option({quote_literal(ALIAS)}, 'data_inlining_row_limit', "
+                f"{int(rows)}, table_name => {quote_literal(table)})"
+            )
 
     def fold_deletes(self, table: str) -> None:
         """Rewrite every data file of *table* that has deletions, so its files hold exactly its rows."""
@@ -224,15 +564,27 @@ class Catalog:
             f"({alias}.end_snapshot IS NULL OR {alias}.end_snapshot > {int(snapshot)})"
         )
 
+    def rows_in_files(self) -> bool:
+        """Whether small writes go to data files rather than into the catalog database."""
+        if self._rows_in_files is None:
+            row = self.con.execute(
+                f"SELECT value FROM ducklake_options({quote_literal(ALIAS)}) "
+                "WHERE option_name = 'data_inlining_row_limit' AND scope = 'GLOBAL'"
+            ).fetchone()
+            self._rows_in_files = row is not None and str(row[0]) == "0"
+        return self._rows_in_files
+
     def data_files(self, table: str, snapshot: int | None = None) -> list[str] | None:
         """The data files whose rows are exactly *table*'s rows, or ``None``.
 
         At the latest snapshot, or at *snapshot* (an earlier one stays readable
         until its files are cleaned up). ``None`` means the table is not
-        file-complete there (a deletion not yet folded, or rows inlined in the
-        catalog database), or an older snapshot's files are gone; read it
+        file-complete there (a deletion not yet folded, or a catalog that
+        inlines small writes), or an older snapshot's files are gone; read it
         through DuckDB instead.
         """
+        if not self.rows_in_files():
+            return None
         version = "" if snapshot is None else f", snapshot_version => {int(snapshot)}"
         listed = self.con.execute(
             f"SELECT data_file, delete_file FROM "
@@ -241,23 +593,20 @@ class Catalog:
         ).fetchall()
         if any(delete is not None for _, delete in listed):
             return None
-        at = "" if snapshot is None else f" AT (VERSION => {int(snapshot)})"
-        rows = self.con.execute(
-            f"SELECT count(*) FROM {ALIAS}.{quote_identifier(table)}{at}"
-        ).fetchone()[0]
-        in_files = self.con.execute(
-            f"SELECT coalesce(sum(f.record_count), 0) FROM {METADATA}.ducklake_data_file f "
-            f"JOIN {METADATA}.ducklake_table t USING (table_id) "
-            f"WHERE t.table_name = ? AND {self._alive('t', snapshot)} "
-            f"AND {self._alive('f', snapshot)}",
-            [table],
-        ).fetchone()[0]
-        if rows != in_files:
-            return None
-        paths = [path for path, _ in listed]
+        paths = [file_key(path) for path, _ in listed]
         if snapshot is not None and not all(Path(path).is_file() for path in paths):
             return None
         return paths
+
+    def metadata_format(self) -> str | None:
+        """The DuckLake format version of this catalog, or ``None`` if it does not say."""
+        if self._format is None:
+            row = self.con.execute(
+                f"SELECT value FROM ducklake_options({quote_literal(ALIAS)}) "
+                "WHERE option_name = 'version' AND scope = 'GLOBAL'"
+            ).fetchone()
+            self._format = str(row[0]) if row else ""
+        return self._format or None
 
     def file_stats(
         self, table: str, column: str | None = None, snapshot: int | None = None
@@ -265,17 +614,38 @@ class Catalog:
         """The data files of *table* with their row counts and sizes, or ``None``.
 
         With *column*, each file also carries that column's smallest and
-        largest value, from the statistics the catalog keeps per file, so a
-        caller can tell which files can hold a given range without opening
-        them. *snapshot* and ``None`` as for ``data_files``.
+        largest value, so a caller can tell which files can hold a given
+        range without opening them. *snapshot* and ``None`` as for
+        ``data_files``.
+
+        The numbers come from the statistics the catalog keeps per file when
+        its database has a layout this code knows (``KNOWN_METADATA_FORMATS``).
+        Those tables are the catalog's own and not a public interface, so
+        under any other layout the same numbers are read from the files'
+        footers instead: slower, and never wrong.
         """
         paths = self.data_files(table, snapshot)
         if paths is None:
             return None
+        if not paths:
+            return []
+        stats = None
+        if self.metadata_format() in KNOWN_METADATA_FORMATS:
+            try:
+                stats = self._catalog_stats(table, column, snapshot, paths)
+            except duckdb.Error:
+                stats = None
+        if stats is None:
+            stats = self._footer_stats(column, paths)
+        return sorted(stats, key=lambda f: (f.low or "", f.path))
+
+    def _catalog_stats(
+        self, table: str, column: str | None, snapshot: int | None, paths: list[str]
+    ) -> list[DataFile] | None:
         by_name = {Path(path).name: path for path in paths}
         alive = f"{self._alive('t', snapshot)} AND {self._alive('f', snapshot)}"
         if column is None:
-            stats = self.con.execute(
+            found = self.con.execute(
                 f"SELECT f.path, f.record_count, f.file_size_bytes, NULL, NULL "
                 f"FROM {METADATA}.ducklake_data_file f "
                 f"JOIN {METADATA}.ducklake_table t USING (table_id) "
@@ -283,7 +653,7 @@ class Catalog:
                 [table],
             ).fetchall()
         else:
-            stats = self.con.execute(
+            found = self.con.execute(
                 f"SELECT f.path, f.record_count, f.file_size_bytes, s.min_value, s.max_value "
                 f"FROM {METADATA}.ducklake_data_file f "
                 f"JOIN {METADATA}.ducklake_table t USING (table_id) "
@@ -296,12 +666,35 @@ class Catalog:
             ).fetchall()
         files = [
             DataFile(by_name[Path(path).name], int(rows), int(size), low, high)
-            for path, rows, size, low, high in stats
+            for path, rows, size, low, high in found
             if Path(path).name in by_name
         ]
-        if len(files) != len(paths):
-            return None
-        return sorted(files, key=lambda f: (f.low or "", f.path))
+        return files if len(files) == len(paths) else None
+
+    def _footer_stats(self, column: str | None, paths: list[str]) -> list[DataFile]:
+        listed = "[" + ", ".join(quote_literal(path) for path in paths) + "]"
+        rows = dict(
+            self.con.execute(
+                f"SELECT file_name, num_rows FROM parquet_file_metadata({listed})"
+            ).fetchall()
+        )
+        bounds: dict[str, tuple[str | None, str | None]] = {}
+        if column is not None:
+            for name, low, high in self.con.execute(
+                f"SELECT file_name, min(stats_min_value), max(stats_max_value) "
+                f"FROM parquet_metadata({listed}) WHERE path_in_schema = ? GROUP BY 1",
+                [column],
+            ).fetchall():
+                bounds[name] = (low, high)
+        return [
+            DataFile(
+                path,
+                int(rows.get(path, 0)),
+                Path(path).stat().st_size,
+                *bounds.get(path, (None, None)),
+            )
+            for path in paths
+        ]
 
     def set_compression(self, codec: str = "zstd") -> None:
         self.con.execute(
@@ -347,5 +740,125 @@ class Catalog:
             ).fetchone()[0]
         return ImportResult(table=table, rows=rows, snapshot=self.snapshot())
 
+    def export_parquet(
+        self,
+        table: str,
+        destination: str | Path,
+        *,
+        partition_by: str | None = None,
+        where: str | None = None,
+    ) -> int:
+        """Write *table*'s rows to plain Parquet under *destination*; returns the row count.
+
+        For tools that read Parquet directly: the lake's own data files belong
+        to the catalog, which rewrites and removes them. The export is one
+        statement, so it is one snapshot of the table. With *partition_by* (a
+        date or timestamp column) the files go into ``year=YYYY/month=M/``
+        directories; those names are not columns of the table, so a reader
+        that takes directory names as values adds two columns and overwrites
+        none. Without it the table is one file, ``<table>.parquet``.
+        """
+        target = Path(destination)
+        name = quote_identifier(table)
+        scope = f" WHERE {where}" if where else ""
+        rows = self.con.execute(f"SELECT count(*) FROM {name}{scope}").fetchone()[0]
+        target.mkdir(parents=True, exist_ok=True)
+        if partition_by is None:
+            self.con.execute(
+                f"COPY (SELECT * FROM {name}{scope}) TO "
+                f"{quote_literal((target / f'{table}.parquet').as_posix())} "
+                "(FORMAT parquet, COMPRESSION zstd)"
+            )
+            return rows
+        if not rows:
+            return 0
+        column = quote_identifier(partition_by)
+        self.con.execute(
+            f'COPY (SELECT *, year({column}) AS "year", month({column}) AS "month" '
+            f"FROM {name}{scope}) TO {quote_literal(target.as_posix())} "
+            '(FORMAT parquet, COMPRESSION zstd, PARTITION_BY ("year", "month"), '
+            "OVERWRITE_OR_IGNORE)"
+        )
+        return rows
+
     def merge_small_files(self) -> None:
         self.con.execute(f"CALL ducklake_merge_adjacent_files({quote_literal(ALIAS)})")
+
+    def expire_snapshots(
+        self, versions: Sequence[int], *, batch_size: int = 32
+    ) -> tuple[int, bool]:
+        """Expire *versions* in bounded batches, respecting any active snapshot locks.
+
+        Returns ``(expired_count, any_locked)``. Only touches lock files that
+        already exist on disk (created by ``pin_snapshot`` readers), so large
+        expiry sets never exhaust open-file limits or leak empty lock files.
+        """
+        from contextlib import ExitStack
+
+        from equitylake_core.lock import LockTimeout
+
+        if self.borrows_data:
+            raise RuntimeError("a copy of a lake's catalog never expires the lake's snapshots")
+        targets = sorted({int(v) for v in versions})
+        if not targets:
+            return 0, False
+        lock_dir = self.root / "snapshot-locks"
+        expired = 0
+        locked_any = False
+        for offset in range(0, len(targets), max(1, int(batch_size))):
+            batch = targets[offset : offset + max(1, int(batch_size))]
+            with ExitStack() as snap_locks:
+                can_expire: list[int] = []
+                locked_files: list[Path] = []
+                for version in batch:
+                    lock_file = lock_dir / f"{version}.lock"
+                    if lock_file.is_file():
+                        try:
+                            snap_locks.enter_context(
+                                snapshot_lock(self.root, version, shared=False, timeout=0)
+                            )
+                        except LockTimeout:
+                            locked_any = True
+                            continue
+                        locked_files.append(lock_file)
+                    can_expire.append(version)
+                if can_expire:
+                    listed = "[" + ", ".join(map(str, can_expire)) + "]"
+                    self.con.execute(
+                        f"CALL ducklake_expire_snapshots({quote_literal(ALIAS)}, "
+                        f"versions => {listed})"
+                    )
+                    self.con.abort()
+                    expired += len(can_expire)
+                for lock_file in locked_files:
+                    try:
+                        lock_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return expired, locked_any
+
+    def cleanup_old_files(self, *, grace_hours: int = 24) -> int:
+        """Delete files orphaned by expired snapshots once older than *grace_hours*."""
+        if self.borrows_data:
+            raise RuntimeError("a copy of a lake's catalog never deletes the lake's files")
+        data = self.data_root
+        before = sum(1 for _ in data.rglob("*.parquet"))
+        self.con.execute(
+            f"CALL ducklake_cleanup_old_files({quote_literal(ALIAS)}, "
+            f"older_than => now() - INTERVAL ({int(grace_hours)}) HOUR)"
+        )
+        self.con.abort()
+        return before - sum(1 for _ in data.rglob("*.parquet"))
+
+    def delete_orphaned_files(self, *, grace_hours: int = 24) -> int:
+        """Delete Parquet files not registered by any snapshot once older than *grace_hours*."""
+        if self.borrows_data:
+            raise RuntimeError("a copy of a lake's catalog never deletes the lake's files")
+        data = self.data_root
+        before = sum(1 for _ in data.rglob("*.parquet"))
+        self.con.execute(
+            f"CALL ducklake_delete_orphaned_files({quote_literal(ALIAS)}, "
+            f"older_than => now() - INTERVAL ({int(grace_hours)}) HOUR)"
+        )
+        self.con.abort()
+        return before - sum(1 for _ in data.rglob("*.parquet"))

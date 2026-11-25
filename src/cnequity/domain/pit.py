@@ -24,6 +24,7 @@ from typing import Literal
 import polars as pl
 
 from cnequity.domain.frames import is_blank
+from cnequity.domain.market_time import SHANGHAI_ZONE
 
 PitMode = Literal["strict", "best_effort"]
 PitQuality = Literal["strict", "reconstructed", "snapshot_only", "not_applicable"]
@@ -34,7 +35,7 @@ PIT_MODES: tuple[PitMode, ...] = ("strict", "best_effort")
 # it read as the strongest possible claim on 29 of the 30 datasets carrying it
 # -- ``daily_bars`` included. A consumer reading the contract had no way to
 # tell "this source is exact as of that date" from "nobody has thought about
-# it for this table". See ADR-0011.
+# it for this table".
 PIT_QUALITIES: tuple[PitQuality, ...] = (
     "strict",
     "reconstructed",
@@ -224,7 +225,7 @@ def _date_expr(df: pl.DataFrame, column: str) -> pl.Expr:
         # timestamp is UTC, as in ``_as_datetime_expr``.
         if dtype.time_zone is None:
             expr = expr.dt.replace_time_zone("UTC")
-        return expr.dt.convert_time_zone("Asia/Shanghai").dt.date()
+        return expr.dt.convert_time_zone(SHANGHAI_ZONE).dt.date()
     if dtype == pl.String or dtype == pl.Utf8:
         return expr.str.to_date(strict=False)
     return expr.cast(pl.Date, strict=False)

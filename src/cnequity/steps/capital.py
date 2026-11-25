@@ -31,7 +31,11 @@ from cnequity.orchestrator.outcomes import SourcePayloadError, SourceUnavailable
 from cnequity.orchestrator.registry import register_step
 from cnequity.orchestrator.source_gaps import record_source_gap, source_gap_dates
 from cnequity.run_scope import backfill_of
-from cnequity.steps.common import BACKFILL_START, incremental_trade_dates, list_trading_dates
+from cnequity.steps.common import (
+    BACKFILL_START,
+    incremental_trade_dates,
+    list_trading_dates,
+)
 from cnequity.steps.http_common import (
     call_with_run_id,
     run_incremental_fetched,
@@ -369,8 +373,8 @@ _MARGIN_EMPTY_GRACE_DAYS = {"eastmoney": 2, "exchange": 5}
 def _margin_source(config: Config) -> str:
     """The configured `margin_trading` vendor, refusing a disabled one.
 
-    Falling back on its own would be exactly the automatic source switching
-    ADR-0003 rules out: the choice of who owns these rows is an operator's, and
+    Falling back on its own would be automatic source switching:
+    the choice of who owns these rows is an operator's, and
     a silent switch would change what `source` means without anyone deciding it.
     """
     source = getattr(config, "margin_trading_source", "exchange")
@@ -416,15 +420,18 @@ def _existing_margin_dates(
     *,
     min_symbols: int = _MIN_MARGIN_SYMBOLS_PER_DAY,
 ) -> set[date]:
+    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+
     root = config.curated_root / "margin_trading"
-    files = list(root.glob("**/*.parquet")) if root.exists() else []
-    if not files:
+    if not dataset_has_parquet(root):
         return set()
-    scan = pl.scan_parquet(files)
+    scan = scan_parquet_root(root)
     if "symbol" not in scan.collect_schema().names():
         return set()
-    from cnequity.storage.state import StateStore
+    from cnequity.quality.planned_coverage import partial_days
 
+    # A day the ledger holds answered only in part is owed whatever its rows say.
+    owed = partial_days(config, "margin_trading")
     return set(
         scan.group_by("trade_date")
         .agg(
@@ -437,7 +444,7 @@ def _existing_margin_dates(
         .collect()
         .get_column("trade_date")
         .to_list()
-    ) - set(StateStore(config.meta_root).get_missing_dates("margin_trading"))
+    ) - set(owed)
 
 
 def _margin_symbol_count(df: pl.DataFrame) -> int:
@@ -552,7 +559,6 @@ def _backfill_margin_trading(config: Config, trade_date: date, run_id: str) -> d
     from cnequity.domain.schemas import with_provenance
     from cnequity.steps.common import _backfill_empty_day_finding
     from cnequity.storage import StagingWriter
-    from cnequity.storage.state import StateStore
 
     source = _margin_source(config)
     fetch_day = _margin_fetcher(source)
@@ -580,9 +586,6 @@ def _backfill_margin_trading(config: Config, trade_date: date, run_id: str) -> d
             pl.concat(frames, how="diagonal_relaxed"), source=source, data_version="v1"
         )
         writer.write_batch("margin_trading", run_id, f"bf-{n_parts:04d}", part)
-        StateStore(config.meta_root).mark_staged_request_days(
-            "margin_trading", run_id, part.get_column("trade_date").unique().to_list()
-        )
         n_parts += 1
         total_rows += part.height
         frames = []
@@ -709,6 +712,16 @@ def _backfill_margin_trading(config: Config, trade_date: date, run_id: str) -> d
         # physical batch so compact may publish those snapshots.  A later
         # backfill will still retry every absent day.
         result["batch_settled"] = True
+    from datetime import UTC, datetime
+
+    from cnequity.quality.planned_coverage import clean_answer
+
+    # A day an earlier answer left partial, fetched whole now, is settled.
+    whole = set(todo) - set(empty_days) - {day for day, _count in incomplete_days}
+    settled = clean_answer(config, "margin_trading", whole, datetime.now(UTC))
+    if settled is not None:
+        updates = result.setdefault("context_updates", {})
+        updates["audit_findings"] = [*(updates.get("audit_findings") or []), settled]
     return result
 
 

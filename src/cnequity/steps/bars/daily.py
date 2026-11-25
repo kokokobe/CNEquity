@@ -34,7 +34,6 @@ from cnequity.steps.common import (
     load_curated_trading_status,
     load_negative_evidence,
     load_symbols,
-    mark_reconciled,
     reconciliation_depth,
 )
 from cnequity.storage.fund_no_print import approved_no_print_keys
@@ -345,6 +344,7 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
                 row["symbol"], (row.get("list_date"), row.get("delist_date"), row.get("asset_type"))
             )
         symbols = list(dict.fromkeys([*symbols, *(row["symbol"] for row in discovered)]))
+    redo = backfill_of(config).redo if backfill_of(config).active else "gaps"
     metadata = instrument_metadata(config)
     ownership = classify_daily_bar_ownership(
         symbols,
@@ -359,7 +359,11 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
             symbols=symbols,
         ),
         trading_sessions=list_trading_dates(config, start, end),
-        negative_evidence=load_negative_evidence(config, "daily_bars", metadata=metadata),
+        negative_evidence=(
+            {}
+            if redo in {"empty", "all"}
+            else load_negative_evidence(config, "daily_bars", metadata=metadata)
+        ),
         no_print_keys=approved_no_print_keys(config, start=start, end=end),
     )
     bar_scope._record_delegated_ownership_batch(
@@ -374,11 +378,15 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
     # rest of the pipeline reads `is_tdx_servable` as "Baostock serves this".
     # The protocol itself does carry Beijing daily bars under market id 2, so
     # the fallback leg below reaches for TDX before Sina — see
-    # `_fetch_bj_history_via_tdx`. Tip gaps after TDX are a second routing case
-    # (ADR-0005): EastMoney clist.
+    # `_fetch_bj_history_via_tdx`. Tip gaps after TDX are a second routing case:
+    # EastMoney clist.
     fetch_scope = list(dict.fromkeys(ownership.generic + ownership.unknown + ownership.probe))
     tdx_symbols, fallback_symbols = split_by_quote_source(fetch_scope)
-    reused_symbols = bar_scope._reuse_successful_daily_bars(config, run_id, fetch_scope, start, end)
+    reused_symbols = (
+        set()
+        if redo == "all"
+        else bar_scope._reuse_successful_daily_bars(config, run_id, fetch_scope, start, end)
+    )
     fetch_tdx_symbols = [symbol for symbol in tdx_symbols if symbol not in reused_symbols]
     fetch_fallback_symbols = [symbol for symbol in fallback_symbols if symbol not in reused_symbols]
     # Each exchange publishes its whole board for the session it is currently
@@ -481,8 +489,18 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
     ) + len(reused_symbols)
     merged = bar_scope._merge_ownership_result(out, config, ownership, start, end, run_id)
     if depth is not None and explicit_scope is None and merged.get("status") != "failed":
-        # The window was walked. Keys it could not settle are already owed in
-        # the outstanding-key ledger and retried on their own; holding the
-        # weekly marker back for them only made every day a deep day.
-        mark_reconciled(config, "daily_bars", trade_date, depth)
+        # The window was walked. Keys it could not settle are gaps the planner
+        # retries on their own; holding the sweep back for them only made
+        # every day a deep day. The sweep is the ledger's record (its days are
+        # the window walked); without it the weekly deep sweep stays due daily.
+        if depth in {"deep", "tail"}:
+            from datetime import UTC, datetime
+
+            from cnequity.quality.planned_coverage import recheck_finding
+
+            swept = list_trading_dates(config, start, end)
+            context = merged.setdefault("context_updates", {})
+            context.setdefault("audit_findings", []).append(
+                recheck_finding("daily_bars", swept, depth, datetime.now(UTC))
+            )
     return merged

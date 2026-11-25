@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import warnings
 from datetime import date
 
 import polars as pl
@@ -32,26 +31,32 @@ def test_official_profiles_are_versioned_and_scope_hash_is_stable():
     assert first == second
 
 
-def test_explicit_profile_enables_strict_scope_and_legacy_all_a_only_warns():
+def test_explicit_profile_enables_strict_scope_and_legacy_all_a_stays_permissive():
     universe, profile, strict = _resolve_reader_scope(
         universe=None,
         profile="cn_a_sh_sz_research_v1",
-        universe_profile=None,
         strict_universe=False,
     )
     assert universe == "all_a_sh_sz"
     assert profile is not None and strict is True
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        legacy = _resolve_reader_scope(
+    universe, profile, strict = _resolve_reader_scope(
+        universe=None,
+        profile="legacy_all_a",
+        strict_universe=False,
+    )
+    assert universe == "all_a"
+    assert profile is not None and strict is False
+
+
+@pytest.mark.parametrize("profile", [None, "legacy_all_a"])
+def test_universe_all_a_is_removed(profile):
+    with pytest.raises(ReaderError, match=r"universe='all_a' was removed.*profile='legacy_all_a'"):
+        _resolve_reader_scope(
             universe="all_a",
-            profile=None,
-            universe_profile=None,
+            profile=profile,
             strict_universe=False,
         )
-    assert legacy == ("all_a", None, False)
-    assert any(item.category is DeprecationWarning for item in caught)
 
 
 def test_strict_profile_delisting_evidence_fails_closed(tmp_path, monkeypatch):
@@ -75,53 +80,21 @@ def test_profile_cli_is_machine_readable():
     assert '"scope_hash"' in result.output
 
 
-PROFILE_MODULE = "cnequity.domain.universe_profiles"
-
-
-@pytest.mark.parametrize("module", ["cnequity.domain", "cnequity.query", PROFILE_MODULE])
 @pytest.mark.parametrize(
-    ("alias", "canonical"),
-    [
-        ("get_universe_profile", "resolve_universe_profile"),
-        ("list_profiles", "list_universe_profiles"),
-        ("show_profile", "show_universe_profile"),
-    ],
+    "module", ["cnequity.domain", "cnequity.query", "cnequity.domain.universe_profiles"]
 )
-def test_second_profile_names_warn_and_still_work(module, alias, canonical):
+@pytest.mark.parametrize(
+    "alias", ["get_universe_profile", "list_profiles", "show_profile", "profile_json"]
+)
+def test_second_profile_names_are_removed(module, alias):
     import importlib
 
-    mod = importlib.import_module(module)
-    with pytest.warns(DeprecationWarning, match=rf"{alias} is deprecated.*0\.25\.0.*{canonical}"):
-        function = getattr(mod, alias)
-    assert function is getattr(importlib.import_module(PROFILE_MODULE), canonical)
-    assert alias not in mod.__all__
+    with pytest.raises(AttributeError):
+        getattr(importlib.import_module(module), alias)
 
 
-def test_profile_json_warns_and_still_serialises():
-    import json
+def test_universe_profile_argument_is_removed():
+    from cnequity.query import load
 
-    from cnequity.domain import universe_profiles
-
-    with pytest.warns(DeprecationWarning, match="profile_json is deprecated"):
-        profile_json = universe_profiles.profile_json
-    payload = json.loads(profile_json("cn_a_sh_sz_research_v1"))
-    assert payload == universe_profiles.show_universe_profile("cn_a_sh_sz_research_v1")
-
-
-def test_universe_profile_argument_warns_and_resolves_like_profile():
-    from cnequity.query.reader import _resolve_reader_scope
-
-    with pytest.warns(DeprecationWarning, match=r"universe_profile=.*profile="):
-        old = _resolve_reader_scope(
-            universe=None,
-            profile=None,
-            universe_profile="cn_a_sh_sz_research_v1",
-            strict_universe=False,
-        )
-    new = _resolve_reader_scope(
-        universe=None,
-        profile="cn_a_sh_sz_research_v1",
-        universe_profile=None,
-        strict_universe=False,
-    )
-    assert old == new
+    with pytest.raises(TypeError, match="universe_profile"):
+        load("daily_bars", universe_profile="cn_a_sh_sz_research_v1")

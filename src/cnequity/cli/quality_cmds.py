@@ -125,66 +125,50 @@ def _scope_exit_code(
 
 
 def _owed_symbols_on(cfg, dataset: str, day: date) -> set[str]:
-    """Symbols the outstanding-key ledger already owes for *day*."""
-    from cnequity.storage.state import StateStore
+    """Symbols the coverage planner already owes for *day*: a fetch left them, a retry asks."""
+    from cnequity.quality.planned_coverage import gap_keys
 
     try:
-        rows = StateStore(cfg.meta_root).get_outstanding_keys(dataset)
-    except Exception:  # noqa: BLE001 — a missing/garbled state file owes nothing
+        keys = gap_keys(cfg, dataset, day)
+    except Exception:  # noqa: BLE001 — a planner that cannot plan owes nothing here
         return set()
-    wanted = day.isoformat()
-    return {
-        str(row["symbol"])
-        for row in rows
-        if isinstance(row, dict) and row.get("symbol") and row.get("trade_date") == wanted
-    }
+    return {symbol for symbol, owed_on in keys if owed_on == day}
 
 
 def _proven_absent_on(
     cfg, dataset: str, day: date, *, undated: set[str] | frozenset[str] = frozenset()
 ) -> set[str]:
-    """Symbols with live no-data evidence covering *day*.
+    """Symbols the source answered empty for *day*: daily_bars cells on the coverage ledger.
 
-    The ingest side already routes these out of the expected key set
-    (``classify_daily_bar_ownership``); the proof has to honour the same
-    evidence or the two contradict each other. A code the daily_bars probe
-    found not yet listed has no trading status to publish either, so that
-    claim also answers for ``trading_status``.
+    The ingest side records these answers and the planner stops owing them;
+    the proof has to honour the same answers or the two contradict each other.
 
-    So does any other no-data record for a code in *undated* (no listing
-    date) that has never printed a traded bar: such a code cannot be
-    suspended, only not yet listed. The probe writes ``not_yet_listed`` for
-    the one day it asks; the next runs reuse that cached absence under a
-    generic ``source_empty`` instead of asking again, and 001381.SZ read as a
-    missing active stock on 2026-10-26, three days after its IPO allotment.
+    For ``trading_status`` only a code in *undated* (no listing date) that has
+    never printed a traded bar counts: it cannot be suspended, only not yet
+    listed, so it has no status to publish either. 001381.SZ read as a missing
+    active stock on 2026-10-26, three days after its IPO allotment.
     """
-    from cnequity.steps.common import (
-        load_bar_universe,
-        load_negative_evidence,
-        negative_evidence_covers,
-    )
+    from cnequity.quality.planned_coverage import answered_cells
+    from cnequity.steps.common import load_bar_universe
 
     try:
-        evidence = list(load_negative_evidence(cfg, "daily_bars"))
-    except Exception:  # noqa: BLE001 — missing/garbled evidence proves nothing
+        answered = {
+            entity
+            for period, entity in answered_cells(cfg, "daily_bars")
+            if period == day.isoformat()
+        }
+    except Exception:  # noqa: BLE001 — an unreadable ledger proves nothing
         return set()
-    covering = {
-        str(item["symbol"]).strip().upper(): item
-        for item in evidence
-        if item.get("symbol") and negative_evidence_covers(item, str(item["symbol"]), day, day)
-    }
     if dataset == "daily_bars":
-        return set(covering)
-    proven = {symbol for symbol, item in covering.items() if item.get("reason") == "not_yet_listed"}
-    candidates = (set(covering) & set(undated)) - proven
-    if candidates:
-        try:
-            traded = load_bar_universe(cfg)
-        except Exception:  # noqa: BLE001 — without the universe nothing is proven
-            traded = None
-        if traded is not None:
-            proven |= candidates - traded
-    return proven
+        return answered
+    candidates = answered & set(undated)
+    if not candidates:
+        return set()
+    try:
+        traded = load_bar_universe(cfg)
+    except Exception:  # noqa: BLE001 — without the universe nothing is proven
+        return set()
+    return candidates - traded if traded is not None else set()
 
 
 def _tip_scope(cfg, catalog: pl.DataFrame, dataset: str = "daily_bars") -> dict | None:
@@ -309,11 +293,10 @@ def _tip_scope(cfg, catalog: pl.DataFrame, dataset: str = "daily_bars") -> dict 
         excused |= _proven_absent_on(cfg, dataset, tip, undated=undated)
         covered = expected & (observed | excused)
         ratio = len(covered) / len(expected)
-        # Keys the ingest side already judged, tolerated and wrote down are
-        # not news. `daily_bars` carries an explicit unresolved-key budget —
-        # refusing a checkpoint over 14 of 5,500 threw away two hours of
-        # `cne init` — and every key it lets through is recorded in the
-        # outstanding ledger and reported separately below. Failing here for
+        # Keys the ingest side already judged and tolerated are not news.
+        # `daily_bars` carries an explicit unresolved-key budget — refusing a
+        # checkpoint over 14 of 5,500 threw away two hours of `cne init` — and
+        # every key it lets through is a gap the planner owes, reported below. Failing here for
         # those same keys would be the two halves of one system contradicting
         # each other, with the operator in between.
         owed = _owed_symbols_on(cfg, dataset, tip)
@@ -383,12 +366,6 @@ def _tip_scope(cfg, catalog: pl.DataFrame, dataset: str = "daily_bars") -> dict 
         "Universe profile whose historical validity --full checks (see `cne profile list`); default legacy_all_a."
     ),
 )
-@click.option(
-    "--research-universe",
-    type=click.Choice(["all_a", "all_a_sh_sz"]),
-    default=None,
-    hidden=True,
-)
 def audit(
     config_path: str,
     run_id: tuple[str, ...],
@@ -396,7 +373,6 @@ def audit(
     research_start: str | None,
     research_end: str | None,
     universe_profile: str | None,
-    research_universe: str | None,
     quality_only: bool = False,
 ):
     """Run the quality audit; add --full for a health snapshot of the whole lake as it is now.
@@ -404,8 +380,8 @@ def audit(
     \b
     A bare `cne run daily` already audits once after all schedule groups (with `--core-only`, as the last step of the `finalize` wave),
     so running it here re-audits data that has already been audited.
-    What is not scheduled is `--full`: it judges the state of the lake right now rather than what one run wrote,
-    and it is what the health check and the dashboard read.
+    The timer schedules `--full` separately each week. This mode assesses the current state of the lake
+    and is also used by the health check and the dashboard.
 
     """
     cfg = _cfg(config_path)
@@ -418,21 +394,6 @@ def audit(
         raise click.ClickException(_("--research-start needs --full"))
     if research_end and not research_start:
         raise click.ClickException(_("--research-end needs --research-start"))
-    if research_universe is not None:
-        legacy_profile = profile_for_legacy_universe(research_universe).name
-        if universe_profile is not None and universe_profile != legacy_profile:
-            raise click.ClickException(
-                _("--research-universe {old} conflicts with --universe-profile {new}").format(
-                    old=research_universe, new=universe_profile
-                )
-            )
-        click.echo(
-            _("--research-universe is deprecated; use --universe-profile {name}").format(
-                name=legacy_profile
-            ),
-            err=True,
-        )
-        universe_profile = legacy_profile
     research_profile = universe_profile or profile_for_legacy_universe("all_a").name
 
     if full:
@@ -694,7 +655,7 @@ def _verify_runs(cfg, days: int | None, as_of: str | None, enforce: bool) -> Non
             cfg.curated_root / "trading_calendar", partition_col="trade_date"
         )
     except FileNotFoundError as exc:
-        raise click.ClickException(_("Needs trading_calendar in curated")) from exc
+        raise click.ClickException(_("Needs published trading_calendar data")) from exc
     trading_days = (
         calendar.filter(pl.col("is_trading"))["trade_date"].drop_nulls().unique().to_list()
     )
@@ -1381,9 +1342,7 @@ def status(
                     err=True,
                 )
             # A tolerated gap is invisible in freshness: the watermark moved over
-            # the hole, so the dataset reads FRESH while still owing keys. The
-            # ledger is the only place that knows, and nobody reads a json file
-            # they were not told about.
+            # the hole, so the dataset reads FRESH while still owing keys.
             _report_outstanding_keys(cfg, df["dataset"].to_list())
             stale_rows = df.filter(pl_mod.col("freshness") == "STALE")
             if core_only:
@@ -1736,9 +1695,9 @@ def sources_probe(
             suffix = _(" [explicit probe only]") if probe.manual_only else ""
             click.echo(f"{probe.key:<24} {_(probe.label)}{suffix}")
         return
-    _progress_logging(quiet=True)
     keys = comma_values(only, "--only")
     cfg = _cfg(config_path)
+    attach_log_file(cfg, "sources-probe")
     vantage = effective_vantage(cfg, vantage)
     try:
         report = run_probes(cfg, vantage=vantage, only=keys, stale_only=stale_only)
@@ -1844,40 +1803,30 @@ def sources_substitutes(config_path: str, vantage: str | None, probe: bool, as_j
 
 
 def _report_outstanding_keys(cfg, datasets: list[str]) -> None:
-    """Name the datasets carrying a debt a tolerated gap left behind."""
-    from cnequity.storage.state import StateStore
+    """Name the datasets owing keys a tolerated gap left, as the coverage planner sees them."""
+    from cnequity.domain.market_time import shanghai_today
+    from cnequity.quality.planned_coverage import gap_keys
 
-    store = StateStore(cfg.meta_root)
+    # Synthetic rows are dated in 2024 and no source can answer for them: a
+    # sample lake owes nothing, and `cne backfill` would only fail there.
+    if getattr(cfg, "lake_profile", None) == "sample":
+        return
     owed = []
     for dataset in datasets:
         try:
-            rows = store.get_outstanding_keys(dataset)
-        except Exception:  # noqa: BLE001 — a missing/garbled state file is not a status failure
+            keys = gap_keys(cfg, dataset, shanghai_today())
+        except Exception:  # noqa: BLE001 — a planner that cannot plan is not a status failure
             continue
-        if rows:
-            stubborn = sum(1 for row in rows if int(row.get("attempts", 0) or 0) >= 3)
-            owed.append((dataset, len(rows), stubborn))
+        if keys:
+            owed.append((dataset, len(keys)))
     if not owed:
         return
-    # Not `_`: this module's gettext alias is `_`, and assigning to it here
-    # would make every later `_()` call in this function raise UnboundLocalError.
-    summary = ", ".join(f"{dataset} {count}" for dataset, count, _stubborn in sorted(owed))
+    summary = ", ".join(f"{dataset} {count}" for dataset, count in sorted(owed))
     click.echo(
         _(
-            "\nKeys owed by tolerated gaps: {summary}\nThese sessions are already past the watermark, and no incremental run will ask for them again; fill them with `cne backfill <dataset> --outstanding`."
+            "\nKeys owed by tolerated gaps: {summary}\nThe daily run asks the last 45 days of them again; fill older ones with `cne backfill <dataset> --outstanding`."
         ).format(summary=summary)
     )
-    # Separated because they need a different decision. A key three repairs
-    # could not fill is not backlog, it is a key no configured source serves,
-    # and re-running the repair will not change that.
-    stuck = [(dataset, n) for dataset, _count, n in sorted(owed) if n]
-    if stuck:
-        detail = ", ".join(f"{dataset} {n}" for dataset, n in stuck)
-        click.echo(
-            _(
-                "Of these, still unfilled after 3 or more repair attempts: {detail}. No configured source provides them; check `cne sources probe`, or accept the gap."
-            ).format(detail=detail)
-        )
 
 
 @cli.command("check")
@@ -1965,6 +1914,18 @@ def check(ctx: click.Context, config_path: str, full: bool, pack_names: tuple[st
 
     worst = 1 if 1 in codes else max(codes, default=0)
     click.echo(_("\n== Verdict =="))
+    # Reads need no upgrade, so the verdict stands; but every write is refused
+    # until the lake is upgraded, and the next daily run would be the first to say so.
+    from cnequity.storage.migrations import owed
+
+    if Path(cfg.meta_root).is_dir() and owed(cfg):
+        click.echo(
+            "! "
+            + _(
+                "This lake was built by an earlier version. `cne upgrade` shows what it "
+                "still needs; `cne upgrade --apply` does all of it in one step."
+            )
+        )
     if worst == 0:
         if getattr(cfg, "lake_profile", None) == "sample":
             click.echo(

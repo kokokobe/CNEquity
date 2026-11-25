@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Iterable
 from datetime import date, timedelta
 
 import httpx
@@ -27,10 +28,13 @@ from cnequity.orchestrator.registry import register_step
 from cnequity.orchestrator.source_gaps import record_source_gap
 from cnequity.progress import sweep_progress
 from cnequity.run_scope import backfill_of, run_flags_of
-from cnequity.steps.common import instrument_metadata, load_bar_universe, load_symbols
+from cnequity.steps.common import (
+    instrument_metadata,
+    load_bar_universe,
+    load_symbols,
+)
 from cnequity.steps.http_common import run_incremental_fetched, verify_raw_archive, write_fetched
 from cnequity.storage import StagingWriter
-from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -202,14 +206,15 @@ def _valuation_history_end(config: Config, trade_date: date) -> date:
     from datetime import timedelta
 
     from cnequity.quality.cross_checks import last_complete_em_valuation_tip
-    from cnequity.storage.state import StateStore
 
     em_tip = last_complete_em_valuation_tip(config)
     if em_tip is not None:
         return min(trade_date, em_tip)
     # No complete EM tip yet — stay behind the watermark (or behind trade_date)
     # so history cannot invent the live tip day that EastMoney still owns.
-    watermark = StateStore(config.meta_root).get_date("valuation_metrics")
+    from cnequity.quality.verify import covered_through
+
+    watermark = covered_through(config, "valuation_metrics")
     if watermark is not None:
         return min(trade_date, watermark - timedelta(days=1))
     return min(trade_date, trade_date - timedelta(days=1))
@@ -553,9 +558,10 @@ def _symbols_needing_backfill(
                 elif delist_date is not None and delist_date < end:
                     expected_end[symbol] = delist_date
 
+    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+
     part = config.curated_root / "valuation_metrics"
-    files = list(part.glob("**/*.parquet")) if part.exists() else []
-    if not files:
+    if not dataset_has_parquet(part):
         return [
             symbol
             for symbol in universe
@@ -563,7 +569,7 @@ def _symbols_needing_backfill(
         ]
     stats = (
         dedupe_lazy_by_primary_key(
-            pl.scan_parquet(files).filter(pl.col("source") == "baostock"),
+            scan_parquet_root(part).filter(pl.col("source") == "baostock"),
             "valuation_metrics",
         )
         .group_by("symbol")
@@ -624,7 +630,52 @@ def _reusable_units(config: Config, dataset: str, resume_scope: str) -> set[str]
     """Units a recent backfill already published; none under ``--refetch``."""
     if backfill_of(config).refetch:
         return set()
-    return StateStore(config.meta_root).published_units(dataset, resume_scope)
+    from cnequity.storage import resume_units
+
+    return resume_units.published(config, dataset, resume_scope)
+
+
+def _with_units(result: dict, marks: _StagedUnits) -> dict:
+    """*result*, naming the units its run staged for compact to record."""
+    named = marks.findings()
+    if named:
+        updates = result.setdefault("context_updates", {})
+        updates["audit_findings"] = [*(updates.get("audit_findings") or []), *named]
+    return result
+
+
+def _fsi_unit_of(name: str, prefix: str) -> str | None:
+    """The ``period|report`` unit a staged ``part-fsi-<period>-<report>-<uuid>`` file holds."""
+    head = f"part-{prefix}"
+    if not (name.startswith(head) and name.endswith(".parquet")):
+        return None
+    body = name[len(head) : -len(".parquet")].rsplit("-", 1)[0]
+    period, _, report = body[:10], body[10:11], body[11:]
+    if len(period) != 10 or not report:
+        return None
+    return f"{period}|{report}"
+
+
+class _StagedUnits:
+    """Where a backfill step notes the units it validated into staging.
+
+    They are named in a finding, and compact records them in the lake once
+    their rows are published (``storage.resume_units``).
+    """
+
+    def __init__(self, config: Config, dataset: str, run_id: str, scope: str | None):
+        self.config, self.dataset, self.run_id, self.scope = config, dataset, run_id, scope
+        self.units: set[str] = set()
+
+    def mark(self, units: Iterable[str]) -> None:
+        self.units |= set(units)
+
+    def findings(self) -> list[dict]:
+        if not (self.units and self.scope is not None):
+            return []
+        from cnequity.storage import resume_units
+
+        return [resume_units.finding(self.dataset, self.units, self.scope)]
 
 
 def _quarter_of(period: str) -> str:
@@ -753,17 +804,13 @@ def step_financial_statement_items(
         except Exception as exc:
             logger.warning("QMT financial-statement fetch/publish failed: %s", exc)
 
-    state = StateStore(config.meta_root)
     unit_prefix = "fsi-"
     staged_files = StagingWriter(config.staging_root).list_run_files(
         "financial_statement_items", run_id
     )
-    staged_units = set(
-        state.get_payload("financial_statement_items").get("staged_units", {}).get(run_id, [])
-    )
-    # A state entry alone is not enough after a staging file was removed or
-    # corrupted. Only the report-period units still backed by a readable file
-    # can be skipped on retry.
+    staged_units = {_fsi_unit_of(path.name, unit_prefix) for path in staged_files} - {None}
+    # A unit this run staged is named by its file. Only the units still backed
+    # by a readable, valid file can be skipped on retry.
     recoverable_units: set[str] = set()
     for unit in staged_units:
         if "|" not in unit:
@@ -789,10 +836,16 @@ def step_financial_statement_items(
     # Units a recent run already published (an interrupted backfill's staging
     # is compacted by the next one) are skipped too; their rows are in the lake.
     resume_scope = _resume_scope("financial_statement_items", backfill_of(config).symbol_list())
+    marks = _StagedUnits(config, "financial_statement_items", run_id, resume_scope)
+    redo = backfill_of(config).redo
     published_units = (
-        _reusable_units(config, "financial_statement_items", resume_scope) - recoverable_units
-        if backfill
-        else set()
+        set()
+        if redo == "all"
+        else (
+            _reusable_units(config, "financial_statement_items", resume_scope) - recoverable_units
+            if backfill
+            else set()
+        )
     )
 
     def _stage_unit(unit: str, scope: str, rows: list[dict]) -> None:
@@ -827,9 +880,7 @@ def step_financial_statement_items(
             batch_id=f"{unit_prefix}{period}-{report}-{uuid.uuid4().hex}",
             raw_archive_evidence=evidence,
         )
-        state.mark_staged_units(
-            "financial_statement_items", run_id, [unit], resume_scope=resume_scope
-        )
+        marks.mark([unit])
 
     if backfill:
         df = fetch_financial_statement_items(
@@ -841,8 +892,6 @@ def step_financial_statement_items(
             skip_units=recoverable_units | published_units,
             failures=failures,
         )
-        if failures:
-            state.record_missing_units("financial_statement_items", failures)
         if unit_stage_used:
             frames = [
                 pl.read_parquet(path)
@@ -970,17 +1019,17 @@ def step_financial_statement_items(
             result["missing_periods"] = len(missing_periods)
         if missing_statement_types:
             result["missing_statement_periods"] = len(missing_statement_types)
-        result["context_updates"] = {"audit_findings": findings}
+        result["context_updates"] = {"audit_findings": [*findings, *marks.findings()]}
         return result
     if df.is_empty():
-        return {"rows_read": 0, "rows_written": 0}
+        return _with_units({"rows_read": 0, "rows_written": 0}, marks)
     if unit_stage_used:
         result = {"rows_read": df.height, "rows_written": df.height}
         if failures:
             result["status"] = "degraded"
             result["batch_settled"] = True
-        return result
-    return write_fetched(
+        return _with_units(result, marks)
+    written = write_fetched(
         config,
         run_id,
         "financial_statement_items",
@@ -998,6 +1047,7 @@ def step_financial_statement_items(
             else None
         ),
     )
+    return _with_units(written, marks)
 
 
 # --- shareholder structure ---------------------------------------------------
@@ -1017,11 +1067,6 @@ HISTORY_START = date(2001, 1, 1)
 # pages, and the failure it prevents — a disclosure landing while the daily job
 # was broken for a week — is silent.
 DAILY_LOOKBACK_DAYS = 30
-
-# top_holders windows on the record date instead (its total-scope report has no
-# NOTICE_DATE), so its daily window has to be wide enough to still cover the
-# last period end when that period's filings arrive months later.
-TOP_HOLDERS_DAILY_LOOKBACK_DAYS = 240
 
 
 def _quarter_windows(start: date, end: date) -> list[tuple[date, date]]:
@@ -1087,16 +1132,17 @@ def _run_shareholder_step(
     empty_windows: list[tuple[date, date]] = []
     failures: list[tuple[str, str]] = []
     stopped = False
-    capture = None
-    state = StateStore(config.meta_root)
     report = sweep_progress(logger, f"{dataset} windows", len(windows), every=1, unit="windows")
     staged = StagingWriter(config.staging_root).list_run_files(dataset, run_id)
     # Windows a recent backfill already published are in the lake: an
     # interrupted sweep resumes after them instead of starting over.
     resume_scope = _resume_scope(dataset, symbols) if backfill_of(config).active else None
     published_units = (
-        _reusable_units(config, dataset, resume_scope) if resume_scope is not None else set()
+        set()
+        if backfill_of(config).redo == "all"
+        else (_reusable_units(config, dataset, resume_scope) if resume_scope is not None else set())
     )
+    marks = _StagedUnits(config, dataset, run_id, resume_scope)
     windows_reused = 0
     for index, (win_start, win_end) in enumerate(windows, start=1):
         unit = f"{by}:{win_start.isoformat()}:{win_end.isoformat()}"
@@ -1139,7 +1185,7 @@ def _run_shareholder_step(
                 ):
                     rows_read += recovered.height
                     rows_written += recovered.height
-                    state.mark_staged_units(dataset, run_id, [unit], resume_scope=resume_scope)
+                    marks.mark([unit])
                     report(index)
                     continue
             except (OSError, pl.exceptions.PolarsError):
@@ -1186,8 +1232,6 @@ def _run_shareholder_step(
             failures.append((unit, progress.failure or f"{progress.failed_report} incomplete"))
             stopped = True
         if part.is_empty():
-            if not incomplete:
-                state.clear_missing_units(dataset, [unit])
             if not incomplete and backfill_of(config).active:
                 empty_windows.append((win_start, win_end))
             continue
@@ -1219,16 +1263,15 @@ def _run_shareholder_step(
             raw_archive_exempt=(source == "qmt_bridge"),
         )
         if not incomplete:
-            state.mark_staged_units(dataset, run_id, [unit], resume_scope=resume_scope)
+            marks.mark([unit])
         rows_read += int(chunk.get("rows_read", 0))
         rows_written += int(chunk.get("rows_written", 0))
 
-    if failures:
-        state.record_missing_units(dataset, failures)
+    # No unit debt is kept: a failed window is asked again by the next run.
     result: dict = {"rows_read": rows_read, "rows_written": rows_written, "windows": len(windows)}
     if windows_reused:
         result["windows_reused"] = windows_reused
-    findings: list[dict] = []
+    findings: list[dict] = marks.findings()
     if failures:
         result["status"] = "degraded"
         result["missing_units"] = len(failures)
@@ -1324,18 +1367,27 @@ def step_shareholder_counts(config: Config, trade_date: date, run_id: str, conte
 
 @register_step("top_holders", group="fundamentals", depends_on=["instruments"])
 def step_top_holders(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    from cnequity.adapters.eastmoney.shareholders import fetch_top_holders
+    from cnequity.adapters.eastmoney.shareholders import (
+        fetch_noticed_top_holders,
+        fetch_top_holders,
+    )
 
+    # Backfill walks record dates, one quarter at a time: that is how history
+    # is filled. A daily run asks which filings were announced in the last 30
+    # days and reads the total report only for those record dates. The total
+    # report has no announcement date, so it cannot be windowed on one itself.
+    if backfill_of(config).active:
+        fetch, by = fetch_top_holders, CHANGE_DATE
+    else:
+        fetch, by = fetch_noticed_top_holders, NOTICE_DATE
     return _run_shareholder_step(
         config,
         trade_date,
         run_id,
         "top_holders",
-        fetch_top_holders,
-        # Its total-scope report has no NOTICE_DATE, so the daily path windows
-        # on the record date like the backfill does — just a narrower window.
-        daily_by=CHANGE_DATE,
-        daily_lookback_days=TOP_HOLDERS_DAILY_LOOKBACK_DAYS,
+        fetch,
+        daily_by=by,
+        daily_lookback_days=DAILY_LOOKBACK_DAYS,
     )
 
 
@@ -1395,7 +1447,7 @@ def backfill_statement_gap_ths_official(
 ) -> dict:
     """Fill the 2016-2024 balance-sheet and cash-flow hole from the licensed peer.
 
-    Routing, not switching (ADR-0005): those primary keys hold no rows today, so
+    Routing, not switching: those primary keys hold no rows today, so
     nothing canonical is overwritten and no repair flag is needed. It still
     requires ``[sources.ths_official].backfill`` because it changes what the lake
     holds, and a lake with no key keeps its existing sources untouched.

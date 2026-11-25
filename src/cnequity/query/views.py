@@ -13,15 +13,18 @@ import duckdb
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.config.resources import resources_for
 from cnequity.domain.canonical import OFFICIAL_INDEX_SOURCES, source_rank_sql
 from cnequity.domain.canonical import evidence_rank_sql as canonical_evidence_sql
 from cnequity.domain.datasets import DATASETS, DatasetSpec
 from cnequity.domain.market_profile import OTC_SCOPED_DATASETS, otc_quote_sql
 from cnequity.domain.partitions import uses_hive
 from cnequity.domain.schemas import DATASET_SCHEMAS, OPTIONAL_COLUMNS, PRIMARY_KEYS
+from cnequity.meta_layout import LAKE_DIR
 from cnequity.storage.atomic import replace_with_retry
 from cnequity.storage.locator import layer_name, logical_root
-from cnequity.storage.revisions import resolve_committed_root
+from cnequity.storage.revisions import catalog_only, resolve_committed_root
+from equitylake_core.catalog import DATA_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -65,14 +68,13 @@ def _view_glob(data_root: str, spec: DatasetSpec) -> tuple[str, bool]:
     # POSIX host) purely lexical.  Resolving through RevisionStore would turn
     # ``C:/...`` into a cwd-relative POSIX path and would also create metadata
     # directories as a side effect when no pointer exists.
-    pointer = Path(data_root) / "meta" / "revisions" / spec.name / "current.json"
     dataset_root = (
         resolve_committed_root(
             logical,
             dataset=spec.name,
             meta_root=Path(data_root) / "meta",
         )
-        if pointer.is_file()
+        if _current_pointer(Path(data_root) / "meta", spec.name) is not None
         else logical
     )
     if spec.partition_col is None:
@@ -86,12 +88,32 @@ def _view_glob(data_root: str, spec: DatasetSpec) -> tuple[str, bool]:
     )
 
 
-def _committed_revision_id(config: Config, dataset: str) -> str | None:
-    pointer = config.data_root / "meta" / "revisions" / dataset / "current.json"
-    try:
-        return str(json.loads(pointer.read_text("utf-8")).get("revision_id") or "") or None
-    except (OSError, ValueError):
+def _current_pointer(meta_root: Path, dataset: str) -> dict | None:
+    """The current revision of *dataset* as the lake records it, without creating anything.
+
+    A lake that keeps its revisions in its catalog is asked there; any other
+    is asked only when the dataset has a pointer file, so a path that names no
+    lake stays purely lexical.
+    """
+    from cnequity.storage.revision_records import enabled
+    from cnequity.storage.revisions import RevisionStore
+
+    if (
+        not enabled(meta_root)
+        and not (meta_root / "revisions" / dataset / "current.json").is_file()
+    ):
         return None
+    try:
+        return RevisionStore(meta_root, meta_root.parent / "curated", create=False).current_pointer(
+            dataset
+        )
+    except Exception:  # noqa: BLE001 - an unreadable record is no revision to read
+        return None
+
+
+def _committed_revision_id(config: Config, dataset: str) -> str | None:
+    pointer = _current_pointer(config.data_root / "meta", dataset)
+    return None if pointer is None else str(pointer.get("revision_id") or "") or None
 
 
 def _catalog_table(config: Config, dataset: str):
@@ -120,9 +142,9 @@ def view_read_roots(config: Config) -> list[Path]:
     meta = root / "meta" / "revisions"
     # The lake catalog's data directory holds published rows only; its
     # catalog database beside it is not readable from SQL.
-    roots = [meta / "data", root / "lake" / "data"]
+    roots = [meta / "data", root / LAKE_DIR / DATA_DIR]
     for name, spec in sorted(DATASETS.items()):
-        if (meta / name / "current.json").is_file():
+        if _current_pointer(root / "meta", name) is not None:
             continue
         roots.append(root / layer_name(spec) / name)
     return roots
@@ -325,23 +347,23 @@ def _views_inputs(config: Config, *, require_data: bool) -> dict:
         repr(
             (
                 str(config.data_root.resolve()),
-                config.duckdb_memory_limit,
-                config.duckdb_threads,
+                resources_for(config, "read"),
                 require_data,
             )
         ).encode()
     )
-    meta = config.data_root / "meta" / "revisions"
     datasets: dict[str, str] = {}
+    # A lake that reads only its catalog never reads a folder: none can change its views.
+    catalog_lake = catalog_only(config.meta_root)
     for name, spec in sorted(DATASETS.items()):
         digest = hashlib.sha256()
-        pointer = meta / name / "current.json"
-        if pointer.is_file():
-            digest.update(pointer.read_bytes())
+        pointer = _current_pointer(config.data_root / "meta", name)
+        if pointer is not None:
+            digest.update(json.dumps(pointer, sort_keys=True, default=str).encode())
             published = _catalog_table(config, name)
             if published is not None:
                 digest.update(repr((published.files, published.unique_keys)).encode())
-        else:
+        elif not catalog_lake:
             root = logical_root(config, spec)
             if root.is_dir():
                 for path in sorted(root.rglob("*.parquet")):
@@ -369,6 +391,14 @@ def ensure_duckdb_views(config: Config, *, require_data: bool = False, force: bo
     (see `_views_inputs`), unless *force*.
     """
     db_path = config.duckdb_path or (config.data_root / "duckdb" / "cnequity.duckdb")
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.lock import file_lock, lake_read
+
+    with lake_read(lake_root(config)), file_lock(db_path.with_suffix(".views.lock"), timeout=60):
+        return _build_duckdb_views(config, db_path, require_data=require_data, force=force)
+
+
+def _build_duckdb_views(config: Config, db_path: Path, *, require_data: bool, force: bool) -> Path:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     stamp = db_path.with_name(db_path.name + ".inputs")
     inputs = _views_inputs(config, require_data=require_data)
@@ -453,8 +483,10 @@ def _define_views(
     # `/`, which is what the SQL literals below and DuckDB's glob both want.
     root = config.data_root.resolve().as_posix()
 
-    con.execute(f"SET memory_limit='{config.duckdb_memory_limit}'")
-    con.execute(f"SET threads={config.duckdb_threads}")
+    resources_for(config, "read").apply(con)
+    # On a lake that reads only its catalog, a dataset the catalog does not
+    # hold is empty, whatever a folder under curated/ or derived/ still holds.
+    catalog_lake = catalog_only(config.meta_root)
 
     for name, spec in sorted(DATASETS.items()):
         if only is not None and name not in only:
@@ -484,7 +516,7 @@ def _define_views(
                 }
                 """
             )
-        elif _glob_has_files(glob_path) or require_data:
+        elif not catalog_lake and (_glob_has_files(glob_path) or require_data):
             source = (
                 f"read_parquet({_sql_literal(glob_path)}, "
                 f"hive_partitioning={str(hive).lower()}, union_by_name=true)"
@@ -560,7 +592,7 @@ def _define_views(
 
     _define_central_bank_rates(con)
 
-    # Adjusted bars per ADR-0004: only hfq factors are stored.
+    # Adjusted bars: only hfq factors are stored.
     #   hfq price = raw * factor
     #   qfq price = raw * factor / anchor   (anchor = latest factor on a bar date)
     # The static view is anchored to each symbol's latest bar in the lake.  A

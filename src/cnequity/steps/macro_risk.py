@@ -21,7 +21,6 @@ from cnequity.quality.macro_checks import macro_revision_findings
 from cnequity.run_scope import backfill_of
 from cnequity.steps.common import BACKFILL_START, list_trading_dates
 from cnequity.steps.http_common import run_incremental_fetched
-from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +39,10 @@ def _existing_market_breadth_dates(config: Config, days: list[date]) -> set[date
     """Only skip dates with a complete seven-metric breadth observation."""
     if not days:
         return set()
-    from cnequity.query.parquet_scan import collect_parquet_root
+    from cnequity.query.parquet_scan import collect_parquet_root, dataset_has_parquet
 
     root = config.curated_root / "market_breadth"
-    if not root.exists():
+    if not dataset_has_parquet(root):
         return set()
     try:
         frame = collect_parquet_root(
@@ -284,23 +283,18 @@ def step_macro_indicators(config: Config, trade_date: date, run_id: str, context
         revisions.extend(macro_revision_findings(config, df, day))
         return df
 
-    try:
-        result = run_incremental_fetched(
-            config,
-            trade_date,
-            run_id,
-            "macro_indicators",
-            _fetch,
-            # Adapter rows retain their own EastMoney/PBOC provenance.
-            source="eastmoney",
-            allow_empty=False,
-        )
-    finally:
-        if source_failures:
-            StateStore(config.meta_root).record_missing_units("macro_indicators", source_failures)
-    if not config.sources.get("pboc", True):
-        completed_units.discard("pboc:social_financing")
-    StateStore(config.meta_root).mark_staged_units("macro_indicators", run_id, completed_units)
+    # No unit ledger: every source is read again on the next run, so a failed
+    # one is simply asked again.
+    result = run_incremental_fetched(
+        config,
+        trade_date,
+        run_id,
+        "macro_indicators",
+        _fetch,
+        # Adapter rows retain their own EastMoney/PBOC provenance.
+        source="eastmoney",
+        allow_empty=False,
+    )
     if revisions:
         updates = result.setdefault("context_updates", {})
         updates["audit_findings"] = [*(updates.get("audit_findings") or []), *revisions]
@@ -533,10 +527,10 @@ def _announcement_coverage(config: Config, start: date, end: date) -> tuple[date
     *inside* it still is one, which is why the derive keeps refusing an empty
     result there rather than recording a clean-looking zero.
     """
+    from cnequity.quality.verify import covered_through
     from cnequity.query.universe import coverage_start_date
-    from cnequity.storage.state import StateStore
 
-    watermark = StateStore(config.meta_root).get_date("announcement_index")
+    watermark = covered_through(config, "announcement_index")
     if watermark is None:
         raise InputUnavailableError(
             "regulatory_events is derived from announcement_index, which has no "

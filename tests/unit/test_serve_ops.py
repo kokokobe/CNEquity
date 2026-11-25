@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from cnequity.config import load_config
+from cnequity.meta_layout import SCHEDULER_MARKERS
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.serve.app import create_app
 from cnequity.serve.ops.catalog import (
@@ -133,6 +134,86 @@ def test_command_templates_omit_the_local_config_path():
     cards = {card["id"]: card["command"] for card in describe(None, setup=True)}
     assert cards["daily.full"] == daily
     assert "--config" not in "".join(cards.values())
+
+
+def test_ops_status_defers_backup_choices_and_full_descriptions_reuse_them(config, monkeypatch):
+    calls = []
+
+    def stored(cfg):
+        calls.append(cfg)
+        return ["daily_bars"]
+
+    monkeypatch.setattr("cnequity.ops.backups.stored_datasets", stored)
+    client = _client(config)
+    status = client.get("/api/ops/status").json()
+    assert set(status) == {"mode", "occupancy", "csrf_token"}
+    assert status["mode"]["ops_enabled"]
+
+    compact = client.get("/api/ops/status?controls=true").json()
+    summary = next(card for card in compact["operations"] if card["id"] == "snapshot.create")
+    assert summary["choices_deferred"] and summary["available"]
+    assert all(param["choices"] is None for param in summary["params"])
+    assert calls == []
+
+    single = client.get("/api/ops/operations/snapshot.create").json()
+    assert next(param for param in single["params"] if param["name"] == "datasets")["choices"] == [
+        "daily_bars"
+    ]
+    assert len(calls) == 1
+    assert client.get("/api/ops/operations/unknown").status_code == 404
+
+    full = client.get("/api/ops").json()
+    assert next(card for card in full["operations"] if card["id"] == single["id"]) == single
+    assert len(calls) == 2
+
+
+def test_stale_drawer_lists_displayed_datasets_and_previews_the_selected_scope(config, monkeypatch):
+    import polars as pl
+    from tests.catalog_seed import publish_rows
+
+    from cnequity.orchestrator.run_lock import DAILY_INGESTION_LOCK, run_lock
+
+    config.best_effort_enabled = frozenset({"news_headlines"})
+    anchor = date(2026, 11, 6)
+    behind = date(2026, 11, 3)
+    monkeypatch.setattr("cnequity.serve.lake.current_anchor", lambda _cfg: anchor)
+    publish_rows(
+        config, "news_headlines", pl.DataFrame({"publish_date": [behind], "news_id": ["1"]})
+    )
+    publish_rows(
+        config, "valuation_metrics", pl.DataFrame({"trade_date": [behind], "symbol": ["600519.SH"]})
+    )
+    publish_rows(
+        config, "daily_bars", pl.DataFrame({"trade_date": [anchor], "symbol": ["600519.SH"]})
+    )
+
+    client = _client(config)
+    health = client.get("/api/health").json()
+    card = client.get("/api/ops/operations/daily.stale").json()
+    assert (
+        card["stale_datasets"]
+        == health["stale_datasets"]
+        == ["news_headlines", "valuation_metrics"]
+    )
+    choices = next(param["choices"] for param in card["params"] if param["name"] == "datasets")
+    assert set(card["stale_datasets"]) <= set(choices)
+
+    headers = _csrf(client)
+    for name in card["stale_datasets"]:
+        detail = client.get(f"/api/datasets/{name}").json()
+        command = next(command for command in detail["commands"] if command["op"] == "daily.stale")
+        assert command["params"] == {"datasets": [name]}
+        preview = _preview(client, headers, command["op"], command["params"])
+        assert preview["launch_token"]
+        assert f"--stale-only --datasets {name} " in preview["command"]
+
+    with run_lock(config.meta_root, DAILY_INGESTION_LOCK):
+        assert _preview(client, headers, "daily.stale", {"datasets": ["news_headlines"]})[
+            "launch_token"
+        ]
+        assert not _preview(client, headers, "daily.stale", {"datasets": ["valuation_metrics"]})[
+            "launch_token"
+        ]
 
 
 def test_click_walk_is_isolated_from_the_helper_above(config):
@@ -275,6 +356,8 @@ def test_normal_write_routes_are_exactly_the_whitelist(config):
         ("/api/ops/settings/preview", "POST"),
         ("/api/ops/settings/apply", "POST"),
         ("/api/ops/sources/{source}/check-key", "POST"),
+        ("/api/ops/sources/{source}/key", "PUT"),
+        ("/api/ops/sources/{source}/key", "DELETE"),
         ("/api/setup/config", "POST"),
     }
 
@@ -292,7 +375,7 @@ def test_a_stub_command_reports_success_partial_failure_and_findings(config, mon
     partial = _launch(client, headers, _preview(client, headers, "daily.full"))
     assert partial["state"] == "partial", partial
     assert partial["runs"]
-    assert partial["runs"][0]["status"] == "warning"
+    assert partial["runs"][0]["status"] == "degraded"
     stored = Manifest(config.manifest_path).get_run(partial["runs"][0]["run_id"])
     assert json.loads(stored["metadata_json"])["launch"]["id"] == partial["job_id"]
     listed = client.get("/api/runs?limit=10").json()
@@ -388,6 +471,26 @@ def test_a_dead_running_record_is_reported_lost(config):
     assert client.get(f"/api/ops/jobs/{job_id}", headers=_csrf(client)).json()["state"] == "lost"
 
 
+@pytest.mark.parametrize(
+    ("child_pid", "state"),
+    [("self", "starting"), (2**31 - 1, "lost"), (None, "lost")],
+)
+def test_a_slow_starting_job_is_lost_only_when_its_child_is_gone(config, child_pid, state):
+    """A loaded machine can keep the child from the slot well past any fixed grace."""
+    from cnequity.serve.ops.records import jobs_dir, public_record
+
+    job_id = "ef" * 16
+    record = {
+        "job_id": job_id,
+        "state": "starting",
+        "pid": None,
+        "child_pid": os.getpid() if child_pid == "self" else child_pid,
+        "created_at": "2020-01-01T00:00:00+00:00",
+    }
+    jobs_dir(config).mkdir(parents=True, exist_ok=True)
+    assert public_record(config, record)["state"] == state
+
+
 def test_a_job_finishing_during_status_read_is_not_reported_lost(config):
     from cnequity.serve.ops.records import atomic_write, jobs_dir, public_record
 
@@ -416,7 +519,7 @@ def test_launch_metadata_and_session_marker(config, monkeypatch):
     early = datetime.fromisoformat("2026-09-24T09:20:00+00:00")
     due = datetime.fromisoformat("2026-09-24T09:40:00+00:00")
     monday = datetime.fromisoformat("2026-09-28T00:30:00+00:00")
-    marker = config.meta_root / "state" / "scheduler" / "daily-2026-09-24.done"
+    marker = config.meta_root / SCHEDULER_MARKERS / "daily-2026-09-24.done"
     assert mark_due_daily_session(config, "daily.full", {}, now=early) is False
     assert not marker.exists()
     assert mark_due_daily_session(config, "daily.full", {"backfill": True}, now=due) is False
@@ -804,11 +907,12 @@ def test_missing_default_config_opens_setup_without_binding(tmp_path, monkeypatc
         )()
         return [v4, v6]
 
-    def fake_run(app, host, port, sockets):
+    def fake_run(app, host, port, sockets, *, log_level):
         captured["setup"] = app.state.setup
         captured["host"] = host
         captured["port"] = port
         captured["sockets"] = len(sockets)
+        captured["log_level"] = log_level
 
     monkeypatch.setattr(consume_cmds, "bind_loopback", fake_bind)
     monkeypatch.setattr(consume_cmds, "_run_server", fake_run)
@@ -817,6 +921,7 @@ def test_missing_default_config_opens_setup_without_binding(tmp_path, monkeypatc
     assert captured["setup"] is True
     assert captured["host"] == "127.0.0.1"
     assert captured["sockets"] == 2
+    assert captured["log_level"] == "info"
     assert "http://localhost:8791/" in result.output
     assert "http://127.0.0.1:8791/" not in result.output
     assert "首次配置" in result.output
@@ -994,12 +1099,22 @@ def test_source_status_counts_requests_keys_and_todays_failures(config, monkeypa
     manifest = Manifest(config.manifest_path)
     run_id = manifest.start_run("events:news_wire")
     manifest.start_batch(run_id, "b1", "task", "news_headlines")
-    manifest.finish_batch(run_id, "b1", "failed", error_message="proxy down")
+    manifest.finish_batch(
+        run_id,
+        "b1",
+        "failed",
+        error_message="proxy down",
+        source_routes={"eastmoney_push2": ["attempted"], "eastmoney_dc": ["fallback", "failed"]},
+    )
+    manifest.start_batch(run_id, "b2", "task", "news_headlines")
+    manifest.finish_batch(run_id, "b2", "failed")
     manifest.finish_run(run_id, "failed")
     monkeypatch.setattr(config, "tushare_token", None, raising=False)
     shown = source_status(config)
     assert shown["keys"]["tushare"] is False
-    assert shown["failures"]["eastmoney"] == {"batches": 1, "datasets": ["news_headlines"]}
+    assert shown["failures"]["eastmoney_dc"] == {"batches": 1, "datasets": ["news_headlines"]}
+    assert shown["failures"]["unknown"] == {"batches": 1, "datasets": ["news_headlines"]}
+    assert "eastmoney" not in shown["failures"]
     assert "push2" in shown["requests"]
 
 

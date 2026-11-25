@@ -56,6 +56,9 @@ os.environ["CNE_LANG"] = "en"
 _USER_CONFIG_HOME = tempfile.mkdtemp(prefix="cne-test-config-")
 os.environ["XDG_CONFIG_HOME"] = _USER_CONFIG_HOME
 os.environ["APPDATA"] = _USER_CONFIG_HOME
+# The dashboard and the reference fingerprint keep caches in the user's cache
+# directory; tests must never read or write the developer's.
+os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="cne-test-cache-")
 os.environ.pop("CNE_CONFIG", None)
 # Credentials in the developer's shell would outrank the config under test
 # (environment first, see `config.loader._credential`).
@@ -88,6 +91,10 @@ def pytest_sessionfinish(session, exitstatus):
     status. Wait for the terminal summary, then skip those handlers.
     """
     yield
+    # Only the controlling process: an xdist worker that exits here never
+    # reports back, and the controller counts it as crashed.
+    if hasattr(session.config, "workerinput"):
+        return
     if sys.platform == "win32" and os.environ.get("CI") == "true" and int(exitstatus or 0) == 0:
         sys.stdout.flush()
         sys.stderr.flush()
@@ -184,6 +191,22 @@ def _no_outbound_network(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _plenty_of_disk_space(monkeypatch):
+    """Tests see an ample disk, so [storage.free_space] never depends on the machine.
+
+    Below the default warn_gb (50 GB) retention would keep one day, and below
+    stop_gb every write would be refused, on a nearly full laptop or CI runner.
+    tests/unit/test_free_space.py sets the free space it tests.
+    """
+    from collections import namedtuple
+
+    from cnequity.storage import free_space
+
+    usage = namedtuple("usage", "total used free")(10**13, 0, 10**13)
+    monkeypatch.setattr(free_space, "_disk_usage", lambda _path: usage)
+
+
+@pytest.fixture(autouse=True)
 def _private_user_config_home(tmp_path_factory, monkeypatch):
     """A fresh per-user config directory for every test.
 
@@ -194,6 +217,7 @@ def _private_user_config_home(tmp_path_factory, monkeypatch):
     home = str(tmp_path_factory.mktemp("user-config"))
     monkeypatch.setenv("XDG_CONFIG_HOME", home)
     monkeypatch.setenv("APPDATA", home)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("user-cache")))
 
 
 @pytest.fixture(autouse=True)
@@ -216,6 +240,22 @@ def _no_leaked_heartbeat():
 
     yield
     stop_heartbeat()
+
+
+@pytest.fixture(autouse=True)
+def _close_cached_catalog_reads():
+    """Start every test without the catalogs an earlier test left open in the read caches.
+
+    ``catalog_read`` and ``revision_records`` keep a few lake catalogs open
+    (bounded, see ``equitylake_core.catalog_cache``); a test should not see
+    records cached from another test's lake.
+    """
+    yield
+    from cnequity.query import catalog_read
+    from cnequity.storage import revision_records
+
+    catalog_read.close_all()
+    revision_records.forget()
 
 
 @pytest.fixture

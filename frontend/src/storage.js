@@ -362,7 +362,7 @@ export async function renderStorage({ api, setPage, esc, dataTable }) {
       : tr("不自动删除", "No automatic deletion");
     setPage(`<section class="page-heading"><div class="heading-row"><h1>${tr("存储", "Storage")}</h1><span class="status-pill">${pill}</span></div></section>
       ${unfinished}
-      ${!summary.registered ? `<p class="panel-note err">${tr("尚未导入生命周期引用。删除历史版本前，先运行 <code>cne storage import</code>。", "Lifecycle references are not imported. Run <code>cne storage import</code> before deleting old versions.")}</p>` : ""}
+      ${summary.refreshing ? `<p class="panel-note muted" role="status">${tr("湖有变化，正在后台更新清单；下面是上一次的结果。", "The lake changed; the list is being rebuilt in the background. Showing the previous result.")}</p>` : ""}
       <div class="storage-metrics">${metric("deletable", tr("可删除", "Deletable"), deletable, size(bytesOf(deletable)))}${metric("current", tr("正在使用", "In use"), live, size(bytesOf(live)))}${metric("kept", tr("受保护", "Protected"), kept, size(bytesOf(kept)))}<div class="storage-metric is-static"><span class="metric-label">${tr("磁盘可用", "Disk free")}</span><span class="metric-value">${size(summary.disk_free_bytes)}</span><span class="metric-note">${tr("共", "of")} ${size(summary.disk_total_bytes)}</span></div></div>
       <p id="storage-message" class="panel-note" role="status" aria-live="polite"></p>
       <div id="storage-review" class="storage-review"></div>
@@ -371,6 +371,24 @@ export async function renderStorage({ api, setPage, esc, dataTable }) {
     document.querySelectorAll("[data-view]").forEach(el => { el.onclick = () => setView(el.dataset.view); });
     document.querySelectorAll("[data-resume]").forEach(el => { el.onclick = () => resumeDeletion(summary.unfinished[Number(el.dataset.resume)]); });
     renderList();
+    if (summary.refreshing) followRebuild();
+  }
+  // The server answered its last inventory while building a new one; pick
+  // the new one up without making the reader press refresh.
+  let following = false;
+  async function followRebuild() {
+    if (following) return;
+    following = true;
+    try {
+      for (let attempt = 0; attempt < 60 && alive(); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        if (!alive() || running || review || picked.size) return;
+        const next = await api("/api/storage");
+        if (!alive() || running || review || picked.size) return;
+        if (!next.refreshing) { summary = next; paint(); return; }
+      }
+    } catch { /* keep the shown inventory */ }
+    finally { following = false; }
   }
   setPage(`<section class="page-heading"><h1>${tr("存储", "Storage")}</h1><p class="meta-row" role="status">${tr("正在读取…", "Reading…")}</p></section>`, "storage");
   summary = await api("/api/storage");

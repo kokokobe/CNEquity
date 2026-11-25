@@ -175,7 +175,9 @@ def step_sector_bars(config: Config, trade_date: date, run_id: str, context: dic
 
 
 def _sector_bars_backfill_state_path(config: Config):
-    return config.meta_root / "state" / f"{_SECTOR_BARS_BACKFILL_STATE}.json"
+    from cnequity.meta_layout import sector_bars_backfill_path
+
+    return sector_bars_backfill_path(config.meta_root)
 
 
 def _read_sector_bars_checkpoint(config: Config) -> dict:
@@ -263,7 +265,9 @@ def clear_sector_bars_backfill_state(config: Config) -> None:
         path.unlink()
     # Drop hybrid-era split checkpoints so a fresh EM sweep starts clean.
     for track in ("tdx", "em"):
-        hybrid = config.meta_root / "state" / f"sector_bars_backfill_{track}.json"
+        from cnequity.meta_layout import sector_bars_backfill_path
+
+        hybrid = sector_bars_backfill_path(config.meta_root, track)
         if hybrid.exists():
             hybrid.unlink()
 
@@ -398,7 +402,8 @@ def _sweep_sector_bars(
 
 def _backfill_sector_bars(config: Config, trade_date: date, run_id: str) -> dict:
     """Historical board bars from 同花顺. Partial sweeps surface as an audit finding."""
-    if run_flags_of(config).sector_bars_force:
+    redo = backfill_of(config).redo
+    if run_flags_of(config).sector_bars_force or redo == "all":
         clear_sector_bars_backfill_state(config)
 
     # `--start/--end` narrow the sweep so filling a small hole does not re-fetch
@@ -410,7 +415,9 @@ def _backfill_sector_bars(config: Config, trade_date: date, run_id: str) -> dict
         run_id,
         start=start,
         end=end,
-        skip_sectors=_sector_bars_completed(config, (start, end), run_id=run_id),
+        skip_sectors=set()
+        if redo == "all"
+        else _sector_bars_completed(config, (start, end), run_id=run_id),
         mark_completed=True,
     )
 
@@ -507,7 +514,7 @@ def resource_sector_bars_ths_official(
     zero** — the same numbers through a licensed channel. The peer also carried
     698 rows the lake did not.
 
-    Still switching rather than routing (see docs/zh/reference/cli.md for explicit source repair),
+    Still switching rather than routing (see docs/zh/reference/cli-surface.md for explicit source repair),
     so ``dry_run`` defaults to true. The floor at 2022-01-04 leaves 37,304 rows
     (12.3%) on the scraper; those years hold a handful of boards, 2 in 2018 and
     39 in 2019, against 432 today.

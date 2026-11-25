@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Literal
 
+from cnequity.domain.holidays_cn import exchange_may_open
 from cnequity.domain.partitions import Granularity, partition_value
 
 # Re-export the storage contract from the registry module for callers that
@@ -58,8 +59,8 @@ DEFAULT_COMPATIBILITY = "additive"
 # Research-use classification, orthogonal to ``Layer`` (which is a storage
 # location). L0 is the reference spine everything joins on and L8 the risk
 # overlay; the ordering is roughly "how far from the price series". L9 holds
-# futures and options, which live beside the equity universe rather than in it
-# (ADR-0013), so their contracts, bars and derivations are managed as one family.
+# futures and options, which live beside the equity universe rather than in it,
+# so their contracts, bars and derivations are managed as one family.
 Tier = Literal["L0", "L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9"]
 
 TIERS: tuple[Tier, ...] = ("L0", "L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9")
@@ -95,6 +96,11 @@ TIER_LABELS: dict[Tier, str] = {
     "L8": N_("Risk and compliance"),
     "L9": N_("Derivatives"),
 }
+
+
+#: Where the lake's live history begins: the default backfill floor, and
+#: where a dense dataset's watermark looks for its first hole.
+BACKFILL_START = date(2016, 1, 1)
 
 
 @dataclass(frozen=True)
@@ -234,6 +240,7 @@ class DatasetSpec:
     # one, and wherever no config is at hand, the dataset stays snapshot-only,
     # so a lake without a token is never told to backfill what it cannot.
     keyed_backfill_source: str | None = None
+    keyed_backfill_floor: date | None = None
     # The rest of the recovery chain: sources that legitimately write rows to
     # this dataset without being any of the three roles above.
     #
@@ -451,6 +458,36 @@ class DatasetSpec:
     # missing one. For derived dense series, where a hole means the derive has
     # not caught up; not for fetched bars, whose history has real closures.
     coverage_end_contiguous: bool = False
+    # How the dataset's time is cut into the cells it owes, where that cannot
+    # be told from the fields above (``quality.planned_coverage.coverage_of``
+    # has the rule that reads them). ``week`` and ``quarter``: one value per
+    # period, dated to a day inside it. ``day``: a feed walked by trading day
+    # whose rows also fall on weekends. ``latest``: only the newest state is
+    # owed, because readers take the last one on or before their date and a
+    # day without a capture is not a hole.
+    cells: Literal["session", "day", "week", "quarter", "latest"] | None = None
+    # The column naming the entity a cell is owed for, for a dataset owed once
+    # per entity per period rather than once per period: a day that has some
+    # of its rows is then still owed the rest.
+    cells_by: str | None = None
+    # A SQL condition a row must meet to cover its cell, where the dataset
+    # keeps rows that do not (a zero-volume bar is not a print).
+    cells_count: str | None = None
+    # The datasets a derived dataset is computed from. A period is owed only
+    # once each of them has answered it, so a derivation is not asked for days
+    # its inputs do not reach (5m bars before their source horizon).
+    derived_from: tuple[str, ...] = ()
+    # Days after a cell's last day before an empty answer for it is final.
+    # One given sooner stands only until the next ask, so the cell is asked
+    # again on every run until then.
+    cells_settle_days: int = 0
+    # Sources that file 送股 and 转增 together as one ``bonus`` ratio. Where
+    # another source splits the same distribution, their combined row is
+    # dropped rather than stored beside the split.
+    combined_share_sources: tuple[str, ...] = ()
+    # Rows keep arriving through the day (a feed published as it happens), so
+    # a day that has not ended is owed even though it already holds rows.
+    cells_open_day: bool = False
 
     @property
     def pit(self) -> bool:
@@ -571,6 +608,23 @@ class DatasetSpec:
             return None
         calendar_days = round(self.history_horizon_days * 365 / trading_days_per_year)
         return date.fromordinal(max(1, today.toordinal() - calendar_days))
+
+    def history_bounds(self, today: date, config=None) -> tuple[date | None, date | None]:
+        """Intersect the dataset's source capability with this lake's history."""
+        start, end = self.earliest_available(today), self.source_retired_date
+        if (
+            self.keyed_backfill_floor is not None
+            and self.keyed_backfill_source
+            and keyed_source_ready(self.keyed_backfill_source, config)
+        ):
+            start = max(start or self.keyed_backfill_floor, self.keyed_backfill_floor)
+        begins = getattr(config, "history_from", {}).get(self.name)
+        ends = getattr(config, "history_until", {}).get(self.name)
+        if begins is not None:
+            start = max(start, begins) if start is not None else begins
+        if ends is not None:
+            end = min(end, ends) if end is not None else ends
+        return start, end
 
     def partition_for(self, d: date) -> str:
         """Directory value of the partition holding *d* for this dataset."""
@@ -771,6 +825,8 @@ _SPECS = [
     # Weekly share-pledge totals per stock (Tushare pledge_stat), from 2014-03-07.
     DatasetSpec(
         "pledge_stats",
+        # Tushare dates each week's statistics to its Friday.
+        cells="week",
         support="best_effort",
         unit_contract={
             "unrestricted_pledged_shares": "share",
@@ -889,6 +945,8 @@ _SPECS = [
     # Company earnings forecasts (Tushare forecast) by announcement date, from 2004.
     DatasetSpec(
         "earnings_forecasts",
+        # Announcements are also dated to Saturdays.
+        cells="day",
         support="best_effort",
         unit_contract={
             "change_min_pct": "percent",
@@ -909,6 +967,8 @@ _SPECS = [
     # (Tushare fina_mainbz_vip), per report period from 2004.
     DatasetSpec(
         "business_segments",
+        # Rows are dated to the report period's last day.
+        cells="quarter",
         support="best_effort",
         unit_contract={
             "revenue": "source_native",
@@ -1119,6 +1179,8 @@ _SPECS = [
     # Announced board members, supervisors and executives (Tushare stk_managers).
     DatasetSpec(
         "executives",
+        # Announcements are also dated to Saturdays.
+        cells="day",
         support="best_effort",
         primary_source="tushare",
         tier="L0",
@@ -1131,6 +1193,8 @@ _SPECS = [
     # Executive pay and shareholdings per report period (Tushare stk_rewards).
     DatasetSpec(
         "executive_compensation",
+        # ``period_end`` is whatever day a filing names, not a period to walk.
+        cells="latest",
         support="best_effort",
         unit_contract={"pay": "CNY", "shares_held": "share"},
         primary_source="tushare",
@@ -1226,6 +1290,11 @@ _SPECS = [
     # L1 bars
     DatasetSpec(
         "daily_bars",
+        cells_by="symbol",
+        cells_count="volume > 0 OR volume IS NULL",
+        # No stock bar has been seen arriving days late (2026-09..11), but the
+        # old ledger re-checked empty answers; three days spans a weekend.
+        cells_settle_days=3,
         adjustable=True,
         universe_filter=True,
         total_return=True,
@@ -1441,7 +1510,7 @@ _SPECS = [
         required=False,
         max_staleness_days=2,
     ),
-    # Futures and options (ADR-0013). Off unless `[futures] enabled`; see
+    # Futures and options. Off unless `[futures] enabled`; see
     # `is_dataset_enabled`. The contract tables are rebuilt from what the
     # exchanges' daily files showed plus their reference files, so they carry
     # no watermark of their own.
@@ -1450,7 +1519,7 @@ _SPECS = [
         enable_switch="futures",
         support="optional",
         value_rules=ValueRules(non_null=("exchange", "exchange_code", "product", "dates_basis")),
-        # Derivatives (ADR-0013): prices in each product's quote unit, counts on
+        # Derivatives: prices in each product's quote unit, counts on
         # one side of the trade whatever the exchange published, turnover in 元.
         unit_contract={"multiplier": "quote_unit_to_CNY", "tick_size": "source_native"},
         primary_source="futures_exchange",
@@ -1512,7 +1581,7 @@ _SPECS = [
         backfill_refetch="derivatives",
         partial_rows=True,
         primary_source="futures_exchange",
-        # DCE, from mid-2018: no turnover, no-trade sessions absent (ADR-0013).
+        # DCE, from mid-2018: no turnover, no-trade sessions absent.
         supplementary_sources=("sina",),
         tier="L9",
         partition_col="trade_date",
@@ -1613,7 +1682,8 @@ _SPECS = [
         backup_source="eastmoney",
         # baostock supplies actions for delisted names the live boards cannot
         # answer for; the THS dividend page is the explicit BJ repair route.
-        supplementary_sources=("tdx_protocol", "baostock", "ths"),
+        supplementary_sources=("baostock", "ths"),
+        combined_share_sources=("tdx_protocol",),
         # Issuer payment-date repair can publish CNINFO and exchange notice
         # evidence, but neither is an automatic failover for daily actions.
         repair_sources=("cninfo", "exchange"),
@@ -1626,6 +1696,8 @@ _SPECS = [
     DatasetSpec(
         "announcement_index",
         support="extended",
+        # CNINFO files notices all day: today's rows are only part of today.
+        cells_open_day=True,
         primary_source="cninfo",
         tier="L2",
         partition_col="announce_date",
@@ -1865,6 +1937,7 @@ _SPECS = [
         # Tushare moneyflow_dc republishes EastMoney's own measure for every
         # session since 2023-09-11; it only fills keys the lake does not have.
         keyed_backfill_source="tushare",
+        keyed_backfill_floor=date(2023, 9, 11),
         tier="L4",
         partition_col="trade_date",
         fetch_semantics="snapshot",
@@ -1880,6 +1953,8 @@ _SPECS = [
         },
         backfill_source_overrides=("exchange", "eastmoney"),
         backfill_parallel_dates=True,
+        # Margin trading opened on 2010-03-31; no source has a day before it.
+        history_floor_date=date(2010, 3, 31),
         # v2 records month partitions. Columns and the primary key are unchanged.
         schema_version=2,
         session_rows=True,
@@ -1899,6 +1974,8 @@ _SPECS = [
     # gap to the next quarter-end before flagging stale.
     DatasetSpec(
         "northbound_holdings",
+        # Daily until 2024-08-16; the exchanges have published quarter-end holdings since.
+        cells="quarter",
         support="best_effort",
         unit_contract={
             "holding_shares": "share",
@@ -1994,6 +2071,7 @@ _SPECS = [
     ),
     DatasetSpec(
         "index_constituents",
+        cells="latest",
         support="core",
         value_rules=ValueRules(
             zero_is_missing=("weight",), zero_is_missing_sources=("eastmoney", "cni")
@@ -2018,6 +2096,7 @@ _SPECS = [
     ),
     DatasetSpec(
         "industry_members",
+        cells="latest",
         # data_version v2: industry_code is the level-3 leaf and the level columns are filled.
         data_version="v2",
         support="extended",
@@ -2043,6 +2122,7 @@ _SPECS = [
     ),
     DatasetSpec(
         "market_breadth",
+        derived_from=("daily_bars", "trading_status"),
         coverage_end_contiguous=True,
         support="extended",
         primary_source="derived",
@@ -2057,6 +2137,7 @@ _SPECS = [
     # L7 sentiment / rotation
     DatasetSpec(
         "sentiment_scores",
+        derived_from=("daily_bars", "announcement_index", "hot_rank", "news_headlines"),
         support="best_effort",
         unit_contract={"sentiment_score": "normalized[-1,1]", "headline_count": "headline"},
         primary_source="derived",
@@ -2111,6 +2192,7 @@ _SPECS = [
         # Tushare moneyflow_ind_dc serves EastMoney's boards by date from
         # 2023-09-12, and the session itself while push2 is paused.
         keyed_backfill_source="tushare",
+        keyed_backfill_floor=date(2023, 9, 12),
         tier="L7",
         partition_col="trade_date",
         partition_granularity="month",
@@ -2267,6 +2349,8 @@ _SPECS = [
     DatasetSpec(
         "regulatory_events",
         support="extended",
+        # CNINFO files notices all day: today's rows are only part of today.
+        cells_open_day=True,
         primary_source="cninfo",
         tier="L8",
         partition_col="event_date",
@@ -2284,6 +2368,7 @@ _SPECS = [
     # for, so these carry the tier of the question they answer, not "derived".
     DatasetSpec(
         "adj_factors",
+        derived_from=("daily_bars", "corporate_actions", "instruments", "share_structure"),
         support="core",
         # v2 records month partitions. Columns and the primary key are unchanged.
         schema_version=2,
@@ -2315,6 +2400,7 @@ _SPECS = [
     # membership table that produces it rather than beside the bars.
     DatasetSpec(
         "industry_index",
+        derived_from=("daily_bars", "industry_members"),
         coverage_end_contiguous=True,
         support="extended",
         unit_contract={"ret": "fraction", "amount": "source_native"},
@@ -2332,6 +2418,7 @@ _SPECS = [
     # futures_bars, so it has no incremental watermark of its own.
     DatasetSpec(
         "futures_continuous",
+        derived_from=("futures_bars", "futures_contracts"),
         enable_switch="futures",
         support="optional",
         # Rolled from futures_bars and stored at raw contract prices (the
@@ -2357,6 +2444,7 @@ _SPECS = [
     # exchange, beside the exchanges' own delta/IV in option_bars.
     DatasetSpec(
         "option_greeks",
+        derived_from=("option_bars", "futures_bars", "option_contracts", "macro_indicators"),
         enable_switch="futures_options",
         support="optional",
         unit_contract={
@@ -2378,12 +2466,11 @@ _SPECS = [
         required=False,
     ),
     # 15m / 30m / 60m bars, stored only when a user runs `cne derive` for
-    # them (derive/minute_resample.py); nothing schedules them. Each
+    # them (derive/minute_resample.py); intraday keeps existing datasets current. Each
     # symbol-day comes from 1m where the lake has it and from 5m otherwise.
     # `row_grain` only: `intraday_frequency` would register a TDX fetch step
-    # and backfill path for a frequency this lake never fetches. No watermark:
-    # nothing advances them, so one would read as stale a session after every
-    # derive.
+    # and backfill path for a frequency this lake never fetches. Input digests
+    # track per-session freshness without a separate watermark.
     *(
         DatasetSpec(
             name,
@@ -2403,6 +2490,9 @@ _SPECS = [
             watermark=False,
             required=False,
             row_grain=frequency,
+            # Resampled from 5m; 1m only refines the days it reaches (95 sessions),
+            # so it does not bound which days are owed.
+            derived_from=("minute_bars_5m",),
         )
         for name, frequency in RESAMPLED_MINUTE_DATASETS.items()
     ),
@@ -2597,15 +2687,6 @@ def staleness_counts_trading_sessions(dataset: str) -> bool:
     return True
 
 
-def _is_exchange_session(day: date) -> bool:
-    from cnequity.domain.holidays_cn import CLOSED_DATES, EXTRA_TRADING_DATES
-
-    iso = day.isoformat()
-    if iso in EXTRA_TRADING_DATES:
-        return True
-    return day.weekday() < 5 and iso not in CLOSED_DATES
-
-
 def _trading_session_lag(mark: date, anchor: date) -> int:
     """Exchange sessions strictly after *mark* and through *anchor*."""
     if anchor <= mark:
@@ -2614,7 +2695,7 @@ def _trading_session_lag(mark: date, anchor: date) -> int:
     day = mark
     while day < anchor:
         day += timedelta(days=1)
-        if _is_exchange_session(day):
+        if exchange_may_open(day):
             lag += 1
     return lag
 

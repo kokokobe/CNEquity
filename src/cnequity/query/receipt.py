@@ -53,7 +53,7 @@ def _dependencies(dataset: str, options: Mapping[str, Any], config: Config) -> s
         dependencies.add("adj_factors")
     if options.get("adjust") == "total_return":
         dependencies.update({"corporate_actions", "instruments"})
-    if options.get("universe") or options.get("profile") or options.get("universe_profile"):
+    if options.get("universe") or options.get("profile"):
         dependencies.update({"instruments", "trading_status", "trading_calendar"})
     if (
         dataset in OTC_SCOPED_DATASETS
@@ -76,6 +76,21 @@ def _receipt_for_revision(
             "contract_fingerprint": current.contract_fingerprint,
             "content_digest": current.content_digest,
             "revision_receipt": current.revision_receipt,
+        }
+    from cnequity.storage.revisions import RevisionStore
+
+    store = RevisionStore(config.meta_root, config.curated_root, config.derived_root, create=False)
+    recorded = store.recorded_revision(dataset, revision_id)
+    if recorded is not None:
+        relative = f"revisions/{dataset}/{recorded.revision:08d}-{revision_id}.json"
+        return {
+            "revision": recorded.revision,
+            "revision_id": revision_id,
+            "revision_at": recorded.committed_at,
+            "schema_version": recorded.schema_version,
+            "contract_fingerprint": recorded.contract_fingerprint,
+            "content_digest": recorded.content_digest,
+            "revision_receipt": relative if (config.meta_root / relative).is_file() else None,
         }
     directory = config.meta_root / "revisions" / dataset
     if directory.is_symlink():
@@ -191,7 +206,6 @@ def load_with_receipt(
         "adjust",
         "universe",
         "profile",
-        "universe_profile",
         "symbols",
         "items",
         "strict_adj",

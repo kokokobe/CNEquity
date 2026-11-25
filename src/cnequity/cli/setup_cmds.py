@@ -411,7 +411,7 @@ def init(
 
     # After the layout-only exit: a command that finishes in a second has
     # nothing to leave behind but an empty file.
-    log_path = attach_log_file(cfg, "init", quiet=quiet)
+    log_path = attach_log_file(cfg, "init")
 
     # On a weekend or holiday "today" has no session: the Beijing board and the
     # exchange status pages answer nothing for it, which left a lake built on a
@@ -508,7 +508,9 @@ def init(
     result_path = save_init_result(
         log_path.parent if log_path is not None else cfg.data_root / "logs", result
     )
-    exit_code = _run_status_exit_code(str(result.get("status", "failed")))
+    exit_code = _run_status_exit_code(
+        str(result.get("status", "failed")), result.get("reason_code")
+    )
     if exit_code and result.get("lake_usable"):
         # Bars are published; what is owed resumes with the next `cne init`.
         exit_code = 0

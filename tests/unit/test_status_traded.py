@@ -6,6 +6,7 @@ from pathlib import Path
 import duckdb
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree
 
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
@@ -28,7 +29,8 @@ FETCHED = datetime(2026, 7, 3, 8, tzinfo=timezone.utc)
 
 
 def _commit(cfg, dataset):
-    return RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).commit(
+    return commit_tree(
+        RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root),
         dataset,
         run_id="seed",
         changed_files=sorted((cfg.curated_root / dataset).rglob("*.parquet")),
@@ -114,7 +116,12 @@ def lake(tmp_path):
 
 
 def _tree(root: Path):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # A reader of the lake catalog leaves SQLite's shared-memory files behind.
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_file() and not p.name.endswith(("-shm", "-wal"))
+    }
 
 
 def test_preview_is_read_only_and_names_only_missing_listed_prints(lake):
@@ -205,7 +212,8 @@ def test_cli_previews_and_rejects_a_reversed_window(lake, monkeypatch):
     assert result.exit_code != 0
 
 
-def test_apply_publishes_missing_month_keys_preserves_conflicts_and_old_revision(lake):
+def test_apply_publishes_missing_month_keys_preserves_conflicts_and_old_revision(lake, settle):
+    settle(lake)
     store = RevisionStore(lake.meta_root, lake.curated_root, lake.derived_root)
     before = store.current_pointer("trading_status")["revision"]
     report = repair_status_traded(lake, start=D1, end=D2, apply=True)
@@ -221,8 +229,7 @@ def test_apply_publishes_missing_month_keys_preserves_conflicts_and_old_revision
         rows.filter((pl.col("symbol") == "000001.SZ") & (pl.col("trade_date") == D1))["status"][0]
         == "suspended"
     )
-    old = store.current_root("trading_status", revision=before)
-    assert sum(pl.read_parquet(p).height for p in old.rglob("*.parquet")) == 2
+    assert load("trading_status", config=lake, revision=before).height == 2
     assert repair_status_traded(lake, start=D1, end=D2, apply=True)["rows"] == 0
 
 
@@ -256,14 +263,15 @@ def test_apply_works_without_any_prior_status_partition(lake):
     assert load("trading_status", config=cfg).height == 7
 
 
-def test_a_blocked_publication_never_moves_the_committed_pointer(lake, monkeypatch):
+def test_a_blocked_publication_never_moves_the_committed_pointer(lake, monkeypatch, settle):
+    settle(lake)
     store = RevisionStore(lake.meta_root, lake.curated_root, lake.derived_root)
     pointer = store.current_pointer("trading_status")
 
     def block(*args, **kwargs):
         raise RuntimeError("repair publication blocked")
 
-    monkeypatch.setattr("cnequity.storage.repairs.status_traded.check_repair_publication", block)
+    monkeypatch.setattr("cnequity.quality.publication.check_repair_publication", block)
     with pytest.raises(RuntimeError, match="blocked"):
         repair_status_traded(lake, start=D1, end=D2, apply=True)
     assert store.current_pointer("trading_status") == pointer

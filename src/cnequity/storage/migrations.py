@@ -6,7 +6,7 @@ deprecated) or a script only a repository checkout had, and nothing remembered
 which of them a lake had already been through: an operator had to read the
 changelog of every release in between and work it out.
 
-Now every such fix is a `Migration` in `MIGRATIONS`, and ``meta/state/lake.json``
+Now every such fix is a `Migration` in `MIGRATIONS`, and ``meta/lake.json``
 records two things:
 
 * ``created_with`` — the version that built the lake. A migration introduced in
@@ -24,7 +24,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
 
 from cnequity.i18n import N_
@@ -36,9 +35,11 @@ from cnequity.storage.lake_record import (  # noqa: F401 — re-exported
     LAKE_FILE,
     _parse,
     _write_lake,
+    affected,
     lake_path,
     package_version,
     read_lake,
+    record_migration,
     stamp_new_lake,
 )
 
@@ -53,6 +54,8 @@ class Migration:
     run: Callable[..., dict]
     #: Catalog message (`N_`) naming the source it reads, or "" when it reads only the lake.
     reads: str = ""
+    #: An optional migration is never owed: it runs only when named with ``--only``.
+    optional: bool = False
 
     def apply(self, config, *, apply: bool) -> dict:
         return self.run(config, apply=apply)
@@ -69,23 +72,78 @@ def _repair(module: str, name: str, **kwargs: Any) -> Callable[..., dict]:
     return run
 
 
-def _repartition(dataset: str) -> Callable[..., dict]:
-    def run(config, *, apply: bool) -> dict:
-        from cnequity.storage.repairs.repartition import RepartitionError, repartition_dataset
+def _lake_catalog(config, *, apply: bool) -> dict:
+    from cnequity.storage.catalog_migration import migrate_to_catalog
 
-        try:
-            result = repartition_dataset(config, dataset, dry_run=not apply)
-        except RepartitionError:
-            # No partitions yet: nothing laid out the old way to rewrite.
-            return {"dataset": dataset, "rows_changed": 0}
-        stale = result.changed or result.partitions_after != result.partitions_before
-        return {
-            "dataset": dataset,
-            "rows_changed": result.rows if stale else 0,
-            "files": f"{result.files_before} -> {result.files_after}",
-        }
+    return migrate_to_catalog(config, apply=apply)
 
-    return run
+
+def _revision_records(config, *, apply: bool) -> dict:
+    from cnequity.storage.revision_records import import_receipts
+
+    return import_receipts(config, apply=apply)
+
+
+def _attempts_ledger(config, *, apply: bool) -> dict:
+    from datetime import date
+
+    from cnequity.domain.datasets import DATASETS
+    from cnequity.quality.planned_coverage import (
+        entity_seeds,
+        record_cell_answers,
+        record_seeds,
+        seed_rechecks,
+        seeds,
+    )
+
+    found = seeds(config, date.today())
+    per_entity = entity_seeds(config, date.today())
+    entity_cells = sum(len(cells) for cells in per_entity.values())
+    report = {
+        "applied": apply,
+        "datasets": len({seed.dataset for seed in found} | set(per_entity)),
+        "cells": sum(len(seed.periods) for seed in found),
+        "entity_cells": {name: len(cells) for name, cells in sorted(per_entity.items())},
+        # Ledger rows it adds: what `cne migrate` counts as affected.
+        "rows_changed": sum(len(seed.periods) for seed in found) + entity_cells,
+        "by_reason": {
+            reason: sum(len(seed.periods) for seed in found if seed.reason == reason)
+            for reason in sorted({seed.reason for seed in found})
+        },
+    }
+    if apply and found:
+        report["snapshot"] = record_seeds(config, found)
+    if apply:
+        for name, cells in per_entity.items():
+            record_cell_answers(config, name, cells, run="seed:meta-state:answered")
+        # Where each tiered feed last swept deep and tail, so the first run
+        # after the switch does not sweep deep only because nothing is on record.
+        report["rechecks"] = seed_rechecks(config, sorted(DATASETS))
+    return report
+
+
+def _legacy_datasets(config, *, apply: bool) -> dict:
+    from cnequity.storage.legacy_datasets import adopt_legacy_datasets
+
+    return adopt_legacy_datasets(config, apply=apply)
+
+
+def _explicit_holds(config, *, apply: bool) -> dict:
+    from cnequity.storage.explicit_holds import release_reference_holds
+
+    return release_reference_holds(config, apply=apply)
+
+
+def _archive_held(config, *, apply: bool) -> dict:
+    from cnequity.storage.archive_held import archive_held_revisions
+
+    return archive_held_revisions(config, apply=apply)
+
+
+def _drop_generations(config, *, apply: bool) -> dict:
+    from cnequity.storage.drop_generations import drop_generations
+
+    return drop_generations(config, apply=apply)
 
 
 def _missing_values(dataset: str) -> Callable[..., dict]:
@@ -101,6 +159,38 @@ def _missing_values(dataset: str) -> Callable[..., dict]:
 #: by 0.17 or earlier; `status-outages` stays a manual repair, since only the
 #: operator knows the outage window it rebuilds.
 MIGRATIONS: tuple[Migration, ...] = (
+    # First: the migrations after it are repairs, and nothing writes to a lake
+    # that has not moved onto its catalog.
+    Migration(
+        "lake-catalog",
+        N_(
+            "Register every published dataset in the lake catalog, verify it row for row, "
+            "and switch the lake to publishing there (one-way)"
+        ),
+        "0.25.0",
+        _lake_catalog,
+    ),
+    # Second: the revision records the catalog then reads from.
+    Migration(
+        "revision-records",
+        N_(
+            "Record every published revision's receipt in the lake catalog, "
+            "which revision reads then come from"
+        ),
+        "0.25.0",
+        _revision_records,
+    ),
+    # Third: folders an earlier release read without a revision (the sample
+    # lake, the demo lake's instruments), so the repairs below see their rows.
+    Migration(
+        "legacy-datasets",
+        N_(
+            "Publish into the lake catalog the dataset folders an earlier release wrote "
+            "without a revision, then delete those folders"
+        ),
+        "0.25.0",
+        _legacy_datasets,
+    ),
     Migration(
         "orphan-symbols",
         N_("Drop factor and action rows for securities the lake holds no prices for"),
@@ -164,12 +254,6 @@ MIGRATIONS: tuple[Migration, ...] = (
         N_("the exchanges' official fund lists"),
     ),
     Migration(
-        "daily-bar-coverage",
-        N_("Settle Beijing whole-day and pre-listing daily-bar debts already proven"),
-        "0.18.0",
-        _repair("daily_bar_coverage", "repair_daily_bar_coverage"),
-    ),
-    Migration(
         "industry-levels",
         N_("Fill industry level columns on industry_members rows written before 0.20"),
         "0.20.0",
@@ -214,48 +298,6 @@ MIGRATIONS: tuple[Migration, ...] = (
         _repair("bar_listing_window", "repair_bar_listing_window"),
     ),
     Migration(
-        "daily-bars-month-partitions",
-        N_("Rewrite daily_bars history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("daily_bars"),
-    ),
-    Migration(
-        "adj-factors-month-partitions",
-        N_("Rewrite adj_factors history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("adj_factors"),
-    ),
-    Migration(
-        "margin-trading-month-partitions",
-        N_("Rewrite margin_trading history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("margin_trading"),
-    ),
-    Migration(
-        "valuation-metrics-month-partitions",
-        N_("Rewrite valuation_metrics history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("valuation_metrics"),
-    ),
-    Migration(
-        "limit-prices-month-partitions",
-        N_("Rewrite limit_prices history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("limit_prices"),
-    ),
-    Migration(
-        "fund-flow-tushare-month-partitions",
-        N_("Rewrite fund_flow_tushare history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("fund_flow_tushare"),
-    ),
-    Migration(
-        "chip-distribution-month-partitions",
-        N_("Rewrite chip_distribution history from one file per day into one file per month"),
-        "0.23.0",
-        _repartition("chip_distribution"),
-    ),
-    Migration(
         "vendor-zero-nulls",
         N_(
             "Turn vendor zero placeholders into nulls, and convertible bond prices on "
@@ -263,6 +305,55 @@ MIGRATIONS: tuple[Migration, ...] = (
         ),
         "0.23.0",
         _repair("missing_values", "repair_all_missing_values"),
+    ),
+    Migration(
+        "attempts-ledger",
+        N_(
+            "Record in the lake catalog what meta/state and the run manifest say was asked "
+            "of each source and found empty or incomplete, for the coverage planner"
+        ),
+        "0.25.0",
+        _attempts_ledger,
+    ),
+    # Before drop-generations, which keeps every held generation.
+    Migration(
+        "explicit-holds",
+        N_(
+            "Release the holds an earlier release derived from revision ids found in files "
+            "under meta/ and the registered notes; manual holds and cases stay"
+        ),
+        "0.25.0",
+        _explicit_holds,
+    ),
+    # Last: nothing above reads the directories it deletes, and it cannot be undone.
+    Migration(
+        "drop-generations",
+        N_(
+            "Delete the curated/ and derived/ directories and the generations, pointers and "
+            "receipts under meta/revisions that the lake catalog replaced; held revisions stay"
+        ),
+        "0.25.0",
+        _drop_generations,
+    ),
+    # After drop-generations, which keeps only the generations a hold protects.
+    Migration(
+        "archive-held-revisions",
+        N_(
+            "Move the revisions from before 0.25.0 that a hold keeps into the lake catalog, "
+            "then delete their old directories"
+        ),
+        "0.25.0",
+        _archive_held,
+    ),
+    # After every migration that reads meta/state (attempts-ledger seeds from it).
+    Migration(
+        "meta-layout",
+        N_(
+            "Move what is left in meta/state to each record's own directory under meta/, "
+            "and drop the coverage ledger and revision copies the lake catalog replaced"
+        ),
+        "0.25.0",
+        _repair("meta_layout", "repair_meta_layout"),
     ),
 )
 
@@ -276,40 +367,11 @@ def owed(config) -> list[Migration]:
         migration
         for migration in MIGRATIONS
         if migration.id not in done
+        and not migration.optional
         and (created is None or _parse(created) < _parse(migration.introduced_in))
     ]
 
 
-def affected(report: Any) -> int:
-    """How many rows (or settled keys) a repair report says it touches.
-
-    A report that separates what it read (``rows``) from what it rewrites
-    (``rows_changed``) is counted by the latter.
-    """
-    if isinstance(report, dict) and isinstance(report.get("rows_changed"), int):
-        return report["rows_changed"]
-    if isinstance(report, dict):
-        total = 0
-        for key, value in report.items():
-            if key in {"rows", "rows_dropped"} and isinstance(value, int):
-                total += value
-            elif key in {"resolved_sessions", "resolved_prelisting_keys"} and isinstance(
-                value, list
-            ):
-                total += len(value)
-            elif isinstance(value, dict):
-                total += affected(value)
-        return total
-    return 0
-
-
 def record(config, migration: Migration, report: dict) -> None:
     """Note in ``lake.json`` that *migration* ran here, applied or found nothing to do."""
-    lake = read_lake(config)
-    lake.setdefault("migrations", {})[migration.id] = {
-        "status": "applied" if affected(report) else "not_needed",
-        "affected": affected(report),
-        "at": datetime.now(timezone.utc).isoformat(),
-        "version": package_version(),
-    }
-    _write_lake(config, lake)
+    record_migration(config, migration.id, report)

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from cnequity.config import Config
+from cnequity.config.retention import revision_keep
 from cnequity.i18n import _, carry_language
 from cnequity.storage.lifecycle import LifecycleError, LifecycleStore
 from cnequity.storage.lifecycle.purge import unfinished
@@ -23,6 +24,7 @@ from cnequity.storage.lifecycle.staging import StagingRetirement
 Kind = Literal["revisions", "staging"]
 Phase = Literal["purge"]
 APPROVAL_SECONDS = 600
+_DISK_FORMAT = 1
 
 
 class MaintenanceGate:
@@ -65,7 +67,14 @@ class MaintenanceGate:
 
 
 class StorageMaintenance:
-    def __init__(self, config: Config, *, invalidate=lambda: None, csrf: str | None = None):
+    def __init__(
+        self,
+        config: Config,
+        *,
+        invalidate=lambda: None,
+        csrf: str | None = None,
+        persist: bool = False,
+    ):
         self.config = config
         self.store = LifecycleStore(config.meta_root)
         self.gate = MaintenanceGate()
@@ -75,6 +84,133 @@ class StorageMaintenance:
         self.busy = False
         self.invalidate = invalidate
         self.last_summary: dict | None = None
+        # (key, summary) of the last full inventory; see `summary`.
+        self._kept: tuple[tuple | None, dict] | None = None
+        self._rebuilding = False
+        self._rebuilt = threading.Condition(self.lock)
+        # The serving process keeps its last inventory in the user's cache, so
+        # the first view after a restart shows it at once, marked as updating.
+        self.persist = persist
+        if persist:
+            self._load_disk()
+
+    def _disk_path(self):
+        from cnequity.serve.lake import _disk_cache_path
+
+        path = _disk_cache_path(self.config)
+        return path.with_name(f"{path.stem}-storage.json")
+
+    def _load_disk(self) -> None:
+        import json
+
+        try:
+            stored = json.loads(self._disk_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(stored, dict) or stored.get("format") != _DISK_FORMAT:
+            return
+        summary = stored.get("summary")
+        if not isinstance(summary, dict):
+            return
+        # Never current: a restart may follow any change, so the first view
+        # answers it marked as updating and a fresh inventory replaces it.
+        with self.lock:
+            self._kept = (None, summary)
+            self.last_summary = copy.deepcopy(summary)
+
+    def _save_disk(self, summary: dict) -> None:
+        import json
+        import os
+
+        from cnequity.file_replace import replace_with_retry
+
+        path = self._disk_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(
+                json.dumps({"format": _DISK_FORMAT, "summary": summary}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            replace_with_retry(tmp, path, sync_dir=False)
+        except OSError:
+            pass
+
+    def _summary_key(self) -> tuple:
+        """What the inventory depends on: the lake, the revision tree and the lifecycle records."""
+        from cnequity.storage.lake_version import lake_version
+
+        def _mtime(path) -> int | None:
+            try:
+                return path.stat().st_mtime_ns
+            except OSError:
+                return None
+
+        meta = self.config.meta_root
+        return (
+            lake_version(self.config),
+            _mtime(meta / "revisions"),
+            _mtime(meta / "revisions" / "data"),
+            _mtime(meta / "lifecycle"),
+            revision_keep(self.config),
+        )
+
+    def _live(self, result: dict) -> dict:
+        """A kept inventory with the parts that move by the second read now."""
+        out = copy.deepcopy(result)
+        root = self.config.data_root
+        while not root.exists() and root != root.parent:
+            root = root.parent
+        usage = shutil.disk_usage(root)
+        with self.lock:
+            out["active_jobs"] = [
+                self._public(j)
+                for j in self.jobs.values()
+                if j["status"] in {"checking", "executing"}
+            ]
+        out["disk_free_bytes"] = usage.free
+        out["disk_total_bytes"] = usage.total
+        out["csrf_token"] = self.csrf
+        return out
+
+    def _rebuild_later(self, key: tuple) -> None:
+        with self.lock:
+            if self._rebuilding:
+                return
+            self._rebuilding = True
+
+        def run() -> None:
+            try:
+                if not self.gate.enter():
+                    return
+                try:
+                    result = self._summary()
+                finally:
+                    self.gate.leave()
+                self._keep(key, result)
+            except Exception:  # noqa: BLE001 - the next page view tries again in the foreground
+                import logging
+
+                logging.getLogger(__name__).exception("storage inventory rebuild failed")
+                with self.lock:
+                    self._kept = None
+            finally:
+                with self.lock:
+                    self._rebuilding = False
+                    self._rebuilt.notify_all()
+
+        threading.Thread(target=carry_language(run), name="storage-inventory", daemon=True).start()
+
+    def _keep(self, key: tuple, result: dict) -> None:
+        with self.lock:
+            self._kept = (key, result)
+            self.last_summary = copy.deepcopy(result)
+        if self.persist and key is not None:
+            self._save_disk(result)
+
+    def warm(self) -> None:
+        """Build the inventory in the background, so the first visit does not wait for it."""
+        self._rebuild_later(self._summary_key())
 
     def summary(self) -> dict:
         # A page reload during deletion must show progress without scanning a
@@ -94,23 +230,40 @@ class StorageMaintenance:
                     "inventory_paused": True,
                 }
         try:
-            result = self._summary()
+            # The inventory walks every retained generation and costs tens of
+            # seconds on a full lake. Keep it until what it reads moves; then
+            # answer the kept one, marked, while a fresh one is built.
+            key = self._summary_key()
             with self.lock:
-                self.last_summary = copy.deepcopy(result)
-            return result
+                # The first view after start finds the warm-up building: wait
+                # for it rather than walk the same lake a second time.
+                if self._kept is None:
+                    self._rebuilt.wait_for(lambda: not self._rebuilding, timeout=300)
+                kept = self._kept
+            if kept is not None and kept[0] == key:
+                return self._live(kept[1])
+            if kept is not None:
+                self._rebuild_later(key)
+                return self._live(kept[1]) | {"refreshing": True}
+            result = self._summary()
+            self._keep(key, result)
+            return self._live(result)
         finally:
             self.gate.leave()
 
     def _summary(self) -> dict:
         now = datetime.now(timezone.utc)
-        # The same count backfill and the daily run keep; 0 means they keep all.
-        configured = getattr(self.config, "revision_keep_generations", 5)
-        automatic = (
-            isinstance(configured, int) and not isinstance(configured, bool) and configured > 0
-        )
-        keep = configured if automatic else 5
-        report = self.store.inspect(keep=keep)
-        registry = self.store.registry()
+        keep = revision_keep(self.config)
+        automatic = keep > 0
+        events = [
+            {
+                "kind": "staging" if p.parent.name == "staging-purges" else "revisions",
+                "plan_id": p.stem,
+            }
+            for p in unfinished(self.store)
+        ]
+        # The page shows logical sizes; plans measure what a deletion frees.
+        report = self.store.inspect(keep=keep, measure=False)
         objects = []
         for obj in report["objects"]:
             # Unprotected history is deleted by the next backfill or daily run
@@ -132,32 +285,11 @@ class StorageMaintenance:
                 }
             )
         objects.extend(StagingRetirement(self.config).inspect())
-        events = [
-            {
-                "kind": "staging" if p.parent.name == "staging-purges" else "revisions",
-                "plan_id": p.stem,
-            }
-            for p in unfinished(self.store)
-        ]
-        root = self.config.data_root
-        while not root.exists() and root != root.parent:
-            root = root.parent
-        usage = shutil.disk_usage(root)
-        with self.lock:
-            active = [
-                self._public(j)
-                for j in self.jobs.values()
-                if j["status"] in {"checking", "executing"}
-            ]
         return {
             "mode": "web_confirmation_only",
-            "registered": registry is not None,
-            "csrf_token": self.csrf,
             "objects": objects,
             "unfinished": events,
-            "active_jobs": active,
-            "disk_free_bytes": usage.free,
-            "disk_total_bytes": usage.total,
+            "active_jobs": [],
             "keep": keep,
             "automatic_retention": automatic,
             "generated_at": now.isoformat(),
@@ -214,6 +346,7 @@ class StorageMaintenance:
                 with self.lock:
                     try:
                         if state["status"] == "executing":
+                            self._kept = None
                             self.invalidate()
                     finally:
                         self.gate.reopen()
@@ -280,7 +413,7 @@ class StorageMaintenance:
                     for oid in object_ids
                 ):
                     raise LifecycleError(_("Invalid version number."))
-                plan = self.store.plan(selected_ids=object_ids)
+                plan = self.store.plan(selected_ids=object_ids, keep=revision_keep(self.config))
             else:
                 raise LifecycleError(_("Choose the versions to delete."))
             if kind == "revisions":

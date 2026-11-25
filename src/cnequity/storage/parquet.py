@@ -30,7 +30,7 @@ from cnequity.domain.schemas import (
 )
 from cnequity.storage.atomic import write_json_atomic, write_parquet_atomic
 from cnequity.storage.changes import summarize_changes
-from cnequity.storage.revisions import sha256_file
+from cnequity.storage.revisions import refuse_lake_folder_write, sha256_file
 
 logger = logging.getLogger(__name__)
 
@@ -315,7 +315,10 @@ class StagingWriter:
 
 
 class CuratedWriter:
+    """Writes partitions below *curated_root*: a checkout's layer, never a lake's own folder."""
+
     def __init__(self, curated_root: Path):
+        refuse_lake_folder_write(curated_root)
         self.curated_root = curated_root
 
     def partition_path(self, dataset: str, partition_col: str, partition_value: str) -> Path:
@@ -401,6 +404,19 @@ def _with_bucket_ids(frame: pl.DataFrame, column: str, count: int) -> pl.DataFra
     return frame.join(mapping, on=column, how="left", nulls_equal=True, maintain_order="left")
 
 
+def key_ordered(frame: pl.DataFrame, dataset: str) -> pl.DataFrame:
+    """*frame* in primary-key order, rows of one key staying in the order they came.
+
+    A partition file is a data file of the lake as it is written, so the
+    order that lets a scan filtered on the leading key skip row groups is
+    given here, once, rather than by rewriting the file on publish.
+    """
+    keys = [key for key in PRIMARY_KEYS.get(dataset, []) if key in frame.columns]
+    if not keys or len(keys) != len(PRIMARY_KEYS.get(dataset, [])) or frame.height < 2:
+        return frame
+    return frame.sort(keys, maintain_order=True)
+
+
 def emit_partition(
     merged: pl.DataFrame,
     dataset: str,
@@ -418,6 +434,8 @@ def emit_partition(
     partition each row goes to its bucket unless that bucket exists and was
     not loaded, in which case it joins one new appended file instead.
     """
+    refuse_lake_folder_write(out_dir)
+    merged = key_ordered(merged, dataset)
     names = {path.name for path in affected}
     buckets = {parsed: path for path in existing if (parsed := parse_bucket(path.name)) is not None}
     counts = {count for _, count in buckets}
@@ -476,9 +494,13 @@ def merge_group_keys(dataset: str) -> list[str]:
     Usually the primary key: storage dedupe never compares rows of different
     keys, and PIT vintages share their business key. ``index_constituents``
     picks one source per index book, so a whole (index, date) book is one group.
+    ``corporate_actions`` drops a combined 送转 row that another source splits,
+    so a whole (symbol, ex-date) event is one group.
     """
     if dataset == "index_constituents":
         return ["index_symbol", "as_of_date"]
+    if dataset == "corporate_actions":
+        return ["symbol", "ex_date"]
     return list(PRIMARY_KEYS.get(dataset, []))
 
 
@@ -538,6 +560,7 @@ def write_partition_rows(
     same file names. *load* reads and normalizes one stored file, *dedupe*
     applies storage dedupe, *finish* runs after dedupe on what is written.
     """
+    refuse_lake_folder_write(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     existing = (
         sorted(read_dir.rglob("*.parquet")) if read_dir is not None and read_dir.exists() else []
@@ -721,28 +744,19 @@ def _partitionwise_eligible(dataset: str, partition_col: str | None) -> bool:
 def resolve_merge_base(base_root: Path | None, dataset: str) -> Path | None:
     """The directory to merge against for the published revision *base_root* names.
 
-    A revision only the lake catalog holds names a generation path that is
-    never created. Merging against nothing would publish the staged rows
-    alone and drop the rest of each partition, so such a base resolves to the
-    working tree, but only when the store verified the tree at exactly that
-    revision and nothing changed it since; otherwise the merge is refused.
+    A revision the lake catalog holds names a generation path that is never
+    created. Merging against nothing would publish the staged rows alone and
+    drop the rest of each partition, so such a base is refused: the merge must
+    read a checkout of the partitions it changes.
     """
     if base_root is None or Path(base_root).exists():
         return base_root
     from cnequity.query.parquet_scan import dataset_has_parquet
 
-    base = Path(base_root)
-    if not dataset_has_parquet(base, committed=False):
+    if not dataset_has_parquet(Path(base_root), committed=False):
         return base_root
-    from cnequity.storage.revisions import RevisionStore
-
-    meta = base.parents[3]  # <meta>/revisions/data/<dataset>/<revision id>
-    store = RevisionStore(meta, meta.parent / "curated", meta.parent / "derived", create=False)
-    if store._tree_matches(dataset, base.name):
-        return store._layer_root(dataset) / dataset
     raise RuntimeError(
-        f"{dataset}: the merge base is a catalog revision and the working tree is not "
-        "verified at it; call materialize_current before merging"
+        f"{dataset}: the merge base is a catalog revision; merge into a checkout of it instead"
     )
 
 
@@ -758,12 +772,16 @@ def compact_dataset(
     change_log: list[dict] | None = None,
     staging_files: list[Path] | None = None,
     partitionwise_min_bytes: int | None = -1,
-    out_root: Path | None = None,
+    *,
+    out_root: Path,
 ) -> int:
     """Merge staging batches into curated partitions, dedupe by PK.
 
     *curated_root* is the lake the staged rows are checked against; the merged
-    partitions are written below *out_root* (a run's checkout) when given.
+    partitions are written below *out_root*, a run's checkout
+    (``Checkout.layer_root``), which the run then publishes. *base_root* is
+    the checkout's own copy of what is published (``Checkout.root``), or
+    ``None`` when nothing is.
 
     Granularity decides how many dates share one partition directory; it comes
     from the dataset's registry entry unless overridden. See
@@ -777,13 +795,13 @@ def compact_dataset(
     if granularity is None:
         granularity = granularity_for_dataset(dataset)
     staging = StagingWriter(staging_root)
-    curated = CuratedWriter(out_root if out_root is not None else curated_root)
+    curated = CuratedWriter(out_root)
     # ``base_root`` is the immutable committed generation selected before the
     # write.  It is optional for backwards compatibility with direct callers;
     # finalize passes it so a retry after a crash cannot merge from a half-
     # rewritten mutable compatibility directory.
     base_root = resolve_merge_base(base_root, dataset)
-    read_root = Path(base_root) if base_root is not None else curated_root / dataset
+    read_root = Path(base_root) if base_root is not None else Path(out_root) / dataset
     files = staging.list_run_files(dataset, run_id) if staging_files is None else staging_files
     if not files:
         return 0

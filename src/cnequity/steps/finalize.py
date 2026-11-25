@@ -13,14 +13,13 @@ from cnequity.config import Config
 from cnequity.derive.adj_factors import INPUTS as ADJ_FACTOR_INPUTS
 from cnequity.derive.minute_resample import INPUTS as MINUTE_RESAMPLE_INPUTS
 from cnequity.derive.option_greeks import INPUTS as OPTION_GREEK_INPUTS
-from cnequity.domain.datasets import PARTITION_COLS, RESAMPLED_MINUTE_DATASETS, WATERMARK_SKIP
+from cnequity.domain.datasets import PARTITION_COLS, RESAMPLED_MINUTE_DATASETS
+from cnequity.orchestrator.outcomes import CoverageStatus, PublicationStatus, summarize_coverage
 from cnequity.orchestrator.registry import register_step
 from cnequity.progress import sweep_progress
 from cnequity.steps.compact_hooks import hooks_for
 from cnequity.storage import StagingWriter, compact_dataset
 from cnequity.storage.instruments import compact_instruments
-from cnequity.storage.observation import commit_observation
-from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -84,57 +83,6 @@ def _dataset_criticality(dataset: str) -> str:
     return "advisory"
 
 
-def _max_partition_date(config: Config, dataset: str, partition_col: str) -> date | None:
-    """Freshest date actually present, for the watermark.
-
-    Reads the column rather than trusting the directory name: under month/year
-    granularity a ``trade_date=2026`` directory says nothing about how far into
-    the year the data goes, and taking the period start as the watermark would
-    rewind it by up to a year and re-fetch everything since.
-    """
-    from cnequity.query.parquet_scan import list_partitions, partition_dir
-
-    root = config.curated_root / dataset
-    if not root.exists():
-        return None
-
-    parts = list_partitions(root, partition_col)
-    files = list(root.glob("*.parquet"))
-    if parts:
-        # Newest period only — earlier ones cannot hold a later date.
-        files.extend(
-            sorted(partition_dir(root, partition_col, parts[-1].value).glob("**/*.parquet"))
-        )
-    elif not files:
-        files = list(root.glob("**/*.parquet"))
-    if not files:
-        return None
-    combined = pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
-    if partition_col not in combined.columns:
-        return None
-    return combined[partition_col].max()
-
-
-def _watermarked_datasets() -> list[tuple[str, str]]:
-    return [
-        (dataset, pcol)
-        for dataset, pcol in PARTITION_COLS.items()
-        if pcol is not None and dataset not in WATERMARK_SKIP
-    ]
-
-
-def _layer_file_identity(root: Path) -> dict[str, tuple[int, str]]:
-    """Capture parquet bytes without following links for a derive COW diff."""
-    from cnequity.storage.revisions import RevisionStore, sha256_file
-
-    if not root.exists():
-        return {}
-    return {
-        path.relative_to(root).as_posix(): (path.stat().st_size, sha256_file(path))
-        for path in RevisionStore._walk_files(root)
-    }
-
-
 DERIVE_INPUTS = {
     "adj_factors": ADJ_FACTOR_INPUTS,
     "industry_index": ("daily_bars", "industry_members", "adj_factors", "trading_calendar"),
@@ -144,28 +92,36 @@ DERIVE_INPUTS = {
 }
 
 
-def _capture_derive_inputs(config: Config, dataset: str) -> dict:
+def _planner_owes(config: Config, dataset: str, trade_date: date | None = None) -> bool:
+    """Whether the planner sees a gap in *dataset*'s recent cells."""
+    from cnequity.domain.market_time import shanghai_today
+    from cnequity.quality.planned_coverage import gap_days, gap_keys
+
+    day = trade_date or shanghai_today()
+    return bool(gap_days(config, dataset, day) or gap_keys(config, dataset, day))
+
+
+def capture_derive_inputs(config: Config, dataset: str, *, trade_date: date | None = None) -> dict:
     """Record immutable input identities and the available coverage evidence."""
     from cnequity.storage.revisions import RevisionStore
 
     store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-    state = StateStore(config.meta_root)
     inputs = {}
     for name in DERIVE_INPUTS.get(dataset, ()):
-        store.ensure_current(name)
         pointer = store.current_pointer(name) or {}
-        gaps = state.get_payload(name)
-        metadata = {}
-        if pointer.get("receipt"):
-            metadata = json.loads((config.meta_root / pointer["receipt"]).read_text()).get(
-                "metadata", {}
-            )
+        latest = store.latest(name) if pointer.get("receipt") else None
+        metadata = {} if latest is None else latest.metadata
         inputs[name] = {
             key: pointer.get(key) for key in ("revision", "revision_id", "content_digest")
         }
+        owed = (
+            _planner_owes(config, name)
+            if trade_date is None
+            else _planner_owes(config, name, trade_date=trade_date)
+        )
         inputs[name]["coverage_status"] = (
             "partial"
-            if any(gaps.get(key) for key in ("missing_ranges", "missing_units", "outstanding_keys"))
+            if owed
             or metadata.get("coverage_status") == "partial"
             or metadata.get("coverage", {}).get("status") == "partial"
             else "unknown"
@@ -173,87 +129,110 @@ def _capture_derive_inputs(config: Config, dataset: str) -> dict:
     return inputs
 
 
-def _publish_derived_revision(
+def publish_derived_revision(
     config: Config,
     dataset: str,
     run_id: str,
     trade_date: date,
-    before: dict[str, tuple[int, str]],
+    output,
     *,
     input_revisions: dict | None = None,
     coverage_status: str = "unknown",
     factor_findings: list[dict] | None = None,
 ) -> dict | None:
-    """Publish one immutable COW generation for a derived dataset."""
+    """Publish what a derivation wrote into *output* as one gated revision.
+
+    *output* is the ``DerivedOutput`` the derivation wrote: a checkout of
+    the partitions it changed.
+    """
     from cnequity.domain.contracts import contract_fingerprint, dataset_contract
+    from cnequity.quality.publication import evaluate_publication
+    from cnequity.storage.lake_write import DatasetPublish, InputChanged
     from cnequity.storage.revisions import RevisionStore
 
-    root = config.derived_root / dataset
-    after = _layer_file_identity(root)
-    changed = [
-        root / relative for relative, identity in after.items() if before.get(relative) != identity
-    ]
-    if not changed:
+    if not output.changed():
         return None
-    from cnequity.file_lock import lake_mutation_lock
-    from cnequity.quality.publication import evaluate_publication
-
+    changed = output.changed_files()
     revisions = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-    with lake_mutation_lock(config.meta_root, blocking=True):
-        for name, identity in (input_revisions or {}).items():
-            current = revisions.current_pointer(name) or {}
-            if any(
-                current.get(key) != identity.get(key)
-                for key in ("revision", "revision_id", "content_digest")
-            ):
-                from cnequity.orchestrator.outcomes import InputUnavailableError
+    lake_write = output.lake_write
 
-                revisions.quarantine_candidate(
-                    dataset, run_id=run_id, reason="input_revision_changed"
-                )
-                raise InputUnavailableError(
-                    f"{dataset}: input {name} changed during calculation; re-run derive"
-                )
-        if any(row.get("coverage_status") == "partial" for row in (input_revisions or {}).values()):
-            coverage_status = "partial"
-        publication = evaluate_publication(
-            config, f"{run_id}-{dataset}", trade_date, {dataset: root}, {dataset: changed}
+    def reject() -> None:
+        # Published data is untouched; the candidate is kept aside.
+        lake_write.discard(dataset)
+
+    def input_changed(name: str):
+        from cnequity.orchestrator.outcomes import InputChangedError
+
+        reject()
+        return InputChangedError(
+            f"{dataset}: input {name} changed during calculation; re-run derive"
         )
-        if publication["blocked"]:
-            revisions.quarantine_candidate(dataset, run_id=run_id, reason="publication_gate")
-            raise RuntimeError(
-                f"publication gate blocked {dataset}: {publication.get('report_path')}"
-            )
-        factor_metadata = {}
-        if dataset == "adj_factors" and factor_findings:
-            previous = revisions.latest(dataset)
-            proofs = dict(previous.metadata.get("factor_event_proofs", {})) if previous else {}
-            for item in factor_findings:
-                if item.get("check") == "stock_event_factor" and "correction" in item:
-                    proofs[f"{item['symbol']}|{item['trade_date']}"] = item
-            factor_metadata["factor_event_proofs"] = proofs
-        contract = dataset_contract(dataset)
-        revision = revisions.commit(
-            dataset,
-            run_id=run_id,
-            changed_files=changed,
-            schema_version=int(contract["schema_version"]),
-            contract_fingerprint=contract_fingerprint(contract),
-            metadata={
-                "trade_date": trade_date.isoformat(),
-                "layer": "derived",
-                "input_revisions": input_revisions or {},
-                "coverage_status": coverage_status,
-                "publication_audit": {
-                    key: publication.get(key) for key in ("mode", "blocked", "report_path")
-                },
-                "changed_files_count": len(changed),
-                **factor_metadata,
-            },
-            _locked=True,
+
+    # The write holds the lake lock only while it commits, and checks the
+    # inputs again there.
+    for name, identity in (input_revisions or {}).items():
+        current = revisions.current_pointer(name) or {}
+        if any(
+            current.get(key) != identity.get(key)
+            for key in ("revision", "revision_id", "content_digest")
+        ):
+            raise input_changed(name)
+        lake_write.expect(name, identity.get("revision_id"))
+    if (
+        summarize_coverage(
+            row.get("coverage_status", CoverageStatus.NOT_APPLICABLE)
+            for row in (input_revisions or {}).values()
         )
+        == CoverageStatus.PARTIAL
+    ):
+        coverage_status = CoverageStatus.PARTIAL.value
+    publication = evaluate_publication(
+        config,
+        f"{run_id}-{dataset}",
+        trade_date,
+        {dataset: output.root},
+        {dataset: changed},
+        lake_write=lake_write,
+    )
+    if publication["blocked"]:
+        reject()
+        raise RuntimeError(f"publication gate blocked {dataset}: {publication.get('report_path')}")
+    factor_metadata = {}
+    if dataset == "adj_factors" and factor_findings:
+        previous = revisions.latest(dataset)
+        proofs = dict(previous.metadata.get("factor_event_proofs", {})) if previous else {}
+        for item in factor_findings:
+            if item.get("check") == "stock_event_factor" and "correction" in item:
+                proofs[f"{item['symbol']}|{item['trade_date']}"] = item
+        factor_metadata["factor_event_proofs"] = proofs
+    contract = dataset_contract(dataset)
+    schema_version = int(contract["schema_version"])
+    fingerprint = contract_fingerprint(contract)
+    metadata = {
+        "trade_date": trade_date.isoformat(),
+        "layer": "derived",
+        "input_revisions": input_revisions or {},
+        "coverage_status": coverage_status,
+        "publication_audit": {
+            key: publication.get(key) for key in ("mode", "blocked", "report_path")
+        },
+        "changed_files_count": len(changed),
+        **factor_metadata,
+    }
+    try:
+        revision = lake_write.publish(
+            {dataset: DatasetPublish(schema_version, fingerprint, metadata)},
+            message=f"{dataset} revision from {run_id}",
+        ).get(dataset)
+    except InputChanged as exc:
+        raise input_changed(exc.dataset) from exc
     if revision is None:
         return None
+    publication_status = (
+        PublicationStatus.PARTIAL
+        if coverage_status == CoverageStatus.PARTIAL
+        else PublicationStatus.PUBLISHED
+    )
     _record_dataset_result(
         config,
         run_id,
@@ -263,7 +242,7 @@ def _publish_derived_revision(
         criticality=_dataset_criticality(dataset),
         revision_id=revision.revision_id,
         coverage_status=coverage_status,
-        publication_status="partial" if coverage_status == "partial" else "published",
+        publication_status=publication_status.value,
     )
     return {
         "revision": revision.revision,
@@ -271,306 +250,118 @@ def _publish_derived_revision(
         "content_digest": revision.content_digest,
         "changed_partitions": list(revision.changed_partitions),
         "coverage_status": coverage_status,
-        "publication_status": "partial" if coverage_status == "partial" else "published",
+        "publication_status": publication_status.value,
     }
 
 
-def _watermark_date_for(config: Config, dataset: str, partition_col: str) -> date | None:
-    """Freshest date that is safe to claim as covered.
-
-    For ``valuation_metrics`` a sparse tip (partial baostock refill at 20% of
-    bars) must not advance the watermark — walk back to the last dense day.
-    For session-dense datasets, also stop before the first interior trading-day
-    hole so the next incremental window retries the missing session instead of
-    starting after the raw maximum.
-    """
-    if dataset == "valuation_metrics":
-        from cnequity.quality.cross_checks import last_dense_valuation_date
-
-        dense = last_dense_valuation_date(config)
-        if dense is not None:
-            return dense
-        # Once daily bars exist, an undense valuation tip is not a safe
-        # watermark. Falling back to its raw maximum would let a partial
-        # snapshot make the next incremental run start after an unobserved
-        # valuation day. A bars-less first run has no independent universe to
-        # reconcile against, so it may still establish an initial watermark.
-        from cnequity.query.parquet_scan import dataset_has_parquet
-
-        if dataset_has_parquet(config.curated_root / "daily_bars"):
-            return None
-        # No dense day yet — fall through to raw max so a brand-new lake can
-        # still establish a watermark from its first complete EM snapshot.
-    from cnequity.domain.datasets import DATASETS
-    from cnequity.quality.verify import last_contiguous_dense_date
-
-    spec = DATASETS.get(dataset)
-    if spec is not None and spec.coverage_mode == "session_dense":
-        if dataset in ("index_bars", "daily_bars"):
-            # THS supplies legacy index history before the reliable TDX daily
-            # source begins. The old history contains source/calendar holes
-            # (for example 1991 Saturdays), which must remain audit findings
-            # but must not pin the live incremental watermark in 2000. Delisted
-            # recovery likewise lands lone 1990s stock histories (000508.SZ
-            # pinned daily_bars at 1993-09-16).
-            from cnequity.steps.common import BACKFILL_START
-
-            return last_contiguous_dense_date(config, spec, start=BACKFILL_START)
-        return last_contiguous_dense_date(config, spec)
-    return _max_partition_date(config, dataset, partition_col)
-
-
-def _update_watermarks(
-    config: Config,
-    datasets: frozenset[str] | None,
-    trade_date: date,
-    *,
-    reconcile_no_print: bool = True,
-) -> None:
-    """Advance each compacted dataset's watermark to the freshest date it holds.
-
-    The watermark answers "through what date do we have data", so it is read
-    back from the lake rather than assumed from the run date. Snapshot datasets
-    used to be stamped with ``trade_date`` unconditionally, which made the
-    watermark lie whenever a snapshot produced nothing: a partial baostock
-    valuation backfill writing rows for an *earlier* day still pushed the
-    watermark to today, so lake_health called valuation_metrics fresh on a day
-    it had zero rows, and the missed days never showed up as coverage gaps.
-    Snapshot fetching only ever requests trade_date, so a truthful (possibly
-    older) watermark cannot trigger a re-fetch storm — it just surfaces the hole.
-
-    ``reconcile_no_print=False`` skips replaying the fund no-print proofs. They
-    depend only on published daily_bars / instruments and the proof files, so
-    a compact that republished neither has nothing new to check; the replay
-    verifies every archived payload and costs ~3.4 s on a full lake.
-    """
-    state = StateStore(config.meta_root)
-    from cnequity.domain.datasets import fetch_semantics
-
-    for dataset, pcol in _watermarked_datasets():
-        if datasets is not None and dataset not in datasets:
-            continue
-        if dataset == "daily_bars":
-            if reconcile_no_print:
-                from cnequity.storage.fund_no_print import reconcile_no_print_coverage
-
-                reconcile_no_print_coverage(config)
-            from cnequity.storage.coverage import (
-                resolved_bj_session_dates,
-                resolved_prelisting_keys,
-            )
-
-            state.clear_missing_dates(
-                dataset, resolved_bj_session_dates(config, state.get_payload(dataset))
-            )
-            state.clear_outstanding_keys(
-                dataset, resolved_prelisting_keys(config, state.get_outstanding_keys(dataset))
-            )
-        max_dt = _watermark_date_for(config, dataset, pcol)
-        if max_dt is not None:
-            state.update_max_date(dataset, max_dt)
-        if fetch_semantics(dataset) == "by_date":
-            observed = _max_partition_date(config, dataset, pcol)
-            with state.transaction(dataset) as payload:
-                missing = {
-                    date.fromisoformat(row["start"]) for row in payload.get("missing_ranges", [])
-                }
-                missing.update(
-                    date.fromisoformat(row["trade_date"])
-                    for row in payload.get("outstanding_keys", [])
-                )
-                if observed is not None:
-                    payload["observed_max"] = observed.isoformat()
-                complete = max_dt
-                if complete is not None and missing:
-                    complete = min(complete, min(missing) - timedelta(days=1))
-                if complete is not None:
-                    payload["complete_through"] = complete.isoformat()
-                else:
-                    payload.pop("complete_through", None)
-                payload["coverage_status"] = (
-                    "incomplete"
-                    if missing
-                    or payload.get("missing_units")
-                    or (observed is not None and (complete is None or observed > complete))
-                    else "complete"
-                )
-
-
-def _reconcile_watermarks(config: Config) -> list[dict]:
-    """Pull back any watermark that claims data the lake does not have.
-
-    Advancing only covers datasets that compacted this run, so a dataset whose
-    source went dark — writing nothing, therefore never compacting — would keep
-    a stale-but-fresh-looking watermark forever, which is exactly the case that
-    hides an outage. This runs over every watermarked dataset and only ever
-    corrects downward, so it cannot mask a real advance.
-    """
-    state = StateStore(config.meta_root)
-    from cnequity.query.parquet_scan import dataset_has_parquet
-
-    findings: list[dict] = []
-    for dataset, pcol in _watermarked_datasets():
-        current = state.get_date(dataset)
-        if current is None:
-            continue
-        max_dt = _watermark_date_for(config, dataset, pcol)
-        if (
-            max_dt is None
-            and dataset == "valuation_metrics"
-            and dataset_has_parquet(config.curated_root / "daily_bars")
-        ):
-            # A pre-existing watermark can itself have been written by the old
-            # raw-max fallback. Once daily bars are available and no valuation
-            # day clears the coverage gate, remove that unsafe claim so the
-            # next run cannot skip the missing snapshot window.
-            state.clear_date(dataset)
-            findings.append(
-                {
-                    "dataset": dataset,
-                    "severity": "warning",
-                    "check": "valuation_watermark_coverage_gate",
-                    "message": (
-                        f"valuation watermark {current.isoformat()} was cleared: no day "
-                        "reaches the 70% coverage gate against daily_bars"
-                    ),
-                    "claimed": current.isoformat(),
-                    "actual": None,
-                }
-            )
-            logger.warning(
-                "%s: watermark %s cleared because no dense valuation day exists",
-                dataset,
-                current.isoformat(),
-            )
-            continue
-        if max_dt is None or current <= max_dt:
-            continue
-        claimed = current
-        state.set_date(dataset, max_dt)
-        check = (
-            "valuation_watermark_coverage_gate"
-            if dataset == "valuation_metrics"
-            else "watermark_ahead_of_data"
-        )
-        findings.append(
-            {
-                "dataset": dataset,
-                "severity": "warning",
-                "check": check,
-                "message": (
-                    f"watermark claimed {claimed.isoformat()} but the freshest "
-                    f"complete {pcol} in curated is {max_dt.isoformat()}; corrected"
-                    + (
-                        " (coverage below 70% of daily_bars on newer tip days)"
-                        if dataset == "valuation_metrics"
-                        else ". The source produced nothing for the days in between"
-                    )
-                ),
-                "claimed": claimed.isoformat(),
-                "actual": max_dt.isoformat(),
-            }
-        )
-        logger.warning(
-            "%s: watermark %s ahead of complete data %s; corrected",
-            dataset,
-            claimed.isoformat(),
-            max_dt.isoformat(),
-        )
-    return findings
-
-
 def _settle_published_datasets(
-    config: Config,
-    datasets: set[str],
-    *,
-    run_id: str,
-    trade_date: date,
-    fully_selected: set[str],
-    resolved_keys: dict[str, set[tuple[str, str]]],
-    reconcile_no_print: bool = True,
+    config: Config, datasets: set[str], *, run_id: str, fully_selected: set[str]
 ) -> None:
-    """Advance the coverage ledgers and watermarks of datasets compact published.
+    """Settle what the datasets compact published leave behind outside the lake.
 
     Runs once per compact after every revision commit, and — when a later
-    commit fails — for the datasets committed before it, so a dataset whose
-    generation is already current never keeps reporting its published days
-    as missing.
+    commit fails — for the datasets committed before it.
     """
-    for published_dataset in datasets:
-        published_state = StateStore(config.meta_root)
-        if published_dataset in fully_selected:
-            published_state.commit_staged_request_days(published_dataset, run_id)
-            published_state.commit_staged_units(published_dataset, run_id)
-            commit_observation(config, published_dataset, run_id)
-            if published_dataset == "sector_bars":
-                from cnequity.steps.rotation import commit_sector_bars_staged
+    # Coverage is the planner's, read off the published rows and the ledger:
+    # a quarantined day has no published row, so it is simply a gap.
+    if "sector_bars" in datasets and "sector_bars" in fully_selected:
+        from cnequity.steps.rotation import commit_sector_bars_staged
 
-                commit_sector_bars_staged(config, run_id)
-        if resolved_keys.get(published_dataset):
-            published_state.clear_outstanding_keys(
-                published_dataset, resolved_keys[published_dataset]
+        commit_sector_bars_staged(config, run_id)
+
+
+def _record_resume_units(
+    config: Config, run_id: str, findings: list[dict], datasets: set[str]
+) -> list[dict]:
+    """Record complete resume units when compact had no changed files to publish."""
+    if not datasets:
+        return []
+    from cnequity.domain.findings import finding
+    from cnequity.storage import resume_units
+
+    try:
+        resume_units.record(config, run_id, findings, datasets)
+    except Exception as exc:  # a lost checkpoint only re-asks the units
+        logger.warning("backfill units not recorded for %s: %s", run_id, exc)
+        return [
+            finding(
+                dataset="",
+                check="resume_units_record",
+                severity="warning",
+                message=f"the backfill's published units were not recorded: {exc}",
             )
-        # Committing staged request days marks them covered; a partially
-        # accepted batch must leave its rejected dates in the missing ledger.
-        writer = StagingWriter(config.staging_root)
-        for report in writer.quality_receipts(published_dataset, run_id):
-            if report.get("rows_rejected"):
-                published_state.record_missing_dates(
-                    published_dataset,
-                    [date.fromisoformat(day) for day in report.get("rejected_dates", [])],
-                    reason="quarantined_rows",
-                )
-    if datasets:
-        _update_watermarks(
-            config,
-            frozenset(datasets),
-            trade_date,
-            reconcile_no_print=reconcile_no_print,
-        )
+        ]
+    return []
+
+
+def _record_answers(config: Config, run_id: str, answers: list[dict]) -> list[dict]:
+    """Record this run's answers in the coverage ledger; never fails a compact.
+
+    *answers* are the findings in which this run's fetch steps reported what
+    they asked about and how it was answered. Refreshes of datasets refreshed
+    as a whole come from the run records and are recorded beside them.
+    """
+    from cnequity.domain.findings import finding
+    from cnequity.quality.planned_coverage import record_run_answers
+
+    try:
+        record_run_answers(config, run_id, answers)
+    except Exception as exc:  # a lost answer is only asked again
+        logger.warning("coverage ledger not updated for %s: %s", run_id, exc)
+        return [
+            finding(
+                dataset="",
+                check="attempts_ledger_sync",
+                severity="warning",
+                message=f"the coverage ledger was not brought up to date: {exc}",
+            )
+        ]
+    return []
 
 
 @register_step("compact", group="finalize", parallelizable=False)
 def step_compact(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    from cnequity.orchestrator.run_lock import run_lock
+    from cnequity.orchestrator.run_lock import reentrant_run_lock
+    from cnequity.storage.catalog_bridge import lake_root
+    from cnequity.storage.lake_write import planned_on
+    from equitylake_core.lock import lake_read
 
-    # Compact does read-merge-write on shared curated partitions; overlapping
-    # runs (cron group + manual run) must serialize here or lose rows.
-    with run_lock(config.meta_root, "compact", blocking=True):
-        return _compact_locked(config, trade_date, run_id, context)
+    # The run owns its staging. Another run may prepare its own candidate
+    # concurrently; publish rechecks the bases and inputs under the write lock.
+    with (
+        lake_read(lake_root(config)),
+        reentrant_run_lock(config.meta_root, run_id),
+        planned_on(config) as plan,
+    ):
+        return _compact_run(config, trade_date, run_id, context, plan)
 
 
-def _compact_locked(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    lake_write = _open_lake_write(config, run_id)
-    if lake_write is None:
-        return _compact_datasets(config, trade_date, run_id, context, None)
+def _compact_run(config: Config, trade_date: date, run_id: str, context: dict, plan) -> dict:
+    from cnequity.storage.catalog_migration import require_catalog_lake
+    from cnequity.storage.lake_write import LakeWrite
+
+    require_catalog_lake(config)
+    lake_write = LakeWrite(config, run_id)
     try:
+        if plan is not None:
+            # The publication audit may read any declared dataset. With the
+            # gate off, the daily-bar pre-merge contract has explicit inputs.
+            from cnequity.domain.datasets import DATASETS
+
+            if config.publication_gate != "off":
+                inputs = DATASETS
+            elif lake_write.config.staging_root.joinpath("daily_bars", f"run_id={run_id}").is_dir():
+                inputs = ("corporate_actions", "instruments", "trading_status")
+            else:
+                inputs = ()
+            for name in inputs:
+                lake_write.expect(name, plan.revisions.get(name))
         result = _compact_datasets(config, trade_date, run_id, context, lake_write)
     except BaseException:
         lake_write.close(keep=True)
         raise
     lake_write.close()
     return result
-
-
-def _open_lake_write(config: Config, run_id: str):
-    """The run's catalog write when ``[storage].publish = "catalog"`` and the lake has a catalog."""
-    if getattr(config, "storage_publish", "generation") != "catalog":
-        return None
-    from cnequity.storage.catalog_bridge import lake_root
-    from equitylake_core.catalog import CATALOG_FILE
-
-    if not (lake_root(config) / CATALOG_FILE).exists():
-        return None
-    from cnequity.storage.atomic import write_json_atomic
-    from cnequity.storage.lake_write import LakeWrite
-
-    # How the lake stores revisions belongs to the lake, so every writer (also
-    # derivations and repairs, through RevisionStore.commit) follows it.
-    setting = config.meta_root / "storage.json"
-    if not setting.exists():
-        write_json_atomic(setting, {"publish": "catalog"}, indent=2)
-    return LakeWrite(config, run_id)
 
 
 def _compact_datasets(
@@ -581,9 +372,7 @@ def _compact_datasets(
     from cnequity.orchestrator.compact_gate import compact_allowed, publication_files
     from cnequity.orchestrator.manifest import Manifest
     from cnequity.storage.coverage import (
-        candidate_gaps,
         gap_summary,
-        resolved_outstanding_keys,
     )
     from cnequity.storage.provenance import runtime_lineage
     from cnequity.storage.revisions import RevisionStore
@@ -596,7 +385,6 @@ def _compact_datasets(
     committed_revisions: dict[str, dict] = {}
     partial_datasets: set[str] = set()
     coverage_by_dataset: dict[str, dict] = {}
-    resolved_keys: dict[str, set[tuple[str, str]]] = {}
     fully_selected: set[str] = set()
     pending: list[tuple] = []
     skipped: list[dict] = []
@@ -644,11 +432,11 @@ def _compact_datasets(
         if full_staging:
             fully_selected.add(ds)
         receipts = [r for r in manifest.get_dataset_results(run_id) if r["dataset"] == ds]
-        dataset_coverage = {r["coverage_status"] for r in receipts} - {"not_applicable"}
-        gaps = StateStore(config.meta_root).get_payload(ds)
+        dataset_coverage = summarize_coverage(r["coverage_status"] for r in receipts)
+        gaps = _ledger_view(config, ds, context)
         if (
             incomplete_count
-            or "partial" in dataset_coverage
+            or dataset_coverage == CoverageStatus.PARTIAL
             or any(gaps.get(k) for k in ("missing_ranges", "missing_units", "outstanding_keys"))
             or len(selected_files) < len(writer.list_run_files(ds, run_id))
         ):
@@ -657,27 +445,13 @@ def _compact_datasets(
         pcol = PARTITION_COLS[ds]
         changed_files: list[Path] = []
         change_log: list[dict] = []
-        # Establish revision zero before touching the legacy-compatible
-        # curated path, then always merge against the immutable committed
-        # generation. A previous process may have died after replacing only
-        # some mutable partitions; it must never become the next compact's
-        # implicit base.
-        checkout = (
-            lake_write.checkout_staged(ds, selected_files) if lake_write is not None else None
-        )
-        if checkout is None:
-            committed_root = revisions.ensure_current(ds)
-            # Candidate audits must see the same base that commit will publish.
-            # Discard only the disposable compatibility copy of an interrupted run.
-            revisions.materialize_current(ds)
-            merge_base, out_root, candidate_root = committed_root, None, config.curated_root / ds
-        else:
-            # The partitions this run changes, checked out of the catalog: the
-            # merge reads and writes them in place, and only they publish.
-            from cnequity.storage.read_context import read_root
+        # The partitions this run changes, checked out of the catalog: the
+        # merge reads and writes them in place, and only they publish.
+        from cnequity.storage.read_context import read_root
 
-            committed_root = read_root(config, ds)
-            merge_base, out_root, candidate_root = checkout.root, checkout.layer_root, checkout.root
+        checkout = lake_write.checkout_staged(ds, selected_files)
+        committed_root = read_root(config, ds)
+        merge_base, out_root, candidate_root = checkout.root, checkout.layer_root, checkout.root
         if ds == "instruments":
             rows, inst_findings = compact_instruments(
                 config.staging_root,
@@ -687,7 +461,7 @@ def _compact_datasets(
                 changed_files=changed_files,
                 base_root=merge_base,
                 staging_files=selected_files,
-                allow_delist_inference="partial" not in dataset_coverage,
+                allow_delist_inference=dataset_coverage != CoverageStatus.PARTIAL,
                 out_root=out_root,
             )
             if rows:
@@ -750,15 +524,11 @@ def _compact_datasets(
             rows_written=rows,
         )
 
-        payload = StateStore(config.meta_root).get_payload(ds)
-        resolved_keys[ds] = resolved_outstanding_keys(
-            ds, candidate_root, payload.get("outstanding_keys", []), committed=False
-        )
-        remaining = candidate_gaps(payload, run_id, resolved_keys[ds], full_staging=full_staging)
+        remaining = _ledger_view(config, ds, context)
         is_partial = (
             incomplete_count > 0
             or not full_staging
-            or "partial" in dataset_coverage
+            or dataset_coverage == CoverageStatus.PARTIAL
             or any(remaining.values())
             or any(f.get("dataset") == ds and f.get("rows_rejected") for f in audit_findings)
         )
@@ -767,11 +537,11 @@ def _compact_datasets(
         else:
             partial_datasets.discard(ds)
         coverage_by_dataset[ds] = {
-            "status": "partial"
+            "status": CoverageStatus.PARTIAL.value
             if is_partial
-            else "complete"
-            if "complete" in dataset_coverage
-            else "unknown",
+            else CoverageStatus.COMPLETE.value
+            if dataset_coverage == CoverageStatus.COMPLETE
+            else CoverageStatus.UNKNOWN.value,
             "requested_scope": manifest.get_run_metadata(run_id).get("backfill_scope")
             or {
                 "start": manifest.get_run_metadata(run_id).get("history_start"),
@@ -779,8 +549,7 @@ def _compact_datasets(
                 "universe": config.ingest_universe,
             },
             "gaps": gap_summary(remaining),
-            "gaps_source": "dataset_state",
-            "resolved_outstanding_keys": len(resolved_keys[ds]),
+            "gaps_source": "coverage_ledger",
         }
 
         if changed_files:
@@ -803,6 +572,14 @@ def _compact_datasets(
                     source_diff_blocks_revision,
                 )
 
+                if pcol == checkout.spec.partition_col:
+                    # A checkout holds only the partitions this run changes;
+                    # the comparison needs the session's rows even when the
+                    # run staged other days. An unchanged partition is not
+                    # published.
+                    checkout.partition(
+                        f"{pcol}={checkout.spec.partition_for(trade_date)}" if pcol else ""
+                    )
                 gate_findings = diff_dataset(
                     config,
                     gate_spec,
@@ -811,13 +588,7 @@ def _compact_datasets(
                 )
                 audit_findings.extend(gate_findings)
                 if source_diff_blocks_revision(gate_findings):
-                    quarantine = (
-                        lake_write.discard(ds)
-                        if checkout is not None
-                        else revisions.quarantine_candidate(
-                            ds, run_id=run_id, reason="source_diff_gate"
-                        )
-                    )
+                    quarantine = lake_write.discard(ds)
                     compacted.discard(ds)
                     skipped.append(
                         {
@@ -847,19 +618,16 @@ def _compact_datasets(
         config,
         run_id,
         trade_date,
-        {item[0]: config.curated_root / item[0] for item in pending},
+        {item[0]: lake_write.checkout(item[0]).root for item in pending},
         {item[0]: item[3] for item in pending},
+        lake_write=lake_write,
     )
     blocked_datasets = set(publication.get("blocked_datasets") or [])
     if publication["blocked"]:
         for ds, _pcol, rows, *_ in pending:
             if ds not in blocked_datasets:
                 continue
-            quarantine = (
-                lake_write.discard(ds)
-                if lake_write is not None and lake_write.has(ds)
-                else revisions.quarantine_candidate(ds, run_id=run_id, reason="publication_gate")
-            )
+            quarantine = lake_write.discard(ds)
             compacted.discard(ds)
             skipped.append(
                 {
@@ -909,10 +677,20 @@ def _compact_datasets(
             **lineage,
         }
 
+    findings = list(context.get("audit_findings") or ())
+    resume_datasets = compacted & fully_selected
+    catalog_pending = [item for item in pending if lake_write.has(item[0])]
+    catalog_published = {item[0] for item in catalog_pending}
+
+    def add_publication_records(write) -> None:
+        from cnequity.quality.planned_coverage import attach_answers, attach_refreshes
+        from cnequity.storage.resume_units import attach
+
+        attach_answers(write, run_id, findings)
+        attach_refreshes(write, config, run_id, published=catalog_published)
+        attach(write, run_id, findings, resume_datasets)
+
     catalog_revisions: dict = {}
-    catalog_pending = [
-        item for item in pending if lake_write is not None and lake_write.has(item[0])
-    ]
     if catalog_pending:
         from cnequity.storage.lake_write import DatasetPublish
 
@@ -927,9 +705,11 @@ def _compact_datasets(
                     for ds, pcol, rows, _files, change_log, gate_spec in catalog_pending
                 },
                 message=f"compact run {run_id}",
+                record=add_publication_records,
             )
         except Exception as exc:
-            # One catalog transaction: none of these datasets was published.
+            # Report that the caller did not receive a result; a failure at
+            # COMMIT or afterwards can leave a committed snapshot.
             for ds, _pcol, rows, *_ in catalog_pending:
                 _record_dataset_result(
                     config,
@@ -943,62 +723,9 @@ def _compact_datasets(
                     error_message=str(exc),
                 )
             raise
-    for index, (ds, pcol, rows, changed_files, change_log, gate_spec) in enumerate(pending):
-        try:
-            contract = dataset_contract(ds)
-            if lake_write is not None and lake_write.has(ds):
-                revision = catalog_revisions.get(ds)
-            else:
-                revision = revisions.commit(
-                    ds,
-                    run_id=run_id,
-                    changed_files=changed_files,
-                    schema_version=int(contract["schema_version"]),
-                    contract_fingerprint=contract_fingerprint(contract),
-                    metadata=_revision_metadata(ds, pcol, rows, change_log, gate_spec),
-                    # ``_compact_locked`` already holds the shared compact
-                    # run lock, whose path is intentionally the same as the
-                    # low-level lake mutation lock.  Re-entering it would
-                    # deadlock on POSIX; direct RevisionStore callers still
-                    # acquire the lock through the default path.
-                    _locked=True,
-                )
-        except Exception as exc:
-            _record_dataset_result(
-                config,
-                run_id,
-                ds,
-                "publish_revision",
-                "failed",
-                criticality=_dataset_criticality(ds),
-                rows_written=rows,
-                error_code=type(exc).__name__,
-                error_message=str(exc),
-            )
-            # Every dataset before this one already has its revision on disk:
-            # current.json names it and readers see it. Leaving their coverage
-            # ledgers and watermarks behind would keep reporting those
-            # published days as missing — and, once this run's staging is
-            # cleaned, nothing would ever settle them. Settle exactly the
-            # datasets whose publication is final, then fail as before.
-            unpublished = {item[0] for item in pending[index:]}
-            try:
-                _settle_published_datasets(
-                    config,
-                    compacted - unpublished,
-                    run_id=run_id,
-                    trade_date=trade_date,
-                    fully_selected=fully_selected,
-                    resolved_keys=resolved_keys,
-                    reconcile_no_print=bool(
-                        {"daily_bars", "instruments"} & set(committed_revisions)
-                    ),
-                )
-            except Exception:  # noqa: BLE001 — never mask the commit failure
-                logger.exception(
-                    "compact: could not settle ledgers of datasets published before %s", ds
-                )
-            raise
+    # One catalog transaction published every dataset above, or none of them.
+    for ds, _pcol, rows, *_rest in pending:
+        revision = catalog_revisions.get(ds)
         after_commit = hooks_for(ds).after_commit
         if after_commit is not None:
             after_commit(config, ds)
@@ -1019,7 +746,11 @@ def _compact_datasets(
                 revision_id=revision.revision_id,
                 rows_written=rows,
                 coverage_status=coverage_by_dataset[ds]["status"],
-                publication_status="partial" if ds in partial_datasets else "published",
+                publication_status=(
+                    PublicationStatus.PARTIAL
+                    if ds in partial_datasets
+                    else PublicationStatus.PUBLISHED
+                ).value,
             )
         else:
             _record_dataset_result(
@@ -1031,22 +762,10 @@ def _compact_datasets(
                 criticality=_dataset_criticality(ds),
                 rows_written=rows,
             )
-    # A dataset can compact rows without publishing anything: a backfill that
-    # refetches what the lake already holds rewrites nothing. The no-print
-    # replay reads only published content, so it then has nothing new to check.
-    # The watermark reconcile still runs: it exists for runs that publish
-    # nothing because a source went dark.
-    published = frozenset(committed_revisions)
-    _settle_published_datasets(
-        config,
-        compacted,
-        run_id=run_id,
-        trade_date=trade_date,
-        fully_selected=fully_selected,
-        resolved_keys=resolved_keys,
-        reconcile_no_print=bool({"daily_bars", "instruments"} & published),
-    )
-    audit_findings.extend(_reconcile_watermarks(config))
+    _settle_published_datasets(config, compacted, run_id=run_id, fully_selected=fully_selected)
+    if not catalog_revisions:
+        audit_findings.extend(_record_resume_units(config, run_id, findings, resume_datasets))
+        audit_findings.extend(_record_answers(config, run_id, findings))
 
     from cnequity.query.views import ensure_duckdb_views
 
@@ -1112,33 +831,22 @@ def step_derive_adj_factors(config: Config, trade_date: date, run_id: str, conte
     switched = settle_recent_unstepped_factors(config, trade_date)
     if switched:
         rebackfill = sorted(set(rebackfill) | set(switched))
-    from cnequity.storage.revisions import RevisionStore
+    from cnequity.storage.derived_output import DerivedOutput
 
-    derived_revisions = RevisionStore(
-        config.meta_root,
-        config.curated_root,
-        config.derived_root,
-    )
     try:
-        # Keep the mutable writer tree seeded from the last committed
-        # generation.  This is especially important after an operator removes
-        # the legacy derived path: an append-only derive must not publish only
-        # its new tip and lose retained history.
-        derived_revisions.ensure_current("adj_factors")
-        derived_revisions.materialize_current("adj_factors")
-        before_files = _layer_file_identity(config.derived_root / "adj_factors")
-        input_revisions = _capture_derive_inputs(config, "adj_factors")
-        result = compute_adj_factors(config, refresh_symbols=rebackfill)
-        published_revision = _publish_derived_revision(
-            config,
-            "adj_factors",
-            run_id,
-            trade_date,
-            before_files,
-            input_revisions=input_revisions,
-            coverage_status="partial" if result.failed else "unknown",
-            factor_findings=result.findings,
-        )
+        with DerivedOutput(config, "adj_factors", run_id) as output:
+            input_revisions = capture_derive_inputs(config, "adj_factors", trade_date=trade_date)
+            result = compute_adj_factors(config, refresh_symbols=rebackfill, output=output)
+            published_revision = publish_derived_revision(
+                config,
+                "adj_factors",
+                run_id,
+                trade_date,
+                output,
+                input_revisions=input_revisions,
+                coverage_status="partial" if result.failed else "unknown",
+                factor_findings=result.findings,
+            )
     except Exception as exc:
         _record_dataset_result(
             config,
@@ -1160,7 +868,7 @@ def step_derive_adj_factors(config: Config, trade_date: date, run_id: str, conte
         out["context_updates"] = {"audit_findings": result.findings}
     if published_revision is not None:
         out["dataset_revision"] = published_revision
-        if published_revision["coverage_status"] == "partial":
+        if published_revision["coverage_status"] == CoverageStatus.PARTIAL:
             out.update(
                 status="warning", coverage_status="partial", reason_code="input_coverage_limited"
             )
@@ -1275,7 +983,7 @@ def step_derive_futures_continuous(
     """Main and second-month continuous futures from curated futures_bars."""
     from cnequity.derive.futures_continuous import derive_futures_continuous
     from cnequity.domain.datasets import is_dataset_enabled
-    from cnequity.storage.revisions import RevisionStore
+    from cnequity.storage.derived_output import DerivedOutput
 
     if not is_dataset_enabled("futures_continuous", config):
         return {
@@ -1283,15 +991,12 @@ def step_derive_futures_continuous(
             "rows_written": 0,
             "note": "futures_continuous disabled ([futures].enabled = false)",
         }
-    revisions = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-    revisions.ensure_current("futures_continuous")
-    revisions.materialize_current("futures_continuous")
-    before = _layer_file_identity(config.derived_root / "futures_continuous")
-    inputs = _capture_derive_inputs(config, "futures_continuous")
-    summary = derive_futures_continuous(config)
-    published = _publish_derived_revision(
-        config, "futures_continuous", run_id, trade_date, before, input_revisions=inputs
-    )
+    with DerivedOutput(config, "futures_continuous", run_id) as output:
+        inputs = capture_derive_inputs(config, "futures_continuous", trade_date=trade_date)
+        summary = derive_futures_continuous(config, output=output)
+        published = publish_derived_revision(
+            config, "futures_continuous", run_id, trade_date, output, input_revisions=inputs
+        )
     rows = int(summary.get("rows") or 0)
     out: dict = {"rows_read": rows, "rows_written": rows}
     if published is not None:
@@ -1312,7 +1017,7 @@ def step_derive_option_greeks(config: Config, trade_date: date, run_id: str, con
     """The lake's own IV and Greeks for new option settlements."""
     from cnequity.derive.option_greeks import derive_option_greeks
     from cnequity.domain.datasets import is_dataset_enabled
-    from cnequity.storage.revisions import RevisionStore
+    from cnequity.storage.derived_output import DerivedOutput
 
     if not is_dataset_enabled("option_greeks", config):
         return {
@@ -1320,15 +1025,12 @@ def step_derive_option_greeks(config: Config, trade_date: date, run_id: str, con
             "rows_written": 0,
             "note": "option_greeks disabled ([futures].enabled / options = false)",
         }
-    revisions = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-    revisions.ensure_current("option_greeks")
-    revisions.materialize_current("option_greeks")
-    before = _layer_file_identity(config.derived_root / "option_greeks")
-    inputs = _capture_derive_inputs(config, "option_greeks")
-    summary = derive_option_greeks(config)
-    published = _publish_derived_revision(
-        config, "option_greeks", run_id, trade_date, before, input_revisions=inputs
-    )
+    with DerivedOutput(config, "option_greeks", run_id) as output:
+        inputs = capture_derive_inputs(config, "option_greeks", trade_date=trade_date)
+        summary = derive_option_greeks(config, output=output)
+        published = publish_derived_revision(
+            config, "option_greeks", run_id, trade_date, output, input_revisions=inputs
+        )
     rows = int(summary.get("rows") or 0)
     out: dict = {"rows_read": rows, "rows_written": rows}
     if published is not None:
@@ -1350,27 +1052,20 @@ def step_derive_industry_index(
     config: Config, trade_date: date, run_id: str, context: dict
 ) -> dict:
     from cnequity.derive.industry_index import derive_industry_index
-    from cnequity.storage.revisions import RevisionStore
+    from cnequity.storage.derived_output import DerivedOutput
 
-    derived_revisions = RevisionStore(
-        config.meta_root,
-        config.curated_root,
-        config.derived_root,
-    )
     try:
-        derived_revisions.ensure_current("industry_index")
-        derived_revisions.materialize_current("industry_index")
-        before_files = _layer_file_identity(config.derived_root / "industry_index")
-        inputs = _capture_derive_inputs(config, "industry_index")
-        summary = derive_industry_index(config)
-        published_revision = _publish_derived_revision(
-            config,
-            "industry_index",
-            run_id,
-            trade_date,
-            before_files,
-            input_revisions=inputs,
-        )
+        with DerivedOutput(config, "industry_index", run_id) as output:
+            inputs = capture_derive_inputs(config, "industry_index", trade_date=trade_date)
+            summary = derive_industry_index(config, output=output)
+            published_revision = publish_derived_revision(
+                config,
+                "industry_index",
+                run_id,
+                trade_date,
+                output,
+                input_revisions=inputs,
+            )
     except Exception as exc:
         _record_dataset_result(
             config,
@@ -1387,7 +1082,7 @@ def step_derive_industry_index(
     out: dict = {"rows_read": rows, "rows_written": rows}
     if published_revision is not None:
         out["dataset_revision"] = published_revision
-        if published_revision["coverage_status"] == "partial":
+        if published_revision["coverage_status"] == CoverageStatus.PARTIAL:
             out.update(
                 status="warning", coverage_status="partial", reason_code="input_coverage_limited"
             )
@@ -1584,3 +1279,23 @@ def step_ths_official_snapshot(
         out[label] = result
         out["rows_written"] += int(result.get("rows_written", 0) or 0)
     return out
+
+
+def _ledger_view(config, dataset: str, context: dict | None = None) -> dict:
+    """*dataset*'s owed work, less the days this run's answers settle (recorded after compact)."""
+    from cnequity.quality.planned_coverage import ANSWER_CHECK, ledger_view
+
+    view = ledger_view(config, dataset)
+    settled = {
+        day
+        for item in (context or {}).get("audit_findings") or ()
+        if item.get("dataset") == dataset
+        and item.get("check") == ANSWER_CHECK
+        and item.get("outcome") == "complete"
+        for day in item.get("periods") or ()
+    }
+    if settled:
+        view["missing_ranges"] = [
+            row for row in view.get("missing_ranges", []) if row.get("start") not in settled
+        ]
+    return view

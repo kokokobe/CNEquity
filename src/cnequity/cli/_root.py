@@ -14,6 +14,8 @@ and the low-frequency governance surface underneath.
 from __future__ import annotations
 
 import logging
+import sys
+import time
 from functools import cache
 
 import click
@@ -28,7 +30,7 @@ from cnequity.i18n import N_, _, translate_help
 LEFTOVER_SECTION = N_("Other")
 
 SECTIONS: list[tuple[str, tuple[str, ...]]] = [
-    (N_("Start here"), ("config", "doctor", "init")),
+    (N_("Start here"), ("config", "doctor", "init", "upgrade")),
     (
         N_("Run the pipeline"),
         ("run", "schedule", "backfill", "import", "derive", "repair", "migrate"),
@@ -154,8 +156,8 @@ class _LoggedFailures(click.Group):
         want a file in the lake still call `attach_log_file` themselves, since
         only they know which config to read.
 
-        A command with its own `--quiet` calls `_progress_logging` again; that
-        uses `basicConfig(force=True)`, so the later call wins.
+        A command with its own `--quiet` can raise the terminal threshold
+        independently of its file level.
         """
         if ctx.invoked_subcommand in self.OWNS_ITS_LOGGING:
             return
@@ -197,6 +199,12 @@ class _LoggedFailures(click.Group):
         return False
 
     def invoke(self, ctx: click.Context):
+        root = ctx.parent is None
+        if root:
+            from cnequity.cli._shared import close_command_logging, finish_command_logging
+
+            close_command_logging(ctx)
+        started = time.monotonic()
         self._wire_process_logging(ctx)
         try:
             return super().invoke(ctx)
@@ -253,6 +261,9 @@ class _LoggedFailures(click.Group):
             if not self._already_logged(ctx):
                 logger.exception(N_("%s: unhandled error"), self._failed_command(ctx))
             raise
+        finally:
+            if root:
+                finish_command_logging(ctx, time.monotonic() - started, sys.exc_info()[1])
 
 
 def _interrupt_hint(command: str) -> str | None:
@@ -277,14 +288,23 @@ def _expected_failure(exc: Exception) -> str | None:
     from cnequity.orchestrator.outcomes import InputUnavailableError
     from cnequity.orchestrator.run_lock import RunLockError
     from cnequity.query.reader import ReaderError
+    from cnequity.storage.lake_record import LakeMigrationRequired
     from cnequity.storage.lifecycle import LifecycleError
     from cnequity.storage.revisions import DiskSpaceError
+    from equitylake_core.extensions import ExtensionUnavailableError
 
     # Another job holding the lake is the lake's state too: `cne backfill`
     # beside a running init printed the refusal under a traceback. A full disk
     # is the same kind of failure: the message says what to do.
     if isinstance(
-        exc, ReaderError | InputUnavailableError | RunLockError | LifecycleError | DiskSpaceError
+        exc,
+        ReaderError
+        | InputUnavailableError
+        | RunLockError
+        | LifecycleError
+        | DiskSpaceError
+        | LakeMigrationRequired
+        | ExtensionUnavailableError,
     ):
         return str(exc)
     return None
@@ -384,6 +404,14 @@ class LocalizedHelpOption:
 
 class CneCommand(LocalizedHelpOption, TranslatedHelp, click.Command):
     """The class every leaf command is built with (see `SectionedGroup`)."""
+
+    def invoke(self, ctx: click.Context):
+        if self.name in _LoggedFailures.OWNS_ITS_LOGGING:
+            return super().invoke(ctx)
+        from cnequity.progress import step_scope
+
+        with step_scope(ctx.command_path):
+            return super().invoke(ctx)
 
 
 class SectionedGroup(LocalizedHelpOption, TranslatedHelp, moved_hints(MOVED, base=_LoggedFailures)):  # type: ignore[misc]

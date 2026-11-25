@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from contextlib import contextmanager
 
 import click
 
@@ -11,6 +13,7 @@ from cnequity.cli._root import cli
 from cnequity.cli._shared import (
     _cfg,
     apply_option,
+    attach_log_file,
     comma_option,
     comma_values,
     config_option,
@@ -18,10 +21,39 @@ from cnequity.cli._shared import (
 )
 from cnequity.i18n import N_, _
 from cnequity.orchestrator.backfill_request import REPAIRS, BackfillRequest
+from cnequity.progress import step_scope
+from cnequity.terminal_log import configured_log_secrets, redact_log_text
+
+logger = logging.getLogger(__name__)
 
 
 def _emit(value: dict) -> None:
     click.echo(json.dumps(value, indent=2, ensure_ascii=False, default=str))
+
+
+@contextmanager
+def _maintenance(config, *, apply: bool = True, wait: float = 0):
+    """Hold the lake for a maintenance command, waiting up to *wait* seconds for its users."""
+    if not apply:
+        yield
+        return
+    from contextlib import ExitStack
+
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.lock import LockUnavailable, lake_maintenance
+
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(lake_maintenance(lake_root(config), timeout=wait))
+        except LockUnavailable as exc:
+            raise click.ClickException(
+                _(
+                    "Another cne process is reading or writing this lake ({detail}). Stop "
+                    "`cne serve`, `cne mcp` and any query or scheduled run using it, then run "
+                    "this again; nothing was changed."
+                ).format(detail=exc)
+            ) from exc
+        yield
 
 
 @cli.command("migrate")
@@ -29,7 +61,7 @@ def _emit(value: dict) -> None:
 @click.option(
     "--apply",
     is_flag=True,
-    help=N_("Run the owed migrations and record each result in meta/state/lake.json."),
+    help=N_("Run the owed migrations and record each result in meta/lake.json."),
 )
 @comma_option(
     "--only",
@@ -41,19 +73,19 @@ def _emit(value: dict) -> None:
 )
 @click.option("--json", "as_json", is_flag=True, help=N_("Output machine-readable JSON."))
 def migrate(config_path: str, apply: bool, only: str | None, as_json: bool):
-    """Preview, or with --apply run, the one-off fixes this lake still owes.
+    """Preview pending lake migrations or select migration IDs with --only.
 
-    
-    A release that fixes a writer can leave rows the old writer stored. Each such fix is a
-    migration; meta/state/lake.json records the version that built the lake (it owes nothing
-    introduced earlier) and every migration it has applied or found nothing to do.
-    A preview reports how many rows each would change. --apply runs them in order: each takes the
-    lake lock, publishes through the repair gate and keeps the previous revision readable.
+    \b
+    --apply runs the selected migrations in registry order and records the result.
+    --only can select an already recorded migration. Individual migrations can
+    contact providers or remove superseded files. Use `cne upgrade` for the usual
+    upgrade of an older lake.
 
     """
     from cnequity.storage.migrations import MIGRATIONS, affected, owed, read_lake, record
 
     cfg = _cfg(config_path)
+    attach_log_file(cfg, "migrate")
     by_id = {m.id: m for m in MIGRATIONS}
     only = comma_values(only, "--only")
     if only:
@@ -71,43 +103,204 @@ def migrate(config_path: str, apply: bool, only: str | None, as_json: bool):
     results: list[dict] = []
     failed = False
     if not chosen and not as_json:
-        created = read_lake(cfg).get("created_with")
-        click.echo(
-            _(
-                "Nothing owed: the lake was built by {version}, or every migration is recorded."
+        record_ = read_lake(cfg)
+        created = record_.get("created_with")
+        if created and not record_.get("migrations"):
+            message = _(
+                "Nothing owed: this lake was built by {version} and needs no migration."
             ).format(version=created)
-            if created
-            else _("Nothing owed: every migration is recorded in meta/state/lake.json.")
-        )
+        else:
+            message = _(
+                "Nothing owed: every migration this lake needs is recorded in meta/lake.json."
+            )
+        click.echo(message)
         return
-    for migration in chosen:
-        if not as_json:
-            note = " (" + _("reads") + f" {_(migration.reads)})" if migration.reads else ""
-            click.echo(f"--- {migration.id}: {_(migration.title)}{note}", err=True)
-        try:
-            report = migration.apply(cfg, apply=apply)
-        except Exception as exc:  # noqa: BLE001 — report it and stop; later ones may depend on it
-            failed = True
-            results.append({"id": migration.id, "error": f"{type(exc).__name__}: {exc}"})
+    with _maintenance(cfg, apply=apply):
+        for migration in chosen:
+            logger.info(
+                "starting migration %s (apply=%s)", migration.id, apply, extra={"file_only": True}
+            )
             if not as_json:
-                click.echo(_("  failed: {exc}").format(exc=exc), err=True)
-            break
-        count = affected(report)
-        if apply:
-            record(cfg, migration, report)
-        results.append({"id": migration.id, "affected": count, "report": report})
-        if not as_json:
+                note = " (" + _("reads") + f" {_(migration.reads)})" if migration.reads else ""
+                click.echo(f"--- {migration.id}: {_(migration.title)}{note}", err=True)
+            try:
+                with step_scope(f"migration {migration.id}"):
+                    report = migration.apply(cfg, apply=apply)
+            except Exception as exc:  # noqa: BLE001 — report it and stop; later ones may depend on it
+                failed = True
+                reason = redact_log_text(str(exc), configured_log_secrets(cfg))
+                logger.exception("migration %s failed", migration.id, extra={"file_only": True})
+                results.append({"id": migration.id, "error": f"{type(exc).__name__}: {reason}"})
+                if not as_json:
+                    click.echo(_("  failed: {exc}").format(exc=reason), err=True)
+                break
+            count = affected(report)
             if apply:
-                line = _("  applied: {count} row(s)") if count else _("  nothing to do; recorded")
-            else:
-                line = _("  would change {count} row(s)") if count else _("  nothing to do")
-            click.echo(line.format(count=count), err=True)
+                record(cfg, migration, report)
+            results.append({"id": migration.id, "affected": count, "report": report})
+            if not as_json:
+                if apply:
+                    line = (
+                        _("  applied: {count} row(s)") if count else _("  nothing to do; recorded")
+                    )
+                else:
+                    line = _("  would change {count} row(s)") if count else _("  nothing to do")
+                click.echo(line.format(count=count), err=True)
     if as_json:
         click.echo(json.dumps({"applied": apply, "migrations": results}, default=str, indent=2))
     elif not apply and not failed:
         click.echo(_("Preview only. Run `cne migrate --apply` to apply and record them."))
     if failed:
         raise SystemExit(1)
+
+
+_UPGRADE_STAGES = {
+    "copy": N_("registering"),
+    "verify": N_("verifying"),
+    "lay_out": N_("laying out"),
+    "repair": N_("repairing"),
+}
+
+
+@cli.command("upgrade")
+@config_option
+@click.option(
+    "--apply",
+    is_flag=True,
+    help=N_("Upgrade the lake. Without it, only show what the upgrade would do."),
+)
+@click.option(
+    "--no-backup",
+    is_flag=True,
+    help=N_("Skip the copy of the lake's records that is taken before upgrading."),
+)
+@click.option("--json", "as_json", is_flag=True, help=N_("Output machine-readable JSON."))
+def upgrade(config_path: str, apply: bool, no_backup: bool, as_json: bool):
+    """Upgrade a lake built by an earlier version.
+
+    \b
+    Preview the pending migrations and check disk and extension requirements. A missing
+    DuckDB extension may be downloaded during the checks.
+    With --apply, back up the lake's records by default, register existing data in the
+    catalog and run the remaining migrations in order. Registration can copy data files
+    on filesystems without hard-link support. Migrations can remove superseded files.
+    Keep a restorable copy of the data before applying. To resume, rerun the command
+    after addressing the reported problem.
+
+    """
+    import time
+
+    from cnequity.ops import upgrade as upgrading
+    from cnequity.storage.migrations import MIGRATIONS
+
+    cfg = _cfg(config_path)
+    attach_log_file(cfg, "upgrade")
+    plan = upgrading.plan(cfg)
+    titles = {migration.id: migration.title for migration in MIGRATIONS}
+    catalog = plan["catalog"]
+    if as_json and not apply:
+        _emit({**plan, "checks": [vars(check) for check in plan["checks"]], "applied": False})
+        return
+    if not plan["needed"]:
+        if as_json:
+            _emit({"needed": False, "applied": False, "version": plan["version"]})
+        else:
+            click.echo(
+                _("This lake is up to date with cnequity {version}; nothing to upgrade.").format(
+                    version=plan["version"]
+                )
+            )
+        return
+    say = (lambda *args, **kwargs: None) if as_json else click.echo
+    if plan["created_with"]:
+        say(
+            _("This lake was built by {built}; cnequity {version} needs {count} step(s):").format(
+                built=plan["created_with"], version=plan["version"], count=len(plan["migrations"])
+            )
+        )
+    else:
+        say(
+            _(
+                "This lake was built by an earlier version; cnequity {version} needs {count} step(s):"
+            ).format(version=plan["version"], count=len(plan["migrations"]))
+        )
+    for index, name in enumerate(plan["migrations"], 1):
+        say(f"  {index}. {name}: {_(titles[name])}")
+        if name == "lake-catalog":
+            say(
+                "     "
+                + _(
+                    "{copy} dataset(s) to register in the lake catalog, "
+                    "{layout} table(s) to lay out by partition"
+                ).format(copy=len(catalog["to_copy"]), layout=len(catalog["to_lay_out"]))
+            )
+        elif name == "drop-generations":
+            say(
+                "     "
+                + _(
+                    "Permanently removes retired curated/, derived/, and meta/revisions/data "
+                    "directories; the automatic backup saves only lake records, so copy "
+                    "data_root first if you need a full rollback."
+                )
+            )
+    for check in plan["checks"]:
+        label = _("ok") if check.ok else _("BLOCKED")
+        say(f"  [{label}] {check.detail}")
+    if not plan["ready"]:
+        say(_("Nothing was changed. Fix what is blocked above, then run this again."))
+        if as_json:
+            _emit({**plan, "checks": [vars(check) for check in plan["checks"]], "applied": False})
+        raise SystemExit(1)
+    if not apply:
+        say(
+            _(
+                "Upgrade preview complete. Review the plan and your backup before running `cne upgrade --apply`."
+            )
+        )
+        return
+
+    with _maintenance(cfg, wait=upgrading.READERS_WAIT_SECONDS):
+        backup = None if no_backup else upgrading.back_up(cfg)
+        if backup is not None:
+            say(_("Backed up the lake's records to {path}").format(path=backup))
+        totals = {
+            "copy": len(catalog["to_copy"]),
+            "verify": int(catalog.get("datasets") or 0),
+            "lay_out": len(catalog["to_lay_out"]),
+        }
+        seen: dict[tuple[str, str], int] = {}
+
+        def progress(migration: str, stage: str, dataset: str) -> None:
+            count = seen[(migration, stage)] = seen.get((migration, stage), 0) + 1
+            total = totals.get(stage) if migration == "lake-catalog" else None
+            position = f" {count}/{total}" if total and count <= total else ""
+            say(
+                f"  [{migration}] {_(_UPGRADE_STAGES.get(stage, stage))}{position} {dataset}".rstrip()
+            )
+
+        started = time.monotonic()
+        result = upgrading.run(cfg, progress)
+    elapsed = int(time.monotonic() - started)
+    took = f"{elapsed // 60}m {elapsed % 60}s" if elapsed >= 60 else f"{elapsed}s"
+    if as_json:
+        _emit({**result, "applied": True, "backup": backup, "seconds": elapsed})
+    failed = next((item for item in result["migrations"] if "error" in item), None)
+    if failed is not None:
+        say(
+            _(
+                "Stopped at {name} after {took}: {error}\nThe steps before it are done and "
+                "recorded; what this step had not finished is unchanged. Fix the cause, then "
+                "run `cne upgrade --apply` again."
+            ).format(name=failed["id"], took=took, error=failed["error"])
+        )
+        raise SystemExit(1)
+    say(_("Upgraded in {took}.").format(took=took))
+    say(
+        _(
+            "Next: restart `cne serve` and any running `cne mcp`. Scheduled jobs continue "
+            "on their next run."
+        )
+    )
 
 
 @cli.group()
@@ -442,30 +635,6 @@ def stock_listing_dates(
     )
 
 
-@repair.command("layout")
-@click.argument("dataset")
-@config_option
-@click.option(
-    "--apply",
-    is_flag=True,
-    help=N_("Write and publish a new version; by default only prints the plan."),
-)
-def layout(dataset: str, config_path: str, apply: bool):
-    """Merge files under a partitioned dataset's root or a wrong-key directory into the registered partitions.
-
-    \b
-    Several observations of one primary key only fill each other's blanks when their non-null values agree exactly; conflicting keys keep one whole row by the canonical rules.
-    All original observations of duplicated keys are written to _quarantine as evidence, and old versions are kept.
-
-    """
-    from cnequity.storage.repairs.layout import LayoutRepairError, repair_layout
-
-    try:
-        _emit(repair_layout(_cfg(config_path), dataset.lower(), apply=apply))
-    except LayoutRepairError as exc:
-        raise click.ClickException(str(exc)) from exc
-
-
 @repair.command("corporate-action-gaps")
 @config_option
 @click.option(
@@ -612,56 +781,6 @@ def phantom_bars(config_path: str, start, end, symbols_str: str | None, apply: b
             apply=apply,
         )
     )
-
-
-@repair.command("repartition")
-@click.argument("dataset", required=False)
-@config_option
-@click.option("--all", "do_all", is_flag=True, help=N_("Every dataset whose layout needs it."))
-@click.option(
-    "--apply", is_flag=True, help=N_("Rewrite and swap the partitions; by default only previews.")
-)
-def repartition(dataset: str | None, config_path: str, do_all: bool, apply: bool):
-    """Rewrite a dataset's partitions at its registered granularity.
-
-    \b
-    Without a dataset or --all it lists what is out of layout. With one it previews the effect
-    (files, partitions, size); --apply rewrites under the lake lock and swaps the dataset root.
-    Reads work whatever span the directories have, so this reclaims space and file opens rather
-    than fixing correctness: the audit points here when a granularity change left an old layout.
-
-    """
-    from cnequity.storage.repairs.repartition import (
-        RepartitionError,
-        repartition_candidates,
-        repartition_dataset,
-    )
-
-    if dataset and do_all:
-        raise click.UsageError(_("Give a dataset or --all, not both."))
-    cfg = _cfg(config_path)
-    candidates = repartition_candidates(cfg)
-    if not dataset and not do_all:
-        _emit({"needs_repartition": candidates})
-        return
-    results = []
-    for name in [dataset.lower()] if dataset else candidates:
-        try:
-            res = repartition_dataset(cfg, name, dry_run=not apply)
-        except RepartitionError as exc:
-            raise click.ClickException(str(exc)) from exc
-        results.append(
-            {
-                "dataset": res.dataset,
-                "changed": res.changed,
-                "rows": res.rows,
-                "files": f"{res.files_before} -> {res.files_after}",
-                "partitions": f"{res.partitions_before} -> {res.partitions_after}",
-                "mb": f"{res.bytes_before / 1e6:.1f} -> {res.bytes_after / 1e6:.1f}",
-                "mb_saved": round(res.bytes_saved / 1e6, 1),
-            }
-        )
-    _emit({"applied": apply, "results": results})
 
 
 # Each of these used to be a mode flag on `cne backfill`, valid for one dataset,

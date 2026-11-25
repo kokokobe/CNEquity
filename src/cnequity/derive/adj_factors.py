@@ -22,10 +22,9 @@ from cnequity.domain.findings import finding
 from cnequity.domain.rate_limit import source_request
 from cnequity.domain.schemas import with_provenance
 from cnequity.domain.symbols import is_cdr_symbol, parse_symbol
-from cnequity.file_lock import lake_mutation_lock
+from cnequity.meta_layout import DECISIONS
 from cnequity.progress import sweep_progress
 from cnequity.storage.atomic import write_parquet_atomic
-from cnequity.storage.parquet import CuratedWriter
 from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
@@ -35,7 +34,7 @@ logger = logging.getLogger(__name__)
 # here escapes the changed-during-calculation and partial-input guards.
 INPUTS = ("daily_bars", "corporate_actions", "instruments", "share_structure")
 
-# Only hfq is persisted; qfq is derived at query time (ADR-0004).
+# Only hfq is persisted; qfq is derived at query time.
 STORED_ADJUST_TYPE = "hfq"
 #: The declared backup vendor for this dataset. Rows it produced say so.
 BACKUP_SOURCE = "baostock"
@@ -147,12 +146,14 @@ def _adj_factors_watermark(config: Config) -> date | None:
 
 def _retry_symbols(config: Config) -> set[str]:
     """Symbols whose uncached fetch failed on a prior derive run."""
-    return StateStore(config.meta_root).get_string_set("adj_factors", _RETRY_STATE_FIELD)
+    return StateStore(config.meta_root, DECISIONS).get_string_set("adj_factors", _RETRY_STATE_FIELD)
 
 
 def _source_unavailable_symbols(config: Config) -> set[str]:
     """Symbols with an explicit, permanent source-unavailable classification."""
-    return StateStore(config.meta_root).get_string_set("adj_factors", _UNAVAILABLE_STATE_FIELD)
+    return StateStore(config.meta_root, DECISIONS).get_string_set(
+        "adj_factors", _UNAVAILABLE_STATE_FIELD
+    )
 
 
 def _update_retry_symbols(
@@ -169,7 +170,7 @@ def _update_retry_symbols(
     the symbol-level retry intent is persisted separately.
     """
     remaining = (previous - succeeded) | failed
-    StateStore(config.meta_root).set_string_set(
+    StateStore(config.meta_root, DECISIONS).set_string_set(
         "adj_factors",
         _RETRY_STATE_FIELD,
         remaining,
@@ -185,7 +186,7 @@ def _update_source_unavailable_symbols(
 ) -> None:
     """Persist explicit source gaps without turning them into retry storms."""
     remaining = (previous - succeeded) | newly_unavailable
-    StateStore(config.meta_root).set_string_set(
+    StateStore(config.meta_root, DECISIONS).set_string_set(
         "adj_factors",
         _UNAVAILABLE_STATE_FIELD,
         remaining,
@@ -333,23 +334,14 @@ def _bars_missing_factor_partition(config: Config, watermark: date) -> pl.DataFr
 
 
 def _factor_partition_symbols(config: Config, day: date) -> set[str]:
-    """Symbols with an ``adj_factors`` row on *day*, in any partition layout."""
+    """Symbols with a published ``adj_factors`` row on *day*."""
     from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
     root = config.derived_root / "adj_factors"
-    part = root / f"trade_date={day.isoformat()}"
-    if dataset_has_parquet(part):
-        return {
-            symbol
-            for path in sorted(part.rglob("*.parquet"))
-            for symbol in pl.read_parquet(path, columns=["symbol"])["symbol"].to_list()
-        }
-    if not dataset_has_parquet(root, committed=False):
+    if not dataset_has_parquet(root):
         return set()
-    # Not a day directory: the day lives inside a coarser period. Read the same
-    # mutable tree the day path reads, filtered to the day.
     return set(
-        scan_parquet_root(root, partition_col="trade_date", start=day, end=day, committed=False)
+        scan_parquet_root(root, partition_col="trade_date", start=day, end=day)
         .filter(pl.col("trade_date") == day)
         .select("symbol")
         .unique()
@@ -399,8 +391,9 @@ def _overridden_symbols(config: Config) -> frozenset[str]:
     Read once per state change rather than once per symbol of a derive.
     """
     from cnequity.derive.factor_arbitration import source_overrides
+    from cnequity.meta_layout import DECISIONS
 
-    path = config.meta_root / "state" / "adj_factors.json"
+    path = config.meta_root / DECISIONS / "adj_factors.json"
     pointer = config.meta_root / "revisions" / "adj_factors" / "current.json"
     try:
         stamp = max(p.stat().st_mtime for p in (path, pointer) if p.exists())
@@ -427,36 +420,26 @@ def _save_cache(config: Config, symbol: str, adjust_type: str, factors: pl.DataF
     write_parquet_atomic(path, factors, compression="zstd")
 
 
-def _read_parquet_files(files: list[Path]) -> pl.DataFrame:
-    if not files:
-        return pl.DataFrame()
-    return pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
+def _symbols_dated(config: Config, dataset: str, column: str, trade_date: date) -> set[str]:
+    """Symbols whose published *dataset* row carries *trade_date* in *column*."""
+    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+
+    root = config.curated_root / dataset
+    if not dataset_has_parquet(root):
+        return set()
+    scan = scan_parquet_root(root)
+    if not {"symbol", column}.issubset(scan.collect_schema().names()):
+        return set()
+    found = scan.filter(pl.col(column) == trade_date).select("symbol").unique().collect()
+    return set(found["symbol"].to_list())
 
 
 def _corporate_action_symbols_on(config: Config, trade_date: date) -> set[str]:
-    root = config.curated_root / "corporate_actions"
-    if not root.exists():
-        return set()
-
-    part_files = list((root / f"ex_date={trade_date.isoformat()}").glob("**/*.parquet"))
-    files = part_files or list(root.glob("**/*.parquet"))
-    df = _read_parquet_files(files)
-    if df.is_empty() or not {"symbol", "ex_date"}.issubset(df.columns):
-        return set()
-    today = df.filter(pl.col("ex_date") == trade_date)
-    return set(today["symbol"].unique().to_list())
+    return _symbols_dated(config, "corporate_actions", "ex_date", trade_date)
 
 
 def _new_listing_symbols_on(config: Config, trade_date: date) -> set[str]:
-    root = config.curated_root / "instruments"
-    if not root.exists():
-        return set()
-
-    df = _read_parquet_files(list(root.glob("**/*.parquet")))
-    if df.is_empty() or not {"symbol", "list_date"}.issubset(df.columns):
-        return set()
-    listed = df.filter(pl.col("list_date") == trade_date)
-    return set(listed["symbol"].unique().to_list())
+    return _symbols_dated(config, "instruments", "list_date", trade_date)
 
 
 def _delisted_symbols(config: Config) -> set[str]:
@@ -2022,6 +2005,7 @@ def _write_adj_partitions(
     out: pl.DataFrame,
     *,
     replace: bool,
+    output,
 ) -> int:
     """Persist aligned factors. Append-only merges into existing partitions unless *replace*."""
     # query.__init__ imports this module for STORED_ADJUST_TYPE, so keep this
@@ -2031,7 +2015,6 @@ def _write_adj_partitions(
     from cnequity.domain.partitions import partition_value
     from cnequity.storage.parquet import write_partition_rows
 
-    writer = CuratedWriter(config.derived_root)
     total = 0
     # One group per partition in the registry's period: a day directory per
     # session, or a month file holding every session of the month. Replace
@@ -2045,17 +2028,14 @@ def _write_adj_partitions(
     for key, group in periods.partition_by("_period", as_dict=True).items():
         td_str = str(key[0] if isinstance(key, tuple) else key)
         group = group.drop("_period")
-        out_dir = config.derived_root / "adj_factors" / f"trade_date={td_str}"
-        out_dir.mkdir(parents=True, exist_ok=True)
+        label = f"trade_date={td_str}"
         if replace:
             merged = group
         else:
-            existing_files = sorted(out_dir.rglob("*.parquet"))
-            if existing_files:
-                existing = pl.concat(
-                    [pl.read_parquet(path) for path in existing_files],
-                    how="diagonal_relaxed",
-                )
+            # Read for the comparison only: most partitions hold every row
+            # already, and they must not be checked out to find that out.
+            existing = output.rows(label)
+            if existing is not None:
                 fresh = _rows_not_already_stored(group, existing)
                 total += group.height
                 if fresh.is_empty():
@@ -2066,6 +2046,7 @@ def _write_adj_partitions(
                     continue
                 # Rows for symbols the partition lacks go into a file of their
                 # own; only a file holding a changed symbol is rewritten.
+                out_dir = output.partition(label)
                 write_partition_rows(
                     fresh,
                     "adj_factors",
@@ -2079,7 +2060,7 @@ def _write_adj_partitions(
                 continue
             merged = group
         merged = dedupe_by_primary_key(merged, "adj_factors")
-        writer.write_partition("adj_factors", "trade_date", td_str, merged, "part-0.parquet")
+        output.write(label, merged, "part-0.parquet")
         total += group.height
     return total
 
@@ -2091,8 +2072,9 @@ def compute_adj_factors(
     refresh_symbols: list[str] | None = None,
     realign_symbols: list[str] | None = None,
     full: bool = False,
+    output,
 ) -> AdjFactorsResult:
-    """Derive hfq adj_factors (ADR-0004).
+    """Derive hfq adj_factors.
 
     Default path is append-only: only new trade_date partitions since the derived
     watermark are written, plus full-history merge for ex-date / new-listing /
@@ -2102,33 +2084,12 @@ def compute_adj_factors(
     only re-aligns their cached factors onto their full bar history — what a
     bar backfill needs, since it changes dates, not the factors themselves.
     """
-    # The derive reads existing partitions and then merges/replaces them.  It
-    # must not overlap compact, repartition, or another derive invocation.
-    with lake_mutation_lock(config.meta_root, blocking=True):
-        return _compute_adj_factors_locked(
-            config,
-            adjust_type,
-            refresh_symbols=refresh_symbols,
-            realign_symbols=realign_symbols,
-            full=full,
-        )
-
-
-def _compute_adj_factors_locked(
-    config: Config,
-    adjust_type: str | None = None,
-    *,
-    refresh_symbols: list[str] | None = None,
-    realign_symbols: list[str] | None = None,
-    full: bool = False,
-) -> AdjFactorsResult:
-    """Implementation of :func:`compute_adj_factors` under the mutation lock."""
     adjust_types = [adjust_type] if adjust_type else list(config.adj_factors_types)
     skipped = [t for t in adjust_types if t != STORED_ADJUST_TYPE]
     if skipped:
         logger.warning(
             "adj_factors: ignoring non-persisted adjust_types %s (only %s is stored; "
-            "derive qfq via load(..., adjust='qfq') — ADR-0004)",
+            "derive qfq via load(..., adjust='qfq'))",
             skipped,
             STORED_ADJUST_TYPE,
         )
@@ -2437,7 +2398,7 @@ def _compute_adj_factors_locked(
         # a frame can hold two. Keep what each row actually came from.
         out = out.with_columns(vendors.alias("source"))
 
-    total = _write_adj_partitions(config, out, replace=replace)
+    total = _write_adj_partitions(config, out, replace=replace, output=output)
     _update_retry_symbols(
         config,
         previous=retry_symbols,

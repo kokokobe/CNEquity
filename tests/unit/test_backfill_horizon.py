@@ -63,6 +63,29 @@ def test_a_dataset_without_a_limit_keeps_an_old_start():
     assert (window.start, finding) == (date(2001, 1, 1), None)
 
 
+def test_implicit_start_respects_the_lake_history_bounds(tmp_path):
+    from types import SimpleNamespace
+
+    from cnequity.config import Config
+    from cnequity.orchestrator.engine import JobEngine
+    from cnequity.run_scope import set_backfill
+
+    dataset = "daily_bars"
+    first, last = date(2026, 6, 1), date(2026, 6, 5)
+    requested_end = last + timedelta(days=7)
+    cfg = Config(
+        data_root=tmp_path,
+        history_from={dataset: first},
+        history_until={dataset: last},
+    )
+    set_backfill(cfg, active=True, end=requested_end)
+    scoped, _ = JobEngine._backfill_source_scope(
+        SimpleNamespace(config=cfg), dataset, requested_end
+    )
+
+    assert (backfill_of(scoped).start, backfill_of(scoped).end) == (first, last)
+
+
 def test_a_window_entirely_before_the_floor_is_a_capability_limit():
     from cnequity.orchestrator.outcomes import CapabilityLimitError
 
@@ -135,7 +158,7 @@ class FakeEngine:
     def _status(self, index: int) -> str:
         return "success"
 
-    def run_step(self, step, trade_date, run_id):
+    def run_step(self, step, trade_date, run_id, context=None):
         self.compacted.append(run_id)
         return {"rows_written": 10}
 
@@ -226,7 +249,7 @@ def test_finish_backfill_run_compacts_on_failure():
 
 def test_finish_backfill_run_surfaces_compact_warning():
     class WarningCompact(FakeEngine):
-        def run_step(self, step, trade_date, run_id):
+        def run_step(self, step, trade_date, run_id, context=None):
             self.compacted.append(run_id)
             return {"rows_written": 10, "status": "warning"}
 
@@ -235,7 +258,7 @@ def test_finish_backfill_run_surfaces_compact_warning():
 
     out = backfill_cmds._finish_backfill_run(engine, result)
 
-    assert out["status"] == "warning"
+    assert out["status"] == "degraded"
     assert engine.compacted == ["run-warning"]
 
 
@@ -505,19 +528,20 @@ def test_chunked_backfill_keeps_a_warning_status_across_later_successes(monkeypa
     )
     # A warning does not stop the sweep, and a later success must not paper
     # over the earlier warning.
-    assert result["status"] == "warning"
+    assert result["status"] == "degraded"
     assert len(result["slices"]) == 3
 
 
-def test_cli_backfill_takes_the_symbol_chunked_path_when_both_dates_given(monkeypatch):
-    import types
-
+def test_cli_backfill_takes_the_symbol_chunked_path_when_both_dates_given(tmp_path, monkeypatch):
     from click.testing import CliRunner
+
+    from cnequity.config import Config
 
     monkeypatch.setattr(backfill_cmds, "JobEngine", FakeEngine)
     symbols = [f"{i:06d}.SH" for i in range(250)]
     monkeypatch.setattr("cnequity.steps.intraday.resolve_scope", lambda _cfg: symbols)
-    cfg = types.SimpleNamespace(
+    cfg = Config(
+        data_root=tmp_path,
         minute_bars_scope="index:000300.SH",
         minute_bars_symbols=[],
         minute_bars_enabled=True,

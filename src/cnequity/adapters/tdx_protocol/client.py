@@ -12,10 +12,7 @@ from pathlib import Path
 
 import polars as pl
 
-from cnequity.adapters.calendar.exchange_calendar import (
-    build_trading_calendar,
-    ensure_seed_csv,
-)
+from cnequity.adapters.calendar.exchange_calendar import build_trading_calendar
 from cnequity.adapters.eastmoney.corporate_actions import fetch_corporate_actions_eastmoney
 from cnequity.adapters.eastmoney.trading_status import fetch_trading_status_eastmoney
 from cnequity.adapters.tdx_protocol.bars import fetch_bars_paginated
@@ -40,6 +37,7 @@ from cnequity.domain.symbols import (
 )
 from cnequity.run_scope import backfill_of
 from cnequity.storage.raw_archive import RawArchiveError
+from equitylake_core.lock import LockIOError, LockUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +326,8 @@ def _connect_with_retry(
     for attempt in range(_CONNECT_RETRY_ATTEMPTS):
         try:
             return _quotes_client(config, markets=markets)
+        except (LockIOError, LockUnavailable):
+            raise
         except Exception as exc:  # noqa: BLE001 — retried, then re-raised as-is
             last_exc = exc
             if attempt + 1 < _CONNECT_RETRY_ATTEMPTS:
@@ -711,15 +711,16 @@ def fetch_trading_calendar(
     allow_mock: bool = False,
     curated_root: Path | None = None,
     seed_path: Path | None = None,
+    known: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     wait_spec(rate_limit)
     try:
-        ensure_seed_csv(seed_path)
         return build_trading_calendar(
             start,
             end,
             seed_path=seed_path,
             curated_root=curated_root,
+            known=known,
         )
     except Exception as exc:
         reason = f"calendar seed load failed: {exc}"

@@ -7,6 +7,7 @@ import polars as pl
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
+from tests.legacy_lake import commit_generation
 
 from cnequity.cli.main import cli
 from cnequity.config import Config
@@ -23,7 +24,8 @@ def web(tmp_path, monkeypatch):
     source.parent.mkdir(parents=True)
     for i in range(7):
         pl.DataFrame({"close": [float(i)]}).write_parquet(source)
-        writer.commit(
+        commit_generation(
+            writer,
             "daily_bars",
             run_id=str(i),
             changed_files=[source],
@@ -232,7 +234,6 @@ def test_staging_browser_confirmation_is_selected_and_leaves_incomplete_batches(
         "resume",
         "run_lock",
         "symlink",
-        "reference",
         "lake_identity",
     ],
 )
@@ -256,13 +257,6 @@ def test_staging_rechecks_all_selected_objects_before_deletion(web, change):
         Manifest(cfg.manifest_path).resume_run(second)
     elif change == "symlink":
         (path / "link").symlink_to(first_path, target_is_directory=True)
-    elif change == "reference":
-        registered = cfg.data_root / "research"
-        registered.mkdir()
-        registry = store.registry()
-        registry["reference_roots"] = [{"path": str(registered), "exclude": []}]
-        store._save(registry)
-        (registered / "new-reference.json").write_text("{}")
     elif change == "lake_identity":
         registry = store.registry()
         registry["lake_id"] = "another-lake"

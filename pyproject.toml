@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cnequity"
-version = "0.24.0"
+version = "0.25.0"
 description = "开源 A 股本地数据湖，用于量化研究、回测与 AI Agent | Open-source, self-hosted China A-share data lake for quant research, backtesting and AI agents"
 # Short PyPI page (absolute links only). GitHub keeps README.md / README.en.md.
 readme = "README.pypi.md"
@@ -64,7 +64,7 @@ dependencies = [
   "httpx>=0.25",
   # Chrome TLS impersonation for push2his (plain httpx often gets Empty reply overseas).
   "curl_cffi>=0.7",
-  "polars>=1.0",
+  "polars>=1.32",
   # Option pricing (domain/option_pricing.py) vectorises Black-76 and BAW over
   # a session's strikes. Already present through pandas; declared because the
   # lake now imports it directly.
@@ -93,8 +93,6 @@ dependencies = [
   "pandas>=2.0",
   "openpyxl>=3.0",
   "xlrd>=2.0",
-  # stdlib tomllib is 3.11+; config loader falls back to tomli on 3.10.
-  "tomli>=2; python_version < '3.11'",
   # `cne serve` — the read-only lake dashboard. FastAPI earns its ~8 packages on
   # the response models and the OpenAPI page they generate: /api/docs is the
   # API reference, so it cannot drift from the handlers, and the same models are
@@ -115,7 +113,6 @@ dependencies = [
 [dependency-groups]
 dev = [
   "pytest>=8.0",
-  "pytest-cov>=5.0",
   "pytest-timeout>=2.3",
   # Pinned to a minor line: CI runs `ruff format --check`, and the formatter's
   # line-wrapping changes between minors, so an unpinned `ruff>=0.4` turns any
@@ -125,6 +122,9 @@ dev = [
   # `pre-commit install` once per clone; see .pre-commit-config.yaml.
   "pre-commit>=3.5",
   "pytest-randomly>=5.0.0",
+  # Runs the unit suite on every core (`pytest tests/unit -n auto`): serially it
+  # takes about 40 minutes, which is too slow to run before every commit.
+  "pytest-xdist>=3.6",
   # Extracts and compiles the translation catalog (scripts/dev/i18n_catalog.py);
   # the installed package reads the compiled .mo with the standard library.
   "babel>=2.14",
@@ -153,12 +153,11 @@ where = ["src"]
 # Python modules.  Ship this release's contract alongside the installed policy
 # so an offline consumer can retain the exact contract it was built with; no
 # code reads it.  Earlier contracts stay in the repository and the sdist.
-"share/cnequity/contracts" = ["contracts/v0.24.0.json"]
+"share/cnequity/contracts" = ["contracts/v0.25.0.json"]
 
 [tool.setuptools.package-data]
 cnequity = [
     "py.typed",
-    "adapters/calendar/seeds/*.csv",
     "adapters/cni/seeds/*.json",
     "adapters/exchange/seeds/*.json",
     # Required by BSE symbol migration and full-lake audits on installed wheels.
@@ -233,16 +232,17 @@ ignore = ["E501"]
 "scripts/**/*.py" = ["E402"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["cnequity"]
+known-first-party = ["cnequity", "equitylake_core"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 # Network probes run only with `-m network`.
-# Random order is opt-in (`-p randomly`): CI runs one shuffled pass to catch
-# tests that only pass after another test has set shared state.
+# Random order is opt-in (`-p randomly`). The weekly workflow runs one shuffled
+# unit pass; pull requests stay in collection order so a failure stays readable.
 addopts = "-ra -m 'not network' -p no:randomly"
-# Fail loud on a hung test instead of blocking the whole suite and leaving an
-# orphaned process behind. The full suite runs in ~10s; 120s is generous slack.
+# Fail loud on a hung test instead of blocking the suite and leaving an
+# orphaned process behind. 120s is slack for one test, not the whole session.
 # `thread` method dumps a traceback pinpointing where the hang occurred.
 timeout = 120
 timeout_method = "thread"
@@ -251,44 +251,10 @@ markers = [
   "network: tests that require outbound network access",
 ]
 # A warning in the run output should mean something went unexpectedly wrong.
-# Two kinds were drowning that signal: ~30 tests exercise the deprecated
-# `universe="all_a"` alias *on purpose* — that is what they are for, so the
-# warning they raise is the expected result, not a defect — and starlette's
-# TestClient announces an httpx2 preference on import. Silence both by name,
-# never broadly: anything else still surfaces, and an unexpected
-# DeprecationWarning is still visible.
+# Starlette's TestClient announces an httpx2 preference on import; silence it by
+# message, never broadly, so anything unexpected still surfaces.
 filterwarnings = [
-  "ignore:universe='all_a' is a deprecated compatibility alias:DeprecationWarning",
   # Starlette raises its own warning class, not DeprecationWarning, and does so
   # at import time — match on the message alone.
   "ignore:Using `httpx` with `starlette.testclient` is deprecated",
 ]
-
-[tool.coverage.run]
-source = ["cnequity"]
-branch = true
-# Vendored upstream (tdxpy, MIT). Same boundary as ruff extend-exclude, and the
-# same three exceptions: `_wire/__init__.py` and the two transaction parsers are
-# first-party code that happens to sit in the vendored tree, so they are
-# measured like everything else. Omitting them hid the one place in this package
-# where a parsing regression corrupts every later row of a page.
-omit = [
-  "*/adapters/tdx_protocol/_wire/constants.py",
-  "*/adapters/tdx_protocol/_wire/exceptions.py",
-  "*/adapters/tdx_protocol/_wire/heartbeat.py",
-  "*/adapters/tdx_protocol/_wire/helper.py",
-  "*/adapters/tdx_protocol/_wire/logger.py",
-  "*/adapters/tdx_protocol/_wire/socket_client.py",
-  "*/adapters/tdx_protocol/_wire/parser/base.py",
-  "*/adapters/tdx_protocol/_wire/parser/raw_parser.py",
-  "*/adapters/tdx_protocol/_wire/parser/setup_commands.py",
-  "*/adapters/tdx_protocol/_wire/parser/std/get_index_bars.py",
-  "*/adapters/tdx_protocol/_wire/parser/std/get_security_bars.py",
-  "*/adapters/tdx_protocol/_wire/parser/std/get_security_count.py",
-  "*/adapters/tdx_protocol/_wire/parser/std/get_security_list.py",
-  "*/adapters/tdx_protocol/_wire/parser/std/get_xdxr_info.py",
-]
-
-[tool.coverage.report]
-show_missing = true
-skip_empty = true

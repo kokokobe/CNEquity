@@ -9,7 +9,7 @@ writes to ``meta/source_snapshots`` and never to curated, so it only feeds the
 arbitration checks in `cne audit`. ``backfill`` and ``repair-bars`` change what
 the lake holds and are gated separately, on ``[sources.ths_official].backfill``.
 
-See ``docs/zh/getting-started/configuration.md`` (THS 官方接口) for the user-facing boundaries these
+See ``docs/zh/datasets/catalog.md`` for the user-facing boundaries these
 commands act on.
 """
 
@@ -75,7 +75,7 @@ def _run_outcome(result: dict) -> tuple[str, int, int]:
         status = "success"
     failures = int(result.get("failed_symbols") or 0) + int(result.get("failed") or 0)
     if status == "success" and failures:
-        status = "warning"
+        status = "degraded"
     rows_written = int(result.get("rows_written") or 0)
     rows_read = int(result.get("rows_read") or result.get("rows_fetched") or rows_written)
     return status, rows_read, rows_written
@@ -106,7 +106,7 @@ def _staged_run(cfg, job_name: str, prefix: str, metadata: dict, *, record: bool
         # A dry run stages nothing, so there is nothing for a run to account for.
         yield run_id, outcome
         return
-    manifest = Manifest(cfg.manifest_path)
+    manifest = Manifest(cfg.manifest_path, config=cfg)
     manifest.start_run(job_name, metadata, run_id=run_id)
     try:
         yield run_id, outcome
@@ -146,7 +146,7 @@ def _publish_staged(cfg, run_id: str, result: dict, *, applied: bool = True) -> 
     "--sample", default=400, show_default=True, help=N_("Number of securities to sample for bars.")
 )
 def ths_snapshot(config_path: str, what: str, days: int, sample: int):
-    """Capture peer-source snapshots for audit arbitration, without overwriting curated data.
+    """Capture peer-source snapshots for audit arbitration, without overwriting published data.
 
     Corporate actions prefer the full-history file; daily bars are sampled per --sample.
     These operations call the configured keyed API; with no snapshot, the matching

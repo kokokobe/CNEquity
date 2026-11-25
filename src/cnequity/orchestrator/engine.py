@@ -50,10 +50,12 @@ from cnequity.orchestrator.outcomes import (
     COMPLETION_FLAGS,
     PARTIAL_FAILURE_KEYS,
     SOURCE_LIMIT_REASONS,
+    STEP_STATUSES,
     CapabilityLimitError,
     InputUnavailableError,
     execution_settled,
     result_is_usable,
+    status_word,
     step_outcome,
 )
 from cnequity.orchestrator.registry import get_step, receipt_dataset
@@ -74,7 +76,7 @@ logger = logging.getLogger(__name__)
 # Step outcomes as the terminal names them; the log file keeps these words.
 STEP_STATUS_WORDS = (
     NP_("step status", "success"),
-    NP_("step status", "warning"),
+    NP_("step status", "degraded"),
     NP_("step status", "failed"),
     NP_("step status", "skipped"),
 )
@@ -193,7 +195,7 @@ class JobEngine:
 
     def __init__(self, config: Config):
         self.config = config
-        self.manifest = Manifest(config.manifest_path)
+        self.manifest = Manifest(config.manifest_path, config=config)
 
     def run_job(
         self,
@@ -215,6 +217,16 @@ class JobEngine:
         from cnequity.fd_limit import raise_open_file_limit
 
         raise_open_file_limit()
+
+        # Before anything is fetched: a lake that has not moved onto its
+        # catalog cannot publish what this run would bring in.
+        from cnequity.storage.catalog_migration import require_catalog_lake
+
+        require_catalog_lake(self.config)
+        # Nor fetch into a disk below [storage.free_space].stop_gb.
+        from cnequity.storage.free_space import require_free_space
+
+        require_free_space(self.config)
 
         if run_id and retry_failed_only:
             return self._retry_run(run_id, trade_date)
@@ -239,10 +251,11 @@ class JobEngine:
                 job_name,
                 {"trade_date": trade_date.isoformat(), "backfill": backfill},
             )
-            self.manifest.finish_run(skip_run_id, "skipped_non_trading_day")
+            self.manifest.finish_run(skip_run_id, "skipped", reason_code="non_trading_day")
             return {
                 "run_id": skip_run_id,
-                "status": "skipped_non_trading_day",
+                "status": "skipped",
+                "reason_code": "non_trading_day",
                 "trade_date": trade_date.isoformat(),
             }
 
@@ -300,6 +313,7 @@ class JobEngine:
             # status` showed a ghost. The kernel releases this the moment the
             # process dies, which is exactly the signal that was missing.
             stack.enter_context(self._run_lock(run_id))
+            logger.info(N_("Run %s: %s for %s"), run_id, job_name, trade_date)
 
             context: dict[str, Any] = {"run_id": run_id, "trade_date": trade_date}
             results: list[dict[str, Any]] = []
@@ -348,9 +362,7 @@ class JobEngine:
                 if had_error:
                     fallback_status = "failed"
                 elif had_warning:
-                    # Step-level ``warning`` remains the retry/batch spelling;
-                    # the public run contract calls this usable-but-degraded.
-                    fallback_status = "warning"
+                    fallback_status = "degraded"
                 else:
                     fallback_status = "success"
                 status = self._overall_status(run_id, fallback_status)
@@ -372,6 +384,9 @@ class JobEngine:
                     "results": results,
                     "rows_read": total_read,
                     "rows_written": total_written,
+                    # A caller that compacts the run itself (`cne backfill`)
+                    # hands these on: compact records the answers in them.
+                    "audit_findings": list(context.get("audit_findings") or ()),
                 }
             except (KeyboardInterrupt, SystemExit):
                 # Independent of `finalize_run`. That flag says who closes the
@@ -447,7 +462,8 @@ class JobEngine:
         `cne status` describing a process that had already exited.
         """
         try:
-            return self._run_step(name, trade_date, run_id, context or {})
+            with self._run_lock(run_id):
+                return self._run_step(name, trade_date, run_id, context or {})
         except (KeyboardInterrupt, SystemExit):
             self.manifest.interrupt_run(run_id, error_message="interrupted by operator")
             raise
@@ -505,7 +521,7 @@ class JobEngine:
     # with finer detail than the engine has here — partial-fetch ratios and
     # audit finding counts. The engine only backfills a receipt they could not
     # write themselves. ``compact`` is not in this set: its engine marker uses
-    # the ``("compact", "compact")`` key, which ``_compact_locked`` never
+    # the ``("compact", "compact")`` key, which compact never
     # writes, so there is no double write to suppress.
     _SELF_RECORDING_STEPS = frozenset({"audit", "derive_adj_factors", "derive_industry_index"})
 
@@ -531,12 +547,7 @@ class JobEngine:
             # per-dataset loop starts.
             stages = ("compact",)
             dataset = "compact"
-        elif name in {
-            "derive_adj_factors",
-            "derive_industry_index",
-            "derive_futures_continuous",
-            "derive_option_greeks",
-        }:
+        elif name.startswith("derive_"):
             stages = ("derive",)
         else:
             # A step result is the final outcome of both source fetch and
@@ -592,7 +603,11 @@ class JobEngine:
         error_code = type(error).__name__ if error is not None else None
         error_message = str(error) if error is not None else None
         raw_status = status
-        if status not in {"success", "warning", "failed", "skipped", "blocked", "degraded"}:
+        try:
+            status = status_word(status)
+        except ValueError:
+            status = "failed"
+        if status not in STEP_STATUSES:
             status = "failed"
             error_code = error_code or "InvalidStepStatus"
             error_message = error_message or f"invalid step status {raw_status!r}"
@@ -623,13 +638,8 @@ class JobEngine:
         if aggregate["results"]:
             return aggregate["status"]
         # Runs created before ``dataset_results`` was introduced have no
-        # logical receipts. Preserve their outcome while translating the old
-        # warning spelling to the public degraded spelling.
-        if fallback == "warning":
-            return "degraded"
-        if fallback in {"success", "failed", "degraded"}:
-            return fallback
-        return fallback
+        # logical receipts; their own outcome stands.
+        return status_word(fallback)
 
     @contextlib.contextmanager
     def _optional_job_lock(self, lock_name: str | None):
@@ -642,7 +652,13 @@ class JobEngine:
     @contextlib.contextmanager
     def _run_lock(self, run_id: str):
         """Hold one run lock across nested init phase/retry calls."""
-        with reentrant_run_lock(self.config.meta_root, run_id):
+        from cnequity.storage.catalog_bridge import lake_root
+        from equitylake_core.lock import lake_operation
+
+        with (
+            lake_operation(lake_root(self.config)),
+            reentrant_run_lock(self.config.meta_root, run_id),
+        ):
             yield
 
     def _run_wave(
@@ -668,7 +684,7 @@ class JobEngine:
             total_written += result.get("rows_written", 0)
             step_status = result.get("status", "success")
             had_error = had_error or step_status == "failed"
-            had_warning = had_warning or step_status == "warning"
+            had_warning = had_warning or step_status == "degraded"
             updates = result.get("context_updates")
             if updates:
                 with context_lock:
@@ -725,6 +741,7 @@ class JobEngine:
             )
 
         t0 = time.perf_counter()
+        request_meter = None
         try:
             from cnequity.query.parquet_scan import dataset_has_parquet
             from cnequity.storage.read_context import read_root
@@ -764,18 +781,16 @@ class JobEngine:
                 reported.setdefault("requests", request_meter.requests)
                 if request_meter.request_retries:
                     reported.setdefault("request_retries", request_meter.request_retries)
-            step_status = out.pop("status", "success")
-            if step_status not in {
-                "success",
-                "warning",
-                "failed",
-                "skipped",
-                "blocked",
-                "degraded",
-            }:
+            # A step may still say ``warning`` (``degraded``'s old spelling).
+            returned = out.pop("status", "success")
+            try:
+                step_status = status_word(returned)
+            except ValueError:
+                raise ValueError(f"step {name} returned invalid status {returned!r}") from None
+            if step_status not in STEP_STATUSES:
                 raise ValueError(f"step {name} returned invalid status {step_status!r}")
             can_degrade = (
-                step_status in {"success", "warning", "degraded"}
+                step_status in {"success", "degraded"}
                 and step_outcome(step_status, out).execution_status == "completed"
             )
             if scope_limit:
@@ -783,7 +798,7 @@ class JobEngine:
                 out["requested_scope"] = scope_limit["requested_scope"]
                 out["effective_scope"] = scope_limit["effective_scope"]
                 if can_degrade:
-                    step_status = "warning"
+                    step_status = "degraded"
                     out["reason_code"] = "capability_limit"
                 out.setdefault("context_updates", {}).setdefault("audit_findings", []).append(
                     scope_limit
@@ -791,7 +806,7 @@ class JobEngine:
             if source_gaps:
                 out["coverage_status"] = "partial"
                 if can_degrade:
-                    step_status = "warning"
+                    step_status = "degraded"
                     out["reason_code"] = "source_scope_incomplete"
                 out.setdefault("context_updates", {}).setdefault("audit_findings", []).extend(
                     source_gaps
@@ -800,12 +815,12 @@ class JobEngine:
             if recovery and recovery.get("coverage_status") == "partial":
                 out["coverage_status"] = "partial"
                 if can_degrade:
-                    step_status = "warning"
+                    step_status = "degraded"
                     out["reason_code"] = "delisted_source_unavailable"
                 out.setdefault("context_updates", {})["init_delisted_recovery"] = recovery
             elapsed = time.perf_counter() - t0
             if step_status == "success" and _has_partial_failures(out):
-                step_status = "warning"
+                step_status = "degraded"
             step_metrics = self._step_metrics(out)
             outcome = step_outcome(
                 step_status,
@@ -814,7 +829,7 @@ class JobEngine:
             )
             out.update(outcome.to_dict())
             if step_status == "failed" and outcome.reason_code in SOURCE_LIMIT_REASONS:
-                step_status = "warning"
+                step_status = "degraded"
             request_retry_count = self._request_retry_count(step_metrics)
             if not uses_worker_batches:
                 physical_dataset = out.get("dataset")
@@ -850,6 +865,7 @@ class JobEngine:
                     request_retry_count=request_retry_count,
                     execution_status=outcome.execution_status,
                     reason_code=outcome.reason_code,
+                    source_routes=request_meter.routes() if request_meter else None,
                 )
                 if step_status == "success" and retry_of:
                     self.manifest.supersede_batches(
@@ -915,6 +931,7 @@ class JobEngine:
                     retry_count=1 if retry_of else None,
                     execution_status=outcome.execution_status,
                     reason_code=outcome.reason_code,
+                    source_routes=request_meter.routes() if request_meter else None,
                 )
             self._record_step_result(
                 name=name,
@@ -937,7 +954,7 @@ class JobEngine:
             if outcome.execution_status == "skipped":
                 status = "skipped"
             elif outcome.reason_code in SOURCE_LIMIT_REASONS:
-                status = "warning"
+                status = "degraded"
             else:
                 status = "failed"
             return {
@@ -960,9 +977,11 @@ class JobEngine:
             )
         start = backfill_of(self.config).start
         end = backfill_of(self.config).end or trade_date
-        floor = spec.earliest_available(shanghai_today())
-        ceiling = spec.source_retired_date
-        lo = max(start, floor) if start and floor else start
+        floor, ceiling = spec.history_bounds(shanghai_today(), self.config)
+        if start is None:
+            lo = floor if name in self.config.history_from else None
+        else:
+            lo = max(start, floor or start)
         hi = min(end, ceiling) if ceiling else end
         if (floor and end < floor) or (lo and lo > hi):
             raise CapabilityLimitError(
@@ -979,7 +998,7 @@ class JobEngine:
             "dataset": name,
             "severity": "warning",
             "check": "source_scope_incomplete",
-            "message": f"{name}: requested history exceeds source capability; fetching {lo}..{hi}",
+            "message": f"{name}: requested history exceeds available lake scope; fetching {lo}..{hi}",
             "requested_scope": requested,
             "effective_scope": effective,
         }
@@ -1127,7 +1146,7 @@ class JobEngine:
                 )
                 self.manifest.finish_run(
                     child_id,
-                    "success" if complete else "warning",
+                    "success" if complete else "degraded",
                     rows_read=result.get("rows_read", 0),
                     rows_written=result.get("rows_written", 0),
                     error_message=None if complete else "init delisted recovery incomplete",
@@ -1398,8 +1417,8 @@ class JobEngine:
             return aggregate["status"]
         if counts.get("failed"):
             return "failed"
-        if counts.get("warning"):
-            return "warning"
+        if counts.get("degraded"):
+            return "degraded"
         return "failed"
 
     def _pending_retry_payload(
@@ -1541,7 +1560,7 @@ class JobEngine:
                 total_timeout[key] += int(result.get("batch_timeout", {}).get(key, 0))
             if result.get("retried", 0):
                 retry_passes += 1
-            if result["status"] not in {"failed", "warning", "degraded"}:
+            if result["status"] not in {"failed", "degraded"}:
                 break
 
             remaining = self._retryable_batches_with_worker_budget(run_id)
@@ -1628,7 +1647,7 @@ class JobEngine:
                 settled = all(
                     execution_settled(b) for b in self.manifest.get_batches_for_run(run_id)
                 )
-                if settled or (exhausted and status in {"failed", "warning", "degraded"}):
+                if settled or (exhausted and status in {"failed", "degraded"}):
                     if auto_finalize:
                         self.manifest.finish_run(run_id, status)
                     return {
@@ -1651,7 +1670,7 @@ class JobEngine:
                 # worker failures while a non-transient failure remains in the
                 # run. Preserve that overall failure instead of relabeling it
                 # as pending merely because this pass had nothing to retry.
-                if retry_batch_ids is not None and status in {"failed", "warning", "degraded"}:
+                if retry_batch_ids is not None and status in {"failed", "degraded"}:
                     pending["status"] = status
                     pending["retry_exhausted"] = exhausted
                 return pending
@@ -2117,7 +2136,11 @@ class JobEngine:
                 run_id, trade_date, context, force=True, steps=("compact",)
             )
             phase_results.append(
-                {"phase": "phase4_partial_compact", "status": "warning", "results": compact_results}
+                {
+                    "phase": "phase4_partial_compact",
+                    "status": "degraded",
+                    "results": compact_results,
+                }
             )
 
         status = self._finalize_init_run(

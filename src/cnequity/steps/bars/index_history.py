@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import polars as pl
@@ -20,7 +20,6 @@ from cnequity.steps.common import (
     load_curated_instruments,
     load_symbols,
 )
-from cnequity.storage.state import StateStore
 
 # 中证全指（.CSI）由 canonical 命名 .CSI；TDX 源不含它，缺失按缺口记录。
 INDEX_SCOPE_SYMBOLS = [f"{code}.{exchange}" for code, exchange in INDEX_SYMBOLS] + ["000985.CSI"]
@@ -106,10 +105,19 @@ def step_index_bars(config: Config, trade_date: date, run_id: str, context: dict
     from cnequity.steps.common import write_simple
 
     result = write_simple(config, run_id, "index_bars", df)
+    from cnequity.quality.planned_coverage import answer_finding
+
+    # A session some index is missing from is answered in part and stays
+    # owed; a clean one settles what an earlier run left partial.
+    short = {session for _, session in missing}
+    clean = set(list_trading_dates(config, start, end)) - short
+    findings = result.setdefault("context_updates", {}).setdefault("audit_findings", [])
+    asked = datetime.now(UTC)
+    if short:
+        findings.append(answer_finding("index_bars", short, asked, "partial"))
+    if clean:
+        findings.append(answer_finding("index_bars", clean, asked, "complete"))
     if missing:
-        StateStore(config.meta_root).record_outstanding_keys(
-            "index_bars", missing, run_id=run_id, reason="source_scope_incomplete"
-        )
         result.update(
             status="warning",
             coverage_status="partial",
@@ -184,7 +192,7 @@ def step_daily_bars_history(config: Config, trade_date: date, run_id: str, conte
     # "a session with no rows" in the next.
     end = last_session_on_or_before(config, backfill_of(config).end or date(2015, 12, 31))
     plan = _history_plan(config, start, end)
-    resume = set(context.get("_history_done") or [])
+    resume = set() if backfill_of(config).redo == "all" else set(context.get("_history_done") or [])
     if resume:
         plan = [p for p in plan if p[0] not in resume]
 

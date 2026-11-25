@@ -5,6 +5,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree, publish_folders
 
 from cnequity.config import Config
 from cnequity.quality.publication import check_repair_publication, evaluate_publication
@@ -12,6 +13,17 @@ from cnequity.query.reader import load
 from cnequity.steps.finalize import step_compact
 from cnequity.storage.parquet import StagingWriter
 from cnequity.storage.revisions import RevisionStore
+
+
+def _gate(cfg, run_id: str, day: date) -> dict:
+    """Run the gate on a checkout of daily_bars that changes nothing."""
+    from cnequity.storage.lake_write import LakeWrite
+
+    with LakeWrite(cfg, run_id) as write:
+        checkout = write.checkout("daily_bars")
+        return evaluate_publication(
+            cfg, run_id, day, {"daily_bars": checkout.root}, lake_write=write
+        )
 
 
 @pytest.mark.parametrize("backup_fails", [False, True])
@@ -23,8 +35,6 @@ def test_manifest_backup_closes_connections(tmp_path, monkeypatch, backup_fails)
     connection.execute("INSERT INTO receipt VALUES (42)")
     connection.commit()
     connection.close()
-    candidate = tmp_path / "candidate"
-    candidate.mkdir()
     connections = []
     connect = sqlite3.connect
 
@@ -50,11 +60,12 @@ def test_manifest_backup_closes_connections(tmp_path, monkeypatch, backup_fails)
     monkeypatch.setattr("cnequity.quality.publication.sqlite3.connect", tracked_connect)
     monkeypatch.setattr("cnequity.quality.publication._errors", errors)
     try:
-        report = evaluate_publication(cfg, "backup", date(2024, 6, 28), {"daily_bars": candidate})
+        report = _gate(cfg, "backup", date(2024, 6, 28))
         assert report["blocked"] is backup_fails
         if backup_fails:
             assert report["new_errors"][0]["message"] == "backup unavailable"
-        assert len(connections) == 2
+        # The manifest's two, and the ones that copy the lake catalog for the view.
+        assert len(connections) >= 2
         for connection in connections:
             with pytest.raises(sqlite3.ProgrammingError, match="closed"):
                 connection.execute("SELECT 1")
@@ -88,7 +99,8 @@ def test_candidate_audit_precedes_pointer_switch(tmp_path, monkeypatch, mode, ex
     path.parent.mkdir(parents=True)
     _bar(10.0, "2024-06-28T00:00:00Z").write_parquet(path)
     revisions = RevisionStore(cfg.meta_root, cfg.curated_root)
-    revisions.commit(
+    commit_tree(
+        revisions,
         "daily_bars",
         run_id="initial",
         changed_files=[path],
@@ -127,14 +139,14 @@ def test_candidate_audit_precedes_pointer_switch(tmp_path, monkeypatch, mode, ex
         assert pl.read_parquet(path)["close"].to_list() == [10.0]
 
 
-def test_full_audit_detects_corrupt_candidate_offline(tmp_path):
+def test_a_candidate_that_is_not_a_checkout_is_blocked(tmp_path):
     cfg = Config(data_root=tmp_path / "lake", publication_gate="block", lake_profile="sample")
     candidate = tmp_path / "candidate"
     candidate.mkdir()
-    (candidate / "part.parquet").write_bytes(b"not parquet")
-    report = evaluate_publication(cfg, "corrupt", date(2024, 6, 28), {"daily_bars": candidate})
+    report = evaluate_publication(cfg, "tree", date(2024, 6, 28), {"daily_bars": candidate})
     assert report["blocked"]
-    assert any(item["check"] == "schema_contract" for item in report["new_errors"])
+    assert report["new_errors"][0]["check"] == "candidate_audit_failed"
+    assert "checkout" in report["new_errors"][0]["message"]
 
 
 def test_audit_failure_cannot_publish_in_block_mode(tmp_path, monkeypatch):
@@ -144,9 +156,7 @@ def test_audit_failure_cannot_publish_in_block_mode(tmp_path, monkeypatch):
         raise RuntimeError("audit unavailable")
 
     monkeypatch.setattr("cnequity.quality.publication._errors", fail)
-    report = evaluate_publication(
-        cfg, "failure", date(2024, 6, 28), {"daily_bars": tmp_path / "missing"}
-    )
+    report = _gate(cfg, "failure", date(2024, 6, 28))
     assert report["blocked"]
     assert report["new_errors"][0]["check"] == "candidate_audit_failed"
 
@@ -182,26 +192,43 @@ def test_repair_reports_a_new_factor_action_contradiction_without_blocking(tmp_p
     )
     original.write_parquet(action)
     revisions = RevisionStore(cfg.meta_root, cfg.curated_root)
-    revisions.commit(
+    commit_tree(
+        revisions,
         "corporate_actions",
         run_id="initial",
         changed_files=[action],
         schema_version=1,
         contract_fingerprint="test",
     )
+    publish_folders(cfg, "adj_factors")
     old_id = revisions.latest("corporate_actions").revision_id
-    original.with_columns(pl.lit(before).alias("ex_date")).write_parquet(action)
     monkeypatch.setattr("cnequity.quality.publication._errors", lambda *args: [])
+    from cnequity.domain.datasets import granularity_for_dataset
+    from cnequity.storage.lake_write import LakeWrite
+    from cnequity.storage.parquet import _partition_values
 
-    report = check_repair_publication(
-        cfg, "corporate_actions", "repair", [action], symbols=frozenset({"600000.SH"})
-    )
+    moved = original.with_columns(pl.lit(before).alias("ex_date"))
+    with LakeWrite(cfg, "repair") as write:
+        checkout = write.checkout("corporate_actions")
+        for frame in (original, moved):
+            value = _partition_values(
+                frame, "ex_date", granularity_for_dataset("corporate_actions")
+            ).item()
+            checkout.rewrite(f"ex_date={value}", moved if frame is moved else frame.clear())
+        files = [path for found in checkout.changed().values() for path in found]
+        report = check_repair_publication(
+            cfg,
+            "corporate_actions",
+            "repair",
+            files,
+            symbols=frozenset({"600000.SH"}),
+            lake_write=write,
+        )
     assert not report["blocked"]
     assert report["factor_diagnostics"]["candidate"][0]["severity"] == "warning"
     assert report["factor_diagnostics"]["gate_impact"] == "none"
 
     assert revisions.latest("corporate_actions").revision_id == old_id
-    assert pl.read_parquet(action)["ex_date"].to_list() == [before]
     assert not list((cfg.data_root / "_quarantine").glob("corporate_actions-*"))
 
     # An empty action candidate still exposes the factor step it would orphan.
@@ -273,16 +300,19 @@ def test_publication_blocks_only_the_candidate_that_causes_the_error(tmp_path, m
     )
 
     def errors(view, day, scope=None):
-        bars = view.curated_root / "daily_bars"
-        files = list(bars.rglob("*.parquet")) if bars.exists() else []
-        if files and pl.read_parquet(files[0])["close"].item() == 20.0:
+        try:
+            closes = load("daily_bars", config=view)["close"].to_list()
+        except Exception:  # noqa: BLE001 - nothing published or staged yet
+            closes = []
+        if 20.0 in closes:
             return [{"dataset": "daily_bars", "severity": "error", "check": "bad_bar"}]
         return []
 
     monkeypatch.setattr("cnequity.quality.publication._errors", errors)
     result = step_compact(cfg, date(2024, 6, 28), "mixed", {})
 
-    assert not list((cfg.curated_root / "daily_bars").rglob("*.parquet"))
+    store = RevisionStore(cfg.meta_root, cfg.curated_root)
+    assert store.current_pointer("daily_bars") is None
     assert load("fund_flow", config=cfg).height == 1
     assert result["context_updates"]["compact_skipped_datasets"][0]["dataset"] == "daily_bars"
 
@@ -290,8 +320,6 @@ def test_publication_blocks_only_the_candidate_that_causes_the_error(tmp_path, m
 @pytest.mark.parametrize("new,blocked", [({"A": 1}, False), ({"C": 1}, True), ({"A": 3}, True)])
 def test_partial_repair_requires_per_key_non_regression(tmp_path, monkeypatch, new, blocked):
     cfg = Config(data_root=tmp_path / "lake", publication_gate="block")
-    candidate = tmp_path / "candidate"
-    candidate.mkdir()
 
     def finding(violations):
         return {
@@ -306,7 +334,7 @@ def test_partial_repair_requires_per_key_non_regression(tmp_path, monkeypatch, n
     baseline = [finding({"A": 2, "B": 1})]
     answers = iter([baseline, [finding(new)], baseline])
     monkeypatch.setattr("cnequity.quality.publication._errors", lambda *args: next(answers))
-    report = evaluate_publication(cfg, "repair", date(2026, 1, 1), {"daily_bars": candidate})
+    report = _gate(cfg, "repair", date(2026, 1, 1))
     assert report["blocked"] is blocked
 
 
@@ -335,12 +363,10 @@ def test_gate_compares_stable_issue_keys_not_whole_findings(
     tmp_path, monkeypatch, candidate, blocked
 ):
     cfg = Config(data_root=tmp_path / "lake", publication_gate="block")
-    source = tmp_path / "candidate"
-    source.mkdir()
     baseline = [{**_bad_rows(2), "message": "2 rows failed invariants", "sample": ["x", "y"]}]
     answers = iter([baseline, candidate, baseline])
     monkeypatch.setattr("cnequity.quality.publication._errors", lambda *args: next(answers))
-    report = evaluate_publication(cfg, "keys", date(2026, 1, 1), {"daily_bars": source})
+    report = _gate(cfg, "keys", date(2026, 1, 1))
     assert report["blocked"] is blocked
     changes = report["issue_changes"]
     if candidate == [_bad_rows(1)]:

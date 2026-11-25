@@ -20,7 +20,7 @@ Each series carries two cumulative adjustment factors, updated on a roll from
 the two contracts' settlements on T-1 (both known at that close):
 ``adj_ratio`` multiplies raw prices, ``adj_diff`` is added to them, and either
 makes the series continuous across rolls while leaving the earliest prices as
-published — the same direction ADR-0004 takes for equities. Divide by (or
+published — the same direction taken for equities. Divide by (or
 subtract) the latest factor at query time for the back-adjusted view.
 
 ``roll_yield`` on the main series is ``ln(main / second)`` over the gap between
@@ -203,13 +203,13 @@ def compute_futures_continuous(
             digits = "".join(ch for ch in code if ch.isdigit())[-4:]
             deliveries[symbol] = date(2000 + int(digits[:2]), int(digits[2:]), 1)
     if sessions is None:
-        from cnequity.domain.datasets import _is_exchange_session
+        from cnequity.domain.holidays_cn import exchange_may_open
 
         first, last = bars["trade_date"].min(), bars["trade_date"].max()
         sessions = [
             first + timedelta(days=i)
             for i in range((last - first).days + 1)
-            if _is_exchange_session(first + timedelta(days=i))
+            if exchange_may_open(first + timedelta(days=i))
         ]
     sessions = sorted(set(sessions))
     # The shared calendar can follow equity holidays while an exchange's
@@ -242,7 +242,7 @@ def _curated(config, dataset: str) -> pl.DataFrame | None:
     return dedupe_by_primary_key(scan.collect(), dataset)
 
 
-def derive_futures_continuous(config) -> dict:
+def derive_futures_continuous(config, *, output) -> dict:
     """Rebuild ``futures_continuous`` from curated bars and contracts.
 
     A full rebuild, not an increment: the adjustment factors are cumulative
@@ -251,9 +251,6 @@ def derive_futures_continuous(config) -> dict:
     """
     from cnequity.domain.datasets import DATASETS
     from cnequity.domain.schemas import validate_dataframe, with_provenance
-    from cnequity.file_lock import lake_mutation_lock
-    from cnequity.storage.parquet import CuratedWriter
-    from cnequity.storage.state import StateStore
 
     bars = _curated(config, "futures_bars")
     if bars is None or bars.is_empty():
@@ -278,30 +275,23 @@ def derive_futures_continuous(config) -> dict:
     frame = validate_dataframe(
         with_provenance(frame, source="derived", data_version="v1"), "futures_continuous"
     )
-    root = config.derived_root / "futures_continuous"
-    writer = CuratedWriter(config.derived_root)
-    with lake_mutation_lock(config.meta_root, blocking=True):
-        keep: set[str] = set()
-        for (period,), group in (
-            frame.with_columns(
-                pl.col("trade_date")
-                .map_elements(DATASETS["futures_continuous"].partition_for, return_dtype=pl.Utf8)
-                .alias("_p")
-            )
-            .partition_by("_p", as_dict=True)
-            .items()
-        ):
-            keep.add(f"{DATASETS['futures_continuous'].partition_col}={period}")
-            writer.write_partition(
-                "futures_continuous", "trade_date", period, group.drop("_p"), "part-000.parquet"
-            )
-        # A product that lost history in a rebuild must not keep stale months.
-        if root.exists():
-            for stale in root.iterdir():
-                if stale.is_dir() and stale.name not in keep:
-                    for path in stale.rglob("*.parquet"):
-                        path.unlink()
-        StateStore(config.meta_root).set_date("futures_continuous", frame["trade_date"].max())
+    keep: set[str] = set()
+    for (period,), group in (
+        frame.with_columns(
+            pl.col("trade_date")
+            .map_elements(DATASETS["futures_continuous"].partition_for, return_dtype=pl.Utf8)
+            .alias("_p")
+        )
+        .partition_by("_p", as_dict=True)
+        .items()
+    ):
+        label = f"{DATASETS['futures_continuous'].partition_col}={period}"
+        keep.add(label)
+        output.write(label, group.drop("_p"), "part-000.parquet")
+    # A product that lost history in a rebuild must not keep stale months.
+    for stale in output.labels():
+        if stale not in keep:
+            output.remove(stale)
     return {
         "rows": frame.height,
         "products": frame["symbol"].n_unique(),

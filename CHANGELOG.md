@@ -1,6 +1,96 @@
 # 更新日志
 
-这里记录面向用户的主要功能、修复与兼容性变化。历史版本中的命令名反映当时的接口；当前用法以 [CLI 参考](docs/zh/reference/cli.md)为准。升级前阅读[升级与兼容性](docs/zh/getting-started/installation.md#升级与兼容性)。
+这里记录面向用户的主要功能、修复与兼容性变化。历史版本中的命令名反映当时的接口；当前用法以 [联网与写入清单](docs/zh/reference/cli-surface.md)为准。升级前阅读[升级与兼容性](docs/zh/getting-started/installation.md#升级与兼容性)。
+
+## [0.25.0] — 2026-11-24 · 数据、修订和抓取台账全部收进湖目录，旧目录布局退役，升级需运行一次 `cne upgrade --apply`
+
+- **升级步骤（不兼容变更）：** 升级后运行一条命令：`cne upgrade --apply`（不加 `--apply` 先预览）。它先检查这台机器能不能完成升级（湖目录需要的 DuckDB 扩展、磁盘空间），检查未通过时停止迁移并报告原因；然后把湖的记录备份到 `backups/upgrade-<时间>/`，把每个已发布的数据集登记进湖目录、逐行核对，全部一致后才切换，再运行其余还欠的迁移（其中 `revision-records` 把修订记录导入湖目录，`drop-generations` 删除旧发布方式留下的目录，不可恢复，见下），全程显示进度。支持硬链接时链接数据文件，否则需要空间复制；中途停下可以重跑，从停下的地方继续。升级完成前 `cne run`、`cne backfill`、`cne derive`、`cne repair --apply` 都拒绝写入并提示运行 `cne upgrade`，读取不受影响，定时任务在升级后的下一次运行自动恢复。升级会清理旧布局，需要回退时使用升级前的数据副本。扩展首次使用自动下载；官方扩展站点连不上时设置 `EQUITYLAKE_EXTENSION_DIR` 或 `EQUITYLAKE_EXTENSION_MIRROR`。
+- **升级路线**：0.25.x 是能升级 0.24.0 及更早湖的最后一个版本系列。之后的版本只升级 0.25.0 起的湖格式；更早的湖先装 0.25.x 并完成 `cne upgrade --apply`，再继续升级。
+- 新增[升级到 0.25.0](https://rootsunc.github.io/CNEquity/getting-started/upgrade-0.25/) 页面：是否需要升级、升级前准备、步骤、每个迁移做什么、升级后需要调整的用法和出问题时怎么办。
+- 新迁移 `archive-held-revisions`（`cne upgrade` 会运行，排在 `drop-generations` 之后）：仍被保留（`cne storage hold` 或案例依赖）的 0.25.0 之前的修订，各自转进湖目录里的一张表，文件链接而不复制，逐行核对一致后删除旧目录和回执；之后按修订号读取同样从湖目录读。保留解除后，湖目录的保留清理会删掉这张表。此前它们一直留在 `meta/revisions/data` 下，只能从磁盘目录读。
+- **不兼容变更**：直接读 `curated/`、`derived/` 目录的外部工具请改用 `cne storage export`。升级会删除这两个目录下各数据集的文件。`[storage].publish` 不再决定发布方式（由湖自己的 `meta/storage.json` 决定），配置里保留它不会报错。
+- **不兼容变更**：快照（`cne snapshot create`）改为新格式：每个数据集只存一份当前修订的文件，修订号和修订 id 写进 manifest，不再附带指针、回执和一份代目录副本（此前湖目录里的数据集在快照里存了两份）。只能对已在湖目录上的湖建快照，旧湖先运行 `cne upgrade --apply`。`cne snapshot restore` 恢复出的是能直接写入的湖目录湖，每个数据集保留原来的修订号和修订 id，研究里按 `revision_map` 固定的读取在恢复后的湖上照样读得到。0.25.0 之前做的快照仍能校验和恢复：恢复时会自动登记旧格式的修订和只有 Parquet 文件的数据集，再清理旧布局。其余欠下的迁移（有的要联网）留给 `cne upgrade`。
+- **不兼容变更**：删除增量包命令 `cne snapshot delta create`、`verify`、`apply`。它逐字节比对 `curated/` 目录并读 `meta/revisions` 下的回执，这些在湖目录上都已不存在，在任何已升级的湖上都用不了；有保留登记的湖上它本来就拒绝运行。同步一个湖改用完整快照或 `cne storage export`。
+- 修复：配置了有效 Tushare 令牌后，所有 Tushare 数据集的回补逐日返回 404、一行都写不进（[#64](https://github.com/rootSunc/CNEquity/issues/64)）。请求改为按官方协议 POST 到 `api_url` 根地址、`api_name` 放在请求体里；此前请求 `{api_url}/{api_name}`，官方服务器对有效令牌返回 404，无效令牌则在认证这一步先被拒，所以一直看起来可用。自定义 `[sources.tushare].api_url` 的兼容中继不受影响。
+- 修复：按报告期（文本列）记水位的数据集（如 `financial_statement_items`）建快照时，校验把水位日期和文本报告期直接比较，报成“水位超过数据”而拒绝建快照。
+- 新增 `cne upgrade`：把较早版本建的湖一步升级到当前版本，取代「读更新日志、按顺序跑若干命令」。`cne doctor` 发现湖还欠迁移时也指向它。`cne migrate` 保留，用于单独预览或重跑某一个迁移；`lake-catalog` 迁移排在所有迁移最前面，不再是可选。
+- 所有写入都发布进湖目录（`lake/`），存储方式为「文件即分区」：湖里的数据文件就是写入方按数据集分区产出的文件，放在 `lake/data/main/<数据集>/<分区值>/` 下，一个文件只属于一个分区。发布时只登记新写的文件、整文件删除被替换的旧文件；取出分区是把现有文件硬链接出来，不复制。一个改动的分区在 0.24.0 的实验性湖目录里要写 3 到 4 遍（取出、合并、发布门预演、正式发布），现在只在合并时写一遍，分区里没被改到的文件原样保留。
+- 新建的湖直接从湖目录开始：`cne init` 建湖时记下发布进湖目录，第一次发布时创建目录库，不写代目录，也不需要升级。
+- 在 0.24.0 开启过实验性湖目录的湖，升级时会把由湖目录自己写的表重排成新布局（预览里的 `to_lay_out`），重排前后逐表核对行摘要一致，不一致就回滚。重排会临时增加磁盘占用，旧文件在保留期过后再清理。
+- 所有修复和派生都不再把整个数据集还原成工作目录：计划阶段直接读已发布的行，发布时只取出要改的分区，过发布门后在一个目录事务里替换。涉及全部 `cne repair` 修复和 `adj_factors`、`industry_index`、`futures_continuous`、`option_greeks`、`minute_bars_15m/30m/60m` 的派生（日更步骤和 `cne derive` 都是）。发布门拦下时已发布数据不变，取出的分区移到 `_quarantine/` 供检查。
+- 修复和派生不再在整个计算期间持有湖锁：读取、合并和发布门都不持锁，只有提交的一小段持锁。提交时若这次读过或要发布的数据集已被别的写入发布过，就拒绝并提示重跑，已发布数据不变。此前一次长的修复（如要联网取数的）会让同时运行的日更在发布时一直等待。
+- 全量重算的派生（如 `futures_continuous`）只发布内容真的变了的分区：重算出的行与已发布的行除 `fetched_at` 外完全相同时不再重写。此前每次重算都会因为取数时间不同而把所有分区重新发布一遍。
+- 发布门（`[quality].publication_gate`）和独立来源比对门（`revision_gate`）都可以和湖目录一起用。发布前把这次运行要改的分区照正式发布的方式登记进一份目录库的副本，审计读这份副本；副本只复制目录库，数据文件直接读湖里的，不复制也不重写。出现新增或加重的错误时，再逐个去掉候选数据集重新预演，只拦下造成错误的那个，其余照常发布。
+- 新增 `cne storage export <数据集…> --out <目录> [--start 日期] [--end 日期]`：把已发布的数据集导出成普通 Parquet，供直接读文件的工具使用。按日期分区的数据集导出到 `year=YYYY/month=M/` 目录，其余导出为一个文件；目标子目录非空时拒绝。行顺序不保证。
+- 分区文件一律按主键排序写出，按代码过滤的读取可以跳过行组。
+- 修复读取湖目录时每次都要读几百 KB：旧的同步记录表每行带着整个数据集的文件清单，任何读取要确认「目录里是哪个版本」都得读它。记录表改为存在目录库里按键读取；第一次写入时自动迁移。
+- 修复数据集只存在湖目录时几处读取找不到数据：退市后占位行、上市区间外的状态、停牌补录这几个修复读 `instruments`、`daily_bars` 是按目录找文件的，目录不存在就当作没有数据而静默不做事；复权因子派生判断「哪些代码当天还没有因子」读的是工作目录，没有工作目录时会把所有代码都当成缺因子；修复门的审计视图读不到只在湖目录里的数据集，会拦下所有 `cne repair --apply`。现在统一按已发布行读取。
+- 修复从湖目录读出的时间列带的是本机时区：目录连接现在固定为 UTC，读出的 `fetched_at` 等列与写入时一致，由时间推出的日期也不随机器所在时区变化。存储的时刻本身一直是正确的。
+- `cne storage catalog-retention` 报告的删除文件数改为清理前后实际减少的文件数。
+- 日更维护的元数据备份（`backups/meta-*.tar.gz`）现在包含湖目录数据库，存为 `lake/catalog.sqlite`：它记录着发布进湖目录的每个修订，此前不在备份里。用 SQLite 备份接口复制，运行中写入也能得到一致的副本；数据文件不在其中。
+- `cne storage catalog-retention --apply`（日更维护会运行）也删除写入中途崩溃留下、没有登记进湖目录的数据文件，同样等过 24 小时宽限期；只在已切换到湖目录的湖上、持湖锁时进行，输出新增 `orphans_deleted`。
+- 修复湖目录保留从不过期快照、旧文件越积越多：快照是全湖共享的，此前给每个数据集各留一个快照保住它最近的修订，一个很少更新的数据集会因此一直留着旧快照，连带别的表被替换掉的文件都删不掉，实际上一个快照都不过期。现在一个修订从发布起到它的表下一次变化之间的任一快照都能读它，保留时为尽量多的保留修订共用最新的那一个，并把这些修订的读取移过去（记在湖目录的 `_revision_reads` 里），按修订号固定的读取照常可用。新增 `[storage.retention].keep_days`（默认 7，0 为不限）：被替换的修订只有在这么多天内当过当前修订才保留，当前修订和被持有的修订始终保留。`cne storage catalog-retention` 输出新增 `keep_days` 和 `bytes_freed`（宽限期过后可删除的字节数）。
+- **不兼容变更**：保留（hold）只能有意登记：`cne storage hold`（新增 `--until 日期`，过了这一天自动解除并记入解除记录）或案例依赖。此前 `meta/` 和登记的笔记目录里任何文本文件只要出现修订号，该修订就被永久保留，扫描只增不减，快照清单、缓存、校验报告和审计笔记因此把大部分旧文件一直留在湖里；这些目录里的文件变动还会让清理和保留预览拒绝运行，直到重新登记。现在不再扫描，删除 `cne storage refresh`，`cne storage import` 只登记保留和案例，不再接受引用目录。新迁移 `explicit-holds`（`cne upgrade` 会运行，排在 `drop-generations` 之前）解除这些由文件引用得来的保留并逐条记录，手动保留和案例依赖不变；预览列出失去保护的修订、引用它们的目录，以及之后保留清理和 `drop-generations` 能释放的字节数。解除后被删掉的数据无法恢复，研究里需要长期按修订号读取的数据请先用 `cne storage hold` 登记。
+- 新增 `cne storage usage`（只读，`--json` 输出完整明细）：按部分列出数据根下的文件数、占用空间和删除后至少能释放的空间，并把湖数据文件按目录状态分成当前快照在用、为旧修订保留、已过期待删除、未登记四类。快照和演练副本是 APFS 克隆、与湖共享数据块，按文件大小相加（`du`）会把能释放的空间算多；在 macOS 上这里用文件系统自己的未共享字节数，硬链接只在所有链接都在同一部分时才计入。
+- 新增 `[storage.free_space]`（`warn_gb` 默认 50，`stop_gb` 默认 10，单位 GB，0 关闭）：湖所在磁盘可用空间低于 `warn_gb` 时，日更、回补和 `cne run maintain` 里的保留清理对被替换的修订只保留一天（当前修订和被持有的修订不受影响），`cne run maintain` 新增“磁盘可用空间”一节并判为失败；低于 `stop_gb` 时，运行、回补、派生和修复在取数或发布前拒绝开始并说明原因，避免把磁盘写满留下写了一半的目录库或检出。
+- Linux 上快照和演练副本改用 reflink 克隆：btrfs、XFS 等支持的文件系统上几乎不占额外空间，ext4 等不支持的仍整份复制。此前 Linux 上一律整份复制。
+- Windows 上运行指标记录进程的峰值内存，此前一直记为 0。
+- 配置文档新增[小内存和小磁盘的机器](https://rootsunc.github.io/CNEquity/getting-started/configuration/#small-machines)：4GB、8GB 内存和 50GB 左右磁盘上建议调整的设置，以及各文件系统上副本占用的空间。
+- `top_holders` 的日更不再按记录日回看 240 天。流通股东按公告日回看 30 天，全口径只取这些公告对应的记录日；回填仍按记录日分季扫描。取数时会记下每次请求、每 20 页的进度，以及每个记录日保留和因没有披露日而丢弃的行数。
+- 新迁移 `drop-generations`（由 `cne upgrade` 执行，**不可恢复**）：删除旧发布方式留下、湖目录已经取代的文件，即 `curated/` 和 `derived/` 下各数据集的目录、`meta/revisions/data` 下的代目录、`meta/revisions/<数据集>/` 下的指针和回执。用 `cne migrate --only drop-generations` 单独预览清理范围。被持有的修订（`cne storage hold`、案例依赖）的代目录和回执暂时留下，随后由 `archive-held-revisions` 转进湖目录并删除，按修订号读取不受影响；`curated/` 下不是数据集的目录、湖目录没有记录的数据集原样留下并列出。仍在直接读 `curated/`、`derived/` 的外部工具必须先改用 `cne storage export`。
+- 修复 `cne storage verify-catalog` 在还没有任何发布进湖目录的修订时报错（`_revisions` 表还没有摘要列）；现在返回 0 个修订。
+- 新迁移 `revision-records`（`cne upgrade` 会运行；完成前 `cne run`、`cne backfill`、`cne derive`、`cne repair --apply` 拒绝写入）：把每个已发布修订的回执记进湖目录，核对每个数据集的当前修订与指针一致后，读取修订改以湖目录为准，不再读 `meta/revisions` 下的指针和回执文件。
+- 新迁移 `legacy-datasets`（`cne upgrade` 会运行，排在 `revision-records` 之后）：0.24.0 及更早的离线样例湖、演示湖把数据直接写在 `curated/<数据集>/` 下、没有修订号，此前升级不登记它们，升级后读取仍能读到，但 `cne storage export`、快照和之后的写入都看不到这些数据。现在升级把这些目录发布进湖目录、核对行数后删除；已经升级过的湖再运行一次 `cne upgrade --apply` 即可补上。
+- **不兼容变更**：已切换到湖目录的湖（新建的湖，或升级完成 `revision-records` 的湖）只从湖目录读取已发布的数据：`load()`、`cne query` 与 MCP 的 SQL 视图、质量检查和派生都不再扫描 `curated/`、`derived/` 下的目录。湖目录没有记录的数据集一律视为没有数据，那里残留或手工放进去的文件不会再被读到；读取当前版本时湖目录答不出来就报错，不再退回旧的代目录。按修订号固定读取（`revision=`、研究里的 `revision_map`）仍可读到升级前被持有的旧修订：`archive-held-revisions` 完成后从湖目录读，此前从磁盘上的代目录读。尚未升级的 0.24 湖照旧从目录读取。
+- 修复：`cne backfill --profile delisted` 把 `delisting_events` 直接写进 `derived/delisting_events/` 目录，湖目录湖从不读那里，这一步的结果此前一直没有发布出去。现在它在自己的检出里合并（同一代码以新的分类为准）并发布进湖目录。
+- 已切换到湖目录的湖里，`curated/`、`derived/` 下不能再写入任何数据文件：写到那里的文件读不到，此前会静默"写成功"。写入方一律写进检出再发布；Python 里直接调用派生函数（`compute_adj_factors`、`derive_industry_index`、`derive_option_greeks`、`derive_futures_continuous`、`derive_minute_resample`）现在必须传入 `output`（运行 id 打开的 `DerivedOutput`），不再默认写进无人发布的目录。
+- 长时间运行的进程（`cne serve`、`cne mcp`）读多个湖时，只保留最近用到的少数几个湖目录连接，不再每读一个湖就多留一个（每个约占几十个线程）；修订记录的读取只用一个 DuckDB 线程。
+- 读取不再在尚未升级、或还没有任何发布的湖里建出 `lake/` 目录和 `lake/maintenance.lock`（此前 `cne query`、`cne status` 等只读命令都会建）；这类湖的读取改为锁住数据目录旁的 `lake.readers.lock`。`cne upgrade --apply` 会等正在进行的读取最多 30 秒，仍有进程在读写这个湖（`cne serve`、`cne mcp`、查询或定时任务）就停下并说明，什么都不改；升级完成后删掉这个锁文件。
+- `cne check` 在湖还欠升级时于结论处提示 `cne upgrade --apply`：读取不受影响，但写入（包括下一次日更）在升级前都会被拒绝。离线样例湖不再列出“欠着的键”并建议回补。
+- 发布不再写 `meta/revisions/<数据集>/` 下的指针（`current.json`）和回执文件：修订只记在湖目录里，和这次发布的数据在同一个事务里提交。此前发布要先写回执、提交目录、再移动指针，中途停下会留下没有发布的回执或落后的指针，要靠维护任务修正；现在发布要么完整生效，要么不留痕迹。已有的指针和回执文件由 `drop-generations` 迁移删除。
+- **不兼容变更**：`load_with_receipt()` 返回的 `revision_receipt` 和 `dataset_state()` 的 `revision_receipt`，对发布进湖目录的修订为 `None`（没有回执文件可指向）；修订号、修订 id、内容摘要等字段不变。`meta/state/<数据集>.json` 里不再有 `revision_receipt`、`revision_pointer` 两个字段。
+- **不兼容变更**：移除 `load(universe="all_a")`，传入会报错。改用 `profile="legacy_all_a"`，返回同样的行；需要严格证据的研究改用版本化股票池，如 `cn_a_sh_sz_research_v1`。`universe="all_a_sh_sz"` 和 MCP `query_bars` 的 `universe` 参数不变。
+- **不兼容变更**：移除 0.24.0 弃用的股票池函数第二名字 `get_universe_profile`、`list_profiles`、`show_profile`、`profile_json`，改用 `resolve_universe_profile`、`list_universe_profiles`、`show_universe_profile`；`load(universe_profile=...)` 也已移除，改用 `profile=...`。
+- 维护任务检查旧版状态文件中遗留的修订字段。现行修订由湖目录记录。
+- `cne storage` 的保留持有（hold）可以指向只存在湖目录里的修订；此前只认有回执文件或代目录的修订。
+- 发布门的预演视图不再靠复制指针文件决定读哪份数据：视图直接读自己那份目录库副本里的修订记录，预演发布后读到的就是预演结果。
+- 所有写入只走湖目录：删除了把数据集还原成工作目录、写代目录的旧发布路径，修复、派生和日更都只取出要改的分区。环境变量 `CNE_READ_CATALOG` 不再起作用。
+- **不兼容变更**：删除 `cne storage sync-catalog`、`cne storage merge-files`、`cne repair layout`、`cne repair repartition` 和只用来报错的 `cne storage apply`：湖目录的发布本身保证文件布局，它们已无事可做。脚本或定时任务里还调用它们的，直接去掉即可。`cne run maintain` 不再运行文件合并和湖目录同步。七个 `*-month-partitions` 迁移已移除，它们在湖目录上本就不做事。
+- **不兼容变更**：删除 `cne audit` 已弃用的隐藏选项 `--research-universe`，改用 `--universe-profile legacy_all_a` 或 `legacy_all_a_sh_sz`。
+- `cne migrate` 在没有欠下的迁移时说清楚原因：新建的湖不需要迁移，升级过的湖需要的迁移都已记录；此前升级后仍写「湖由 0.24.0 建立」，读起来像没升级。`cne init --profile demo` 不再打印湖目录的内部路径。
+- 修复：从湖目录起步的新湖（没有 `curated/` 目录）发布后水位不前进，下次运行会重抓同一段；审计把这类湖的每个数据集报成“没有数据”。
+- 修复：只存在湖目录里的修订没有目录，按目录找文件的检查什么也看不到：`cne audit --full` 的列结构和占位值检查跳过了这些数据集，ST 覆盖证据得到空的股票池，按日回补判断“哪些日期已有”时读的是 0.25.0 起不再更新的 `curated/`。现在都读已发布的文件。
+- 修复：按报告期分区的数据集（如 `financial_statement_items`）在新湖上第一次发布时，分区校验把字符串的报告期当成日期而失败。
+- 修复：升级到湖目录后，一批读取仍在按目录读 `curated/`，而这个目录升级后不再更新，读到的是升级那天的数据：复权因子派生判断「当天哪些代码除权、哪些新上市」（升级后的除权日一只都查不到，这些代码当天不再重取整段历史的因子；当天的因子本身仍照常算出）、板块路由取最新板块、财经日历标记撤回事件和判断已有日期、估值回补判断哪些代码缺数据、融资融券和指数成分与申万行业判断已有日期、`cne stats show` 的分区统计。从湖目录起步的新湖没有 `curated/`，这些读取以及市场宽度、情绪分数、交易日历推算、MCP 实时模式判断会把湖当成没有数据。现在都读已发布的文件。
+- 交易日历不再把 1990-12-19（上交所第一个交易日）之前的工作日当成交易日：日历不够、从种子重建时，此前会把 1990 年开市前的每个工作日都算成交易日。
+- `margin_trading` 声明源头起点 2010-03-31（融资融券开闸日），这一天之前不会去回补。
+- 新配置 `[datasets.history_from]`：按数据集写这个湖的历史从哪天开始，例如 `fund_flow = 2023-09-11`。覆盖规划不再把更早的日子算作缺口；想往前补，把日期改早即可。
+- 修复 `corporate_actions` 抓取失败过的日子永远留在缺失日期台账里：日更从东方财富补抓回来后从不清账，此后每次日更都重抓这些日子，数据集一直显示 `incomplete`。现在补抓成功、发布后（没有行时当场）就从台账去掉。
+- 修复 `corporate_actions` 把一次转增存成两条：通达信把送股和转增合记成“送”，东方财富分开记，两者不在同一次运行写入时（比如东方财富那天不通），“送 0.42”和“转 0.42”会同时留下，把送股和转增相加的研究会算出两倍的稀释。现在同一只股票同一除权日，另一来源的送加转等于通达信的合计时，只保留分开记的那几条，不论哪一边先写入；同一事件的行总在同一个文件里合并。复权因子不受影响。可用 `cne repair ex-dates` 处理已有记录。
+- 修复 `macro_indicators` 的 LPR 缺期：每次运行只按运行当天去查 LPR，发布日落在周末的一期（如 2026-09-20）永远查不到；5 年期 LPR 加进东方财富解析后，此前的各期也从没补上，可能触发 `lpr_5y` 停更提示。现在每次运行取最近一年的 LPR（不早于 2019-08-20 的报价改革），缺的期数下一次运行自动补齐。
+- 新配置 `[datasets.history_until]`：按数据集写这个湖的历史到哪天为止，用于唯一来源已经没有了的数据集。覆盖规划和审计不再把之后的日子算作欠着；接上新来源后删掉这一行即可。
+- 基金（ETF、LOF）某个交易日只有一行成交量和成交额都是 0 的日线时，这一行就算这一天的答复：日线覆盖检查（`cne verify --bars`）和覆盖规划不再把这一天算作缺日线，也不再要求交易所的“当天无成交”证明。股票不变，没有成交的股票日仍要停牌证据。
+- 修复退市后的日线欠账永远不清：股票的退市日在退市之后几天才进 `instruments` 时，此前记下的待补键一直留着，每次补抓都白跑。现在发布时，退市日之后的待补键直接去掉，除非退市日之后还有成交，说明退市日记错了。同样的情况也会留下数据源中断期间沿用旧读数写入、日期在退市之后的“交易中”状态行，迁移 `status-listing-window` 现在也删除这些行。
+- **不兼容变更**：运行状态统一成一套词：`running`、`success`、`degraded`、`failed`、`skipped`、`blocked`、`interrupted`、`superseded`（批次另有 `queued`、`stale`）。`warning` 并入 `degraded`（都是“结果能用，但没有覆盖要求的全部范围”）；`skipped_non_trading_day`、`skipped_not_scheduled`、`skipped_locked`、`skipped_disabled` 改为 `skipped`，原因写进 `reason_code`（`non_trading_day`、`not_scheduled`、`locked`、`disabled`）。命令行 JSON、清单库的运行、批次和数据集结果都只出现这套词；清单库在新版本第一次打开时把旧记录改写过来，运行记录新增 `reason_code` 列。退出码不变：`degraded` 和非交易日、未到期、被占用、已关闭的跳过都是 0。按 `status` 判断的外部脚本要把 `warning` 当成 `degraded`，把 `skipped_*` 改成看 `reason_code`。
+- 数据集的修订号、修订 id、内容摘要等不再重复写进 `meta/state/<数据集>.json`：湖目录是它们唯一的记录，`dataset_state()`、`cne` 的数据集目录和各处读取都从湖目录取。旧版本留在状态文件里的这些字段，在该数据集下次发布时或由 `cne run maintain` 删除。
+- **不兼容变更**：抓什么、补什么改由湖目录里的覆盖台账（`_attempts`）一处决定，`meta/state/<数据集>.json` 不再记覆盖。每个数据集的水位从已发布的行现算；来源问到为空的日子（日线按日期和代码）记进台账，过了确认期不再追问，抓取失败的格子不记、下次仍会补；来源只答一部分或有行被隔离的一天记为 `partial`，仍算欠着；回看窗口的深扫、尾扫也记进台账。随之去掉的旧台账：缺失日期、待补键、缺失单元、“确认无数据”缓存、暂存请求日和暂存单元。`cne run daily` 在各调度组之后补抓最近 45 天欠着的日线；`cne backfill` 跳过已覆盖、记为空或不到期的日子，新参数 `--redo empty|all` 连同记为空的日子再问或每天都问；基本面回补的续跑点记在湖目录的 `_resume_units` 表（7 天）。停牌推断排除没有任何回答的日线格子。试验期的配置 `[datasets] planned`、`planner_only` 不再起作用，配置里留着只会告警。`attempts-ledger` 迁移把旧台账里的欠账和已回答的格子灌进覆盖台账（`cne upgrade` 会运行）。
+- **不兼容变更**：`meta/state/` 退役，其中不是覆盖的记录搬到各自的目录：`meta/lake.json`（迁移记录）、`meta/scheduler/`（调度标记、看板定时器、软失败计数）、`meta/checkpoints/`（回补和扫描的续跑点）、`meta/source_cache/`（退市清单、同花顺板块、来源证据等缓存）、`meta/decisions/`（复权因子的来源裁决）。新迁移 `meta-layout`（`cne upgrade` 会运行，排在最后）先把整个 `meta/state/` 打包到 `meta/repair_backups/`，再搬家并删掉各数据集的旧状态文件；已安装的看板定时器仍往原处写日志，重装定时器前那两个日志文件留在原处。直接读 `meta/state/` 的外部脚本要改用 `cne status`、`dataset_state()` 或新路径。
+- 湖的提交、保留和维护各有明确的锁。日更合并与发布预演可以和其他任务的准备工作并行，提交前复核输入修订。与发布相关的覆盖答复、续跑记录和数据同一快照提交。已登记的文件即使在读取提交结果失败时仍保留，保留清理也会在锁内重读保护记录。
+- 长查询、导出和快照创建期间，保留清理会避开它们正在读取的文件。Python 的延迟扫描可用 `read_scope()` 保护。运行升级前先停止旧版任务和读者。Windows 文件锁权限问题会报告为本地锁错误，demo 会显示锁路径及原始系统错误，不再归为 TDX 连不上。
+- 离线样例的日线写入单个 Parquet 文件。DuckDB 直接读取时会保留完整的交易日。
+- 缺少 DuckDB 扩展导致首次初始化失败时，补齐扩展后可以在原数据目录重跑。
+- `cne serve` 打开和切换页面不再等待：概览、数据集、运维页的汇总改为按湖的版本（湖目录快照、最近完成的运行、统计和体检文件）缓存，湖没有变化时直接返回（浏览器同时用 ETag 复用）；湖变化后先返回上一次的结果并在后台重建，顶栏提示「数据后台更新中」，完成后可一键刷新。服务启动后在后台预先算好，并把上次结果存在用户缓存目录里，重启后打开即有数据。
+- `cne serve` 运维页：顶栏状态不再每次重扫数据湖；任务列表不再附带每个任务的完整结果和生效配置（在任务详情里查看）；研究就绪检查按湖的版本缓存。
+- 付费数据源（Tushare、同花顺官方 API）可以在设置页直接填写、更换、移除密钥（仅限本机访问）。密钥写入本机单独的密钥文件（权限 0600），配置文件只记录 `token_file` / `api_key_file` 路径，不写明文；保存后立即检测一次。页面显示密钥末四位和来源（环境变量、密钥文件或明文配置）。
+- 修复：同花顺资金流（`fund_flow_ths`、`sector_fund_flow_ths`）翻页中偶尔返回空白占位表（无数据行、无页码、表头是多日排行的「阶段涨跌幅」），此前被当成列结构变更，整次抓取失败、当天数据缺失。现在换新令牌重取该页一次，仍是占位表才失败。
+- 修复：`cne backfill daily_bars --outstanding`（`cne run maintain` 每天运行）回补早年日线时，平价零成交的历史行被当成「收盘前抓取的占位行」，整个月度修复失败并中止后面所有月份。现在只判当天的交易日。各月修复后不再各自重算复权因子和停牌派生，而是全部修复完成后统一算一次；失败但已发布了行的月份也会同步。
+- 新增 `[sources.tushare].daily`（设置页「Tushare 进入日更」，默认关闭）：Tushare 默认只用于回填；打开后，只有在密钥检测通过时，日更才会运行新增的 `tushare` 分组，日更前若上次检测已超过 12 小时会先重新检测。Tushare 数据集只在进入日更且密钥检测通过时才计入落后。
+
+- 修复 2027 交易日历：按国务院办公厅国办发明电〔2026〕10 号更正。此前 2027 年是预估表，漏了 2 月 5 日、5 月 4 日、5 月 5 日、6 月 9 日、9 月 15 日五个休市日，又把 6 月 14 日、9 月 20 日两个交易日标成休市；现在 2027 年共 243 个交易日。已发布的 `trading_calendar` 在下一次日更的 `trading_calendar` 步骤里改正。
+- 节假日表改为每年一份、注明出处的官方安排，只录入已公布的年份，不再录入预估：日历只覆盖表里的年份，之后的日子拒绝判定，不再按预估当成事实。随包发布的 `trading_calendar.csv` 种子表已删除，改由节假日表直接生成，不再有两份要同步的副本；`cnequity.adapters.calendar.ensure_seed_csv` 随之移除。湖里 `meta/seeds/trading_calendar.csv`（研究快照恢复时带回）仍会优先使用。
+- 交易日历用深交所自己公布的日历核对和延伸：日更的 `trading_calendar` 步骤（`[sources].exchange` 打开时）每天向深交所取当月及之后 12 个月的日历，每月一次请求，存在 `meta/source_cache/szse_calendar/`。节假日表覆盖的年份里两者有任何一天不一致，`cne audit` 报错误 `trading_calendar_disagrees_with_szse`（节假日表照旧生效，需人工核对公告）；节假日表之后，深交所已公布的整月直接作为交易日历，不必等新版本，这些行的 `source` 为 `szse_calendar`。深交所尚未公布的月份仍视为未知，日历不会延伸过去。取数失败不影响这一步，只是不延伸。
+- 修复 `cne serve` 面板在机器繁忙时把刚启动的任务误报为“已终止”：任务进程启动后、取得面板锁之前超过 15 秒，此前就被当成进程已消失。现在任务进程一开始就记下自己的进程号，只要它还在就显示为启动中。
+- 修复 Windows 上湖目录的写入：DuckLake 在 Windows 上用反斜杠记录数据文件路径，此前替换已有文件的发布、整理和修复都因“要删除的文件不再是表的数据文件”被拒绝。另修复 Windows 上 `cne storage usage` 报错（没有 `st_blocks`），以及升级完成后 `<湖>.readers.lock` 留在磁盘上。
 
 ## [未发布]
 
@@ -285,7 +375,7 @@
 - 配置查找统一：未给 `--config` 时依次找 `CNE_CONFIG`、当前目录的 `configs/cnequity.toml`、用户级 `~/.config/cnequity/config.toml`（Windows 为 `%APPDATA%\cnequity\config.toml`）。CLI、`load()`、MCP 用同一套规则，在任何目录运行都指向同一个湖。首次 `cne init` / `cne config create` 在当前目录没有项目配置时写用户级配置；新增 `cne config path` 显示实际生效的配置、选中原因和数据目录。
 - 配置里的相对路径（`data.root`、`duckdb.path`）改为按配置文件所在目录解析，不再随工作目录变化。旧配置按工作目录写的相对 `data.root` 在新位置不存在时继续沿用并警告；运行 `cne config upgrade` 会把它固定为原来的绝对路径，湖不会移动。
 - 兼容 DuckDB 2.0 与 Polars 2.0：查询结果改用两边都支持的 Arrow 接口（DuckDB 2.0 移除了 `.pl()` / `.arrow()`），依赖下限改为 `duckdb>=1.5`。
-- 恢复 0.18.0 误删的 `cnequity.domain.security_identifiers`（证券代码延续注册表）。它是下游直接导入的公开接口，0.18.0 删除后 EquityLab 无法导入；内容与 0.17.1 逐字节相同，见 [Python API](docs/zh/reference/python-api.md#证券代码延续)。
+- 恢复 0.18.0 误删的 `cnequity.domain.security_identifiers`（证券代码延续注册表）。它是下游直接导入的公开接口，0.18.0 删除后 EquityLab 无法导入；内容与 0.17.1 逐字节相同，见 [Python API](https://github.com/rootSunc/CNEquity/blob/v0.19.0/docs/zh/reference/python-api.md#证券代码延续)。
 - 东财走本地代理时，代理没启动（如 Clash 随登出退出）导致的连接被拒不再被当作东财拒绝本机 IP：push2 和 datacenter 的熔断器不会触发，报错直接写明代理地址。
 - 东财不可用的日更里，`trading_status` 现在用沪深交易所的基金行情板块给当日有成交的 ETF/LOF 补写 `normal` 行（`source=exchange`）。无成交的基金仍不写行，不会被记为停牌；此前东财不可用时约 2,000 只 ETF 没有状态行，健康检查因此持续报错。已缺失的历史日期仍可用 `cne repair status-traded` 补派生行。
 - 修复增量 `adj_factors` 派生在停牌期间断档：停牌第二个交易日起，当日只有零成交占位行，派生误判为从未交易而跳过，停牌期 hfq 因子从此缺失，自愈检查也看不到。现在会沿用上一个因子，自愈检查也覆盖停牌占位行；已有缺口在下次日更时自动重取补齐。在补齐之前，`load(adjust=...)` 对这些停牌行沿用最近一个因子，hfq、qfq、total_return 三种口径结果一致（此前 qfq 和 total_return 会按 1.0 回退为原价并标记为不精确）。
@@ -301,7 +391,7 @@
 - 东财热门榜中被标成 `SZ920xxx` 的北交所股票按 BJ 代码保留，不再丢弃；榜单不足所需条数时按数据源载荷错误上报。东财 clist 翻页失败保留底层错误类别，运行结果里的失败原因不再统一显示为 execution_error。
 - 整数字段转换不再经过浮点，超过 2^53 的整数保持精度，越界值不会被舍入回 Int64 范围内。
 - CLI 遇到数据湖生命周期冲突（如 `cne clean` 时引用已变化）只打印原因，不再输出 traceback。
-- 移除若干无调用方的内部辅助函数（如 `sweep_stock_bars`、`fetch_adj_factor_series_baostock_many`、`finish_metrics`）。下游公开导入面由测试锁定，见 [Python API](docs/zh/reference/python-api.md#证券代码延续)。
+- 移除若干无调用方的内部辅助函数（如 `sweep_stock_bars`、`fetch_adj_factor_series_baostock_many`、`finish_metrics`）。下游公开导入面由测试锁定，见 [Python API](https://github.com/rootSunc/CNEquity/blob/v0.19.0/docs/zh/reference/python-api.md#证券代码延续)。
 
 ## [0.18.0] — 2026-10-19 · 精简修复命令与大原文外部存储
 
@@ -536,7 +626,7 @@
 - 发布包补齐北交所历史代码映射，修复通过 wheel 安装后全湖审计与相关历史代码处理缺少资源文件的问题。
 - 合并退市行情补数入口到 `cne backfill daily_bars --profile delisted --start DATE`；旧 `cne delisted backfill` 停止执行并提示新写法，`cne delisted status` 保留。
 - 新增逐合约期货、期权、连续合约、希腊字母和期货分钟线；通过 `[futures] enabled = true` 显式启用，不进入默认初始化。
-- 衍生品与 A 股使用独立的证券身份、日期语义和覆盖检查。首次/末次行情观察不等于权威上市/到期日期；具体口径见[衍生品指南](docs/zh/recipes/derivatives.md)。
+- 衍生品与 A 股使用独立的证券身份、日期语义和覆盖检查。首次/末次行情观察不等于权威上市/到期日期；具体口径见[衍生品指南](https://github.com/rootSunc/CNEquity/blob/v0.12.0/docs/recipes/derivatives.md)。
 - 研究快照增加 `--research`，封装完整数据依赖、覆盖证据与非敏感读取配置；支持恢复与双湖差异比较。
 - `load(revision_map=...)` 固定数据及股票池、覆盖核验所用版本；显式版本不存在时直接失败。
 - 新增 `publication_gate` 发布前候选审计；`block` 可阻止有新增错误的候选发布，与发布后的运行状态门禁分开。

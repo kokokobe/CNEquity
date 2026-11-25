@@ -4,6 +4,7 @@ from datetime import date, datetime, timezone
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree
 
 from cnequity.adapters.eastmoney import industry as em_industry
 from cnequity.config import Config
@@ -98,7 +99,7 @@ def test_fill_levels_never_invents_a_level_below_the_stored_board():
 
 
 @pytest.fixture
-def lake(tmp_path):
+def lake(tmp_path, settle):
     cfg = Config(data_root=tmp_path / "lake")
     root = cfg.curated_root / "industry_members" / "as_of_date=2026-07-10"
     root.mkdir(parents=True)
@@ -106,14 +107,15 @@ def lake(tmp_path):
     pl.DataFrame(
         [_v1("600519.SH", "eastmoney", "1575"), _v1("000001.SZ", "sw", "480101")], schema=old
     ).write_parquet(root / "part.parquet")
-    RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).commit(
+    commit_tree(
+        RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root),
         "industry_members",
         run_id="seed",
         changed_files=sorted(root.rglob("*.parquet")),
         schema_version=1,
         contract_fingerprint="contract",
     )
-    return cfg
+    return settle(cfg)
 
 
 def test_old_files_read_with_null_levels_and_the_migration_fills_them(lake):

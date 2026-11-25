@@ -2,6 +2,7 @@ from datetime import date
 
 import polars as pl
 import pytest
+from tests.catalog_seed import commit_tree
 
 from cnequity.derive.fund_factors import fund_share_series
 
@@ -86,8 +87,15 @@ def test_invalid_vendor_levels_cannot_create_guessed_factors(factor):
         fund_share_series(_bars(), raw, _terms([DAYS[2]], splits=[2]))
 
 
+def _rows(root):
+    """The rows of a published root, whether a directory or a catalog revision."""
+    from cnequity.query.parquet_scan import scan_parquet_root
+
+    return scan_parquet_root(root, committed=False).collect()
+
+
 @pytest.mark.parametrize("halt_after_split", [False, True])
-def test_offline_repair_is_idempotent_and_keeps_old_revision(tmp_path, halt_after_split):
+def test_offline_repair_is_idempotent_and_keeps_old_revision(tmp_path, halt_after_split, settle):
     from cnequity.config import Config
     from cnequity.domain.schemas import with_provenance
     from cnequity.query import load
@@ -155,7 +163,8 @@ def test_offline_repair_is_idempotent_and_keeps_old_revision(tmp_path, halt_afte
             path = directory / "part.parquet"
             group.write_parquet(path)
             paths.append(path)
-        store.commit(
+        commit_tree(
+            store,
             dataset,
             run_id="seed",
             changed_files=paths,
@@ -167,6 +176,7 @@ def test_offline_repair_is_idempotent_and_keeps_old_revision(tmp_path, halt_afte
     pl.DataFrame({"trade_date": [DAYS[0]], "factor": [1.0]}).write_parquet(
         cache / "510300_SH_hfq.parquet"
     )
+    settle(cfg)
     original = store.current_root("adj_factors")
     preview = repair_fund_factors(cfg)
     assert preview["rows"] == 3

@@ -9,14 +9,17 @@ import polars as pl
 
 from cnequity.adapters.calendar.exchange_calendar import (
     CALENDAR_FORWARD_COVERAGE_WARN_DAYS,
+    calendar_coverage_end,
     calendar_forward_coverage_days,
-    calendar_seed_end,
 )
 from cnequity.config import Config
+from cnequity.config.resources import resources_for
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.datasets import PARTITION_COLS, curated_dataset_names, is_dataset_enabled
 from cnequity.domain.findings import checked_findings
 from cnequity.domain.holidays_cn import session_expr
+from cnequity.i18n import N_
+from cnequity.progress import step_scope
 from cnequity.quality.authority_checks import run_authority_checks
 from cnequity.quality.bar_finality import daily_bar_finality_findings
 from cnequity.quality.cross_checks import (
@@ -35,6 +38,7 @@ from cnequity.quality.cross_checks import (
     share_structure_vendor_findings,
     st_label_crosscheck_findings,
     trading_calendar_horizon_findings,
+    trading_calendar_official_findings,
     trading_status_bars_findings,
     undeclared_source_findings,
     universe_survivorship_findings,
@@ -210,8 +214,8 @@ def _unregistered_curated_dirs(config: Config) -> list[dict]:
                 f"{len(stray)} directory(ies) under curated/ belong to no registered "
                 f"dataset ({', '.join(stray[:5])}"
                 + (f", +{len(stray) - 5} more" if len(stray) > 5 else "")
-                + ") — leftover backups or renamed datasets; move them out of the "
-                "curated layer so whole-layer scans cannot pick them up"
+                + ") — leftover backups or renamed datasets; move them out of "
+                "curated/ so whole-layer scans cannot pick them up"
             ),
             "stray_count": len(stray),
             "stray_dirs": stray[:20],
@@ -316,22 +320,28 @@ def _collect_lake_findings(
         if scope is not None and ds not in scope:
             continue
         root = config.curated_root / ds
-        if demo_lake and not root.exists():
+        # The path names the dataset; its published rows may live only in the
+        # lake catalog, with no directory here.
+        present = root.exists() or dataset_has_parquet(root)
+        if demo_lake and not present:
             continue
         # An opt-in capture that was never switched on has nothing to audit;
         # "no curated data" is its configured state, not a finding. One that
         # was switched off later still has history on disk, and that is audited.
-        if not root.exists() and not is_dataset_enabled(ds, config):
+        if not present and not is_dataset_enabled(ds, config):
             continue
-        dataset_findings = audit_curated_dataset(
-            ds,
-            pcol,
-            root,
-            trade_date,
-            full=full,
-            stale=ds in stale_datasets,
-            partitions=None if scope is None else scope[ds],
-        )
+        with step_scope(f"audit {ds}"):
+            logger.debug("auditing dataset %s", ds)
+            dataset_findings = audit_curated_dataset(
+                ds,
+                pcol,
+                root,
+                trade_date,
+                full=full,
+                stale=ds in stale_datasets,
+                partitions=None if scope is None else scope[ds],
+                resources=resources_for(config, "audit"),
+            )
         findings.extend(dataset_findings)
         if any(
             f.get("check") == "schema_contract" and f.get("unreadable_files", 0) > 0
@@ -372,7 +382,7 @@ def _collect_lake_findings(
                 "severity": "warning",
                 "check": "quality_checks_skipped",
                 "message": (
-                    "Cross-dataset quality scans were skipped because these curated "
+                    "Cross-dataset quality scans were skipped because these published "
                     f"datasets contain unreadable Parquet: {names}. "
                     "Repair or remove the reported files, then rerun the audit."
                 ),
@@ -381,8 +391,8 @@ def _collect_lake_findings(
         )
         return findings
 
-    seed_end = calendar_seed_end()
-    forward_days = calendar_forward_coverage_days(trade_date)
+    seed_end = calendar_coverage_end(config.meta_root)
+    forward_days = calendar_forward_coverage_days(trade_date, seed_end)
     if forward_days < CALENDAR_FORWARD_COVERAGE_WARN_DAYS:
         findings.append(
             {
@@ -390,9 +400,10 @@ def _collect_lake_findings(
                 "severity": "warning",
                 "check": "calendar_forward_coverage",
                 "message": (
-                    f"holiday seed hardcoded through {seed_end.isoformat()}; "
+                    f"trading calendar is confirmed through {seed_end.isoformat()}; "
                     f"only {forward_days} day(s) forward from {trade_date.isoformat()}; "
-                    "extend holidays_cn.py before calendar goes stale"
+                    "SZSE has not published the next year yet, so extend holidays_cn.py "
+                    "with its official schedule before calendar goes stale"
                 ),
                 "seed_end": seed_end.isoformat(),
                 "forward_days": forward_days,
@@ -503,6 +514,7 @@ def _collect_lake_findings(
     if feeds("daily_bars"):
         findings.extend(daily_bar_finality_findings(config, trade_date))
     findings.extend(trading_calendar_horizon_findings(config, trade_date))
+    findings.extend(trading_calendar_official_findings(config))
     findings.extend(daily_bars_volume_unit_findings(config, trade_date))
     findings.extend(daily_bars_amount_completeness_findings(config, trade_date))
     if feeds("daily_bars"):
@@ -846,21 +858,25 @@ def lake_health(
     # Health can be requested on a weekend/holiday. All data observations
     # (including source snapshots) must use the last actual session; the raw
     # calendar date is retained below for reporting only.
-    findings = _profile_adjusted_findings(
-        config,
-        _collect_lake_findings(config, anchor, None, full=True),
-    )
+    logger.info(N_("Checking whole-lake quality for %s"), anchor)
+    with step_scope("whole-lake quality checks"):
+        findings = _profile_adjusted_findings(
+            config,
+            _collect_lake_findings(config, anchor, None, full=True),
+        )
     # source_diff is local-only: it compares curated rows with the latest
     # already-captured backup snapshot. Running it here makes an explicit
     # health check authoritative even when no ingestion run happened today.
-    findings.extend(run_source_diffs(config, f"health-{anchor.isoformat()}", anchor))
+    with step_scope("audit source comparisons"):
+        findings.extend(run_source_diffs(config, f"health-{anchor.isoformat()}", anchor))
     findings = checked_findings(findings)
     by_severity: dict[str, int] = {}
     for f in findings:
         sev = f.get("severity", "info")
         by_severity[sev] = by_severity.get(sev, 0) + 1
 
-    catalog = list_datasets(config=config)
+    with step_scope("audit dataset inventory"):
+        catalog = list_datasets(config=config)
     stale: list[str] = []
     empty: list[str] = []
     expected_empty: list[str] = []

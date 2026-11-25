@@ -1,4 +1,4 @@
-"""Cross-source diff engine — primary curated vs backup snapshots (ADR-0003)."""
+"""Cross-source diff engine — primary curated vs backup snapshots."""
 
 from __future__ import annotations
 
@@ -222,7 +222,7 @@ def diff_dataset(
                     "dataset": spec.name,
                     "check": "no_curated",
                     "severity": "info",
-                    "message": f"No curated data for {spec.name}",
+                    "message": f"No published data for {spec.name}",
                 }
             ]
         return [

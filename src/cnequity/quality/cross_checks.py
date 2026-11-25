@@ -25,6 +25,7 @@ from cnequity.config import Config
 from cnequity.domain.action_sessions import effective_session
 from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
 from cnequity.domain.holidays_cn import session_expr
+from cnequity.domain.market_time import SHANGHAI_ZONE
 from cnequity.domain.symbols import parse_symbol
 from cnequity.domain.trading_status import not_trading_expr, risk_warning_expr
 from cnequity.quality.ex_events import (
@@ -222,13 +223,14 @@ def trading_calendar_horizon_findings(config: Config, trade_date: date) -> list[
     The table's end is the seed's last covered date, not its last closure: the
     final holiday of a year is followed by weekdays that are real sessions.
     """
-    from cnequity.adapters.calendar.exchange_calendar import calendar_seed_end
+    from cnequity.adapters.calendar.exchange_calendar import calendar_coverage_end
     from cnequity.domain.holidays_cn import CLOSED_DATES
 
     cal_root = config.curated_root / "trading_calendar"
     if not dataset_has_parquet(cal_root) or not CLOSED_DATES:
         return []
-    table_end = calendar_seed_end()
+    # The holiday table, extended by whatever SZSE has published after it.
+    table_end = calendar_coverage_end(config.meta_root)
 
     written = (
         dedupe_lazy_by_primary_key(scan_parquet_root(cal_root), "trading_calendar")
@@ -250,12 +252,54 @@ def trading_calendar_horizon_findings(config: Config, trade_date: date) -> list[
             "message": (
                 f"calendar marks trading days through {last_written.isoformat()} but the "
                 f"bundled holiday table ends {table_end.isoformat()}; dates past it only "
-                "drop weekends, so public holidays are marked as sessions — refresh "
-                "domain/holidays_cn.py and the seed CSV"
+                "drop weekends, so public holidays are marked as sessions — add the "
+                "next year's official schedule to domain/holidays_cn.py"
             ),
             "calendar_last_trading_day": last_written.isoformat(),
             "holiday_table_end": table_end.isoformat(),
             "days_beyond": (last_written - table_end).days,
+        }
+    ]
+
+
+def trading_calendar_official_findings(config: Config) -> list[dict]:
+    """The holiday table against SZSE's own calendar, day by day.
+
+    The table decides inside its years, so a wrong entry there is silent: bars
+    on a day it wrongly closes are dropped on write and can never show up as
+    an orphan. SZSE's published months are the independent answer; any day
+    they disagree on needs a person to check the official notice.
+    """
+    from cnequity.adapters.calendar.exchange_calendar import load_official_calendar
+    from cnequity.domain.holidays_cn import (
+        HOLIDAY_TABLE_END,
+        HOLIDAY_TABLE_START,
+        exchange_may_open,
+    )
+
+    official = load_official_calendar(config.meta_root)
+    disagree = sorted(
+        day
+        for day, is_session in official.items()
+        if HOLIDAY_TABLE_START <= day <= HOLIDAY_TABLE_END and exchange_may_open(day) != is_session
+    )
+    if not disagree:
+        return []
+    sample = disagree[:_SAMPLE]
+    return [
+        {
+            "dataset": "trading_calendar",
+            "severity": "error",
+            "check": "trading_calendar_disagrees_with_szse",
+            "message": (
+                f"{len(disagree)} day(s) where domain/holidays_cn.py and SZSE's published "
+                f"calendar disagree (e.g. {', '.join(d.isoformat() for d in sample)}); "
+                "check the official holiday notice and correct the table"
+            ),
+            "disagree_count": len(disagree),
+            "disagree_sample": [
+                {"date": d.isoformat(), "szse_is_trading": official[d]} for d in sample
+            ],
         }
     ]
 
@@ -299,7 +343,7 @@ def last_dense_valuation_date(
     Walks partitions newest→oldest so a sparse tip (partial baostock refill)
     cannot pin the watermark or history-end past a complete EastMoney day.
     """
-    from cnequity.query.parquet_scan import list_partitions
+    from cnequity.query.parquet_scan import list_partitions, loose_root_files
 
     val_root = config.curated_root / "valuation_metrics"
     if not dataset_has_parquet(val_root):
@@ -309,7 +353,7 @@ def last_dense_valuation_date(
     # parquet beside partition directories. The normal reader includes those
     # rows, so the dense-tip gate must include their dates too; otherwise a
     # complete legacy tip is mistaken for an older watermark.
-    root_files = sorted(val_root.glob("*.parquet"))
+    root_files = loose_root_files(val_root)
     candidate_dates: set[date] = set()
     if parts and all(part.start == part.end for part in parts) and not root_files:
         candidate_dates = {part.end for part in parts}
@@ -779,9 +823,10 @@ def adj_factor_coverage_findings(config: Config, trade_date: date) -> list[dict]
         .alias("missing_factor_days")
     )
 
+    from cnequity.meta_layout import DECISIONS
     from cnequity.storage.state import StateStore
 
-    source_unavailable = StateStore(config.meta_root).get_string_set(
+    source_unavailable = StateStore(config.meta_root, DECISIONS).get_string_set(
         "adj_factors", "source_unavailable_symbols"
     )
     findings: list[dict] = []
@@ -1124,7 +1169,7 @@ def adj_factor_reconciliation_findings(
                     "Verified live against both tdx_protocol and the eastmoney backup: "
                     "neither serves corporate-action history for a name once it is gone "
                     "from their live symbol list. Not a market-id or filter bug — see "
-                    "docs/zh/datasets/sources.md#corporate_actions."
+                    "docs/zh/datasets/catalog.md."
                     f"{repair_hint}{unsupported_hint}"
                 ),
                 "symbols_total": delisted.height,
@@ -1279,7 +1324,7 @@ def universe_survivorship_findings(config: Config, trade_date: date) -> list[dic
                     f"{r['symbol']} last bar {_iso(r['last_bar'])}"
                     for r in sample.iter_rows(named=True)
                 )
-                + ") — universe='all_a' keeps selecting them after they stopped trading"
+                + ") — the all_a universe keeps selecting them after they stopped trading"
             ),
             "unmarked_count": unmarked.height,
             "retired_symbols": retired.height,
@@ -2310,7 +2355,7 @@ def adj_factor_arbitration_findings(config: Config) -> list[dict]:
     peer_coverage = peer.group_by("symbol").agg(
         pl.col("fetched_at")
         .max()
-        .dt.convert_time_zone("Asia/Shanghai")
+        .dt.convert_time_zone(SHANGHAI_ZONE)
         .dt.date()
         .alias("_captured_through")
     )
@@ -3133,7 +3178,7 @@ def undeclared_source_findings(
                 "severity": "error",
                 "check": "unregistered_source",
                 "message": (
-                    f"{len(unregistered)} source label(s) in curated have no policy entry and "
+                    f"{len(unregistered)} source label(s) in published data have no policy entry and "
                     "no registered base, so their terms are undetermined: "
                     + ", ".join(sorted(unregistered))
                 ),

@@ -50,13 +50,14 @@ from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.orchestrator.registry import STEP_REGISTRY, StepEntry
 from cnequity.quality.dataset_checks import audit_curated_dataset
+from cnequity.quality.verify import covered_through
 from cnequity.query.reader import load
+from cnequity.query.state import dataset_state
 from cnequity.steps.finalize import step_compact
 from cnequity.storage.layout import init_data_layout
 from cnequity.storage.parquet import StagingWriter
 from cnequity.storage.revisions import RevisionStore
 from cnequity.storage.snapshots import SnapshotStore
-from cnequity.storage.state import StateStore
 
 DAY0 = dt.date(2024, 6, 26)
 DAY1 = dt.date(2024, 6, 27)
@@ -279,8 +280,6 @@ def _fixture_pipeline(root: Path) -> dict[str, Any]:
     """Exercise fail-closed staging, retry, compact, revision, query and audit."""
 
     cfg = _config(root)
-    state = StateStore(cfg.meta_root)
-    state.set_date("daily_bars", DAY0)
     attempts = {"count": 0}
 
     def fixture_step(
@@ -316,7 +315,7 @@ def _fixture_pipeline(root: Path) -> dict[str, Any]:
         failed = engine.run_job("fixture", DAY1, steps=["daily_bars"])
         run_id = str(failed["run_id"])
         _assert(failed["status"] == "failed", f"expected fixture failure: {failed}")
-        _assert(state.get_date("daily_bars") == DAY0, "failed fetch advanced daily watermark")
+        _assert(covered_through(cfg, "daily_bars") is None, "failed fetch published rows")
         failed_batches = Manifest(cfg.manifest_path).get_failed_batches(run_id)
         _assert(failed_batches, "failed fixture did not leave a retryable batch")
 
@@ -326,7 +325,7 @@ def _fixture_pipeline(root: Path) -> dict[str, Any]:
         # finalization disabled, then invoke the real compact and audit below.
         retried = engine._retry_run(run_id, DAY1, auto_finalize=False)
         _assert(retried["status"] == "success", f"fixture retry failed: {retried}")
-        _assert(state.get_date("daily_bars") == DAY0, "retry advanced watermark before compact")
+        _assert(covered_through(cfg, "daily_bars") is None, "retry published rows before compact")
 
         compact = engine.run_job(
             "fixture", DAY1, steps=["compact"], run_id=run_id, finalize_run=False
@@ -336,7 +335,8 @@ def _fixture_pipeline(root: Path) -> dict[str, Any]:
             f"fixture compact failed: {compact}",
         )
         _assert(
-            state.get_date("daily_bars") == DAY1, "successful compact did not advance watermark"
+            covered_through(cfg, "daily_bars") == DAY1,
+            "successful compact did not advance watermark",
         )
         pointer = RevisionStore(cfg.meta_root, cfg.curated_root).current_pointer("daily_bars")
         _assert(
@@ -356,8 +356,8 @@ def _fixture_pipeline(root: Path) -> dict[str, Any]:
         STEP_REGISTRY["daily_bars"] = original
 
 
-def _next_day_update(root: Path, packages: Path, baseline: Path) -> dict[str, Any]:
-    """Create a revision-2 next-day lake and return its snapshot identity."""
+def _next_day_update(root: Path) -> dict[str, Any]:
+    """Publish a revision-2 next-day update on *root* and return its pointer."""
 
     cfg = _config(root)
     manifest = Manifest(cfg.manifest_path)
@@ -387,15 +387,11 @@ def _next_day_update(root: Path, packages: Path, baseline: Path) -> dict[str, An
     manifest.finish_run(run_id, "success", rows_written=frame.height)
     pointer = RevisionStore(cfg.meta_root, cfg.curated_root).current_pointer("daily_bars")
     _assert(pointer is not None and pointer["revision"] == 2, f"unexpected next pointer: {pointer}")
-    packages_store = SnapshotStore(cfg, packages)
-    packages_store.create_delta(
-        "after-baseline", baseline=baseline, datasets=["daily_bars"], target=root
-    )
     return {"config": cfg, "run_id": run_id, "pointer": pointer}
 
 
 def _snapshot_and_delta(source_cfg: Config, work: Path) -> dict[str, Any]:
-    """Round-trip a baseline, apply next-day delta, and test rollback/idempotency."""
+    """Round-trip a baseline snapshot, apply a next-day publish, and verify time travel."""
 
     packages = work / "packages"
     store = SnapshotStore(source_cfg, packages)
@@ -421,65 +417,20 @@ def _snapshot_and_delta(source_cfg: Config, work: Path) -> dict[str, Any]:
     _assert(not store.path("damaged").exists(), "corrupt archive published a snapshot")
 
     store.import_archive(archive, name="baseline-imported")
-    _assert(store.verify("baseline-imported").passed, "imported baseline failed verification")
+    verification = store.verify("baseline-imported")
+    _assert(verification.passed, "imported baseline failed verification")
     restored = store.restore("baseline-imported", work / "restored")
     restored_cfg = _config(restored)
-    base_state = StateStore(restored_cfg.meta_root).get_payload("daily_bars")
+    base_state = dataset_state("daily_bars", config=restored_cfg).revision
     _assert(
         load("daily_bars", config=restored_cfg, start=DAY1, end=DAY1).height == len(SYMBOLS),
         "restored query failed",
     )
 
-    updated = work / "updated"
-    shutil.copytree(restored, updated)
-    update = _next_day_update(updated, packages, restored)
-    update_cfg = update["config"]
-    delta = SnapshotStore(update_cfg, packages)
-    verification = delta.verify_delta("after-baseline")
-    _assert(verification.passed, f"delta verification failed: {verification}")
-
-    # A publish failure after file replacement must restore every overwritten
-    # file and leave the baseline fingerprint/state untouched.
-    rollback = work / "rollback"
-    shutil.copytree(restored, rollback)
-    before_rollback = delta._lake_index(rollback, ["daily_bars"])
-    import cnequity.storage.snapshots as snapshot_module
-
-    original_write_json = snapshot_module.write_json_atomic
-
-    def fail_receipt(path: Path, payload: Any, **kwargs: Any) -> Any:
-        if Path(path).parent.name == "applied-deltas":
-            raise OSError("injected delta publish failure")
-        return original_write_json(path, payload, **kwargs)
-
-    snapshot_module.write_json_atomic = fail_receipt  # type: ignore[assignment]
-    try:
-        try:
-            delta.apply_delta("after-baseline", rollback)
-        except OSError as exc:
-            _assert("injected" in str(exc), f"unexpected rollback error: {exc}")
-        else:
-            _fail("injected delta publish failure did not fail")
-    finally:
-        snapshot_module.write_json_atomic = original_write_json  # type: ignore[assignment]
+    _next_day_update(restored)
     _assert(
-        delta._lake_index(rollback, ["daily_bars"]) == before_rollback,
-        "delta rollback changed target",
-    )
-
-    delta.apply_delta("after-baseline", restored)
-    after_first = delta._lake_index(restored, ["daily_bars"])
-    delta.apply_delta("after-baseline", restored)
-    _assert(
-        delta._lake_index(restored, ["daily_bars"]) == after_first, "delta retry was not idempotent"
-    )
-    _assert(
-        after_first == delta._lake_index(updated, ["daily_bars"]),
-        "applied delta hash/index differs from source",
-    )
-    _assert(
-        base_state != StateStore(restored_cfg.meta_root).get_payload("daily_bars"),
-        "delta did not update state",
+        base_state != dataset_state("daily_bars", config=restored_cfg).revision,
+        "next-day publish did not advance revision",
     )
     _assert(
         load("daily_bars", config=restored_cfg, start=DAY2, end=DAY2).height == len(SYMBOLS),
@@ -496,16 +447,19 @@ def _snapshot_and_delta(source_cfg: Config, work: Path) -> dict[str, Any]:
         "current revision query is wrong",
     )
     findings = audit_curated_dataset(
-        "daily_bars", "trade_date", restored_cfg.curated_root / "daily_bars", DAY2, full=True
+        "daily_bars",
+        "trade_date",
+        restored_cfg.curated_root / "daily_bars",
+        DAY2,
+        full=True,
     )
     errors = [item for item in findings if item.get("severity") == "error"]
-    _assert(not errors, f"post-delta audit errors: {errors}")
+    _assert(not errors, f"post-update audit errors: {errors}")
     return {
         "archive": str(archive),
         "restored": str(restored),
-        "updated": str(updated),
-        "delta_verified_files": verification.verified_files,
-        "rows_after_delta": load("daily_bars", config=restored_cfg).height,
+        "verified_files": verification.verified_files,
+        "rows_after_update": load("daily_bars", config=restored_cfg).height,
     }
 
 

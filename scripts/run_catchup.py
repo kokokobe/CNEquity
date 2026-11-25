@@ -54,7 +54,14 @@ EXTRA_GROUPS_DEFAULT = (
     "research",
 )
 
-OK_STATUSES = ("success", "skipped_non_trading_day", "skipped_already_fresh")
+OK_STATUSES = ("success", "skipped_already_fresh")
+
+
+def _moved_past(result: dict) -> bool:
+    """A run the catch-up may move past: it succeeded, or a non-trading day skipped it."""
+    if result["status"] in OK_STATUSES:
+        return True
+    return result["status"] == "skipped" and result.get("reason_code") == "non_trading_day"
 
 
 class CatchupError(RuntimeError):
@@ -62,18 +69,10 @@ class CatchupError(RuntimeError):
 
 
 def dataset_watermark(cfg, dataset: str):
-    """Latest success date for a gate dataset (StateStore or hive max for adj)."""
-    from cnequity.query.parquet_scan import list_hive_partition_dates
-    from cnequity.storage.state import StateStore
+    """Latest covered date for a gate dataset, computed from its published rows."""
+    from cnequity.quality.verify import covered_through
 
-    state = StateStore(cfg.meta_root)
-    wm = state.get_date(dataset)
-    if wm is not None:
-        return wm
-    if dataset == "adj_factors":
-        parts = list_hive_partition_dates(cfg.derived_root / "adj_factors", "trade_date")
-        return parts[-1] if parts else None
-    return None
+    return covered_through(cfg, dataset)
 
 
 def gate_fresh(cfg, trade_date: date, *, core_only: bool) -> dict[str, bool]:
@@ -179,8 +178,12 @@ def run_catchup(
             results["core"] = {"run_id": "", "status": "skipped_already_fresh"}
         else:
             core = _run("daily:core", "group:core", group.steps)
-            results["core"] = {"run_id": core["run_id"], "status": core["status"]}
-            if core["status"] not in OK_STATUSES:
+            results["core"] = {
+                "run_id": core["run_id"],
+                "status": core["status"],
+                "reason_code": core.get("reason_code"),
+            }
+            if not _moved_past(results["core"]):
                 print(json.dumps(results, indent=2))
                 return 1
 
@@ -192,8 +195,9 @@ def run_catchup(
                 results["market_breadth"] = {
                     "run_id": breadth["run_id"],
                     "status": breadth["status"],
+                    "reason_code": breadth.get("reason_code"),
                 }
-                if breadth["status"] not in OK_STATUSES:
+                if not _moved_past(results["market_breadth"]):
                     print(json.dumps(results, indent=2))
                     return 1
 
@@ -210,10 +214,10 @@ def run_catchup(
     print(json.dumps(results, indent=2))
 
     # Gate decides the exit code; extra-group failures are advisory.
-    if results["core"]["status"] not in OK_STATUSES:
+    if not _moved_past(results["core"]):
         return 1
     mb = results.get("market_breadth")
-    if mb and mb["status"] not in OK_STATUSES:
+    if mb and not _moved_past(mb):
         return 1
     return 0
 

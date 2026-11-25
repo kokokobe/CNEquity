@@ -6,15 +6,18 @@ from datetime import date
 from pathlib import Path
 
 import click
+import duckdb
 import polars as pl
 import pytest
 from click.testing import CliRunner
+from tests.catalog_seed import compact_into_lake, publish_folders
 
 from cnequity.cli.main import cli
 from cnequity.config import load_config, validate_config
 from cnequity.config.bootstrap import path_for_toml
 from cnequity.domain.schemas import validate_dataframe, with_provenance
 from cnequity.orchestrator.registry import STEP_REGISTRY, StepEntry
+from cnequity.query.parquet_scan import root_parquet_files
 
 
 def _inst_frame(symbols: list[str]) -> pl.DataFrame:
@@ -124,24 +127,9 @@ def test_cne_demo_offline(tmp_path, monkeypatch):
         StagingWriter(config.staging_root).write_batch("daily_bars", run_id, "batch-0", df)
         return {"rows_read": df.height, "rows_written": df.height}
 
-    def fake_compact(config, trade_date, run_id, context):
-        from cnequity.storage.parquet import compact_dataset
-        from cnequity.storage.state import StateStore
-
-        total = 0
-        for dataset in ("trading_calendar", "daily_bars"):
-            if not (config.staging_root / dataset / f"run_id={run_id}").exists():
-                continue
-            total += compact_dataset(config.staging_root, config.curated_root, dataset, run_id)
-            StateStore(config.meta_root).set_date(dataset, trade_date)
-        return {"rows_read": total, "rows_written": total}
-
-    originals = {
-        name: STEP_REGISTRY[name] for name in ("trading_calendar", "daily_bars", "compact")
-    }
+    originals = {name: STEP_REGISTRY[name] for name in ("trading_calendar", "daily_bars")}
     STEP_REGISTRY["trading_calendar"] = StepEntry(fn=fake_calendar, group="core")
     STEP_REGISTRY["daily_bars"] = StepEntry(fn=fake_daily_bars, group="core", requires_workers=True)
-    STEP_REGISTRY["compact"] = StepEntry(fn=fake_compact, group="finalize")
     try:
         data_root = tmp_path / "demo-lake"
         config_out = tmp_path / "demo.toml"
@@ -167,12 +155,95 @@ def test_cne_demo_offline(tmp_path, monkeypatch):
         assert "探测 TDX" in result.output
         assert "600519.SH" in result.output
         assert config_out.exists()
-        assert (data_root / "curated" / "instruments" / "part-merged.parquet").exists()
-        assert list((data_root / "curated" / "daily_bars").glob("**/*.parquet"))
-        # Fetched is not published: the calendar must reach curated too.
-        assert list((data_root / "curated" / "trading_calendar").glob("**/*.parquet"))
+        # Only the source steps are mocked. The demo must exercise the same
+        # catalog publication and SQL read as an ordinary run.
+        assert (data_root / "lake" / "catalog.sqlite").is_file()
+        assert list((data_root / "lake" / "data" / "main" / "instruments").rglob("*.parquet"))
+        assert list((data_root / "lake" / "data" / "main" / "trading_calendar").rglob("*.parquet"))
+        _assert_query_keeps_daily_dates(config_out)
     finally:
         STEP_REGISTRY.update(originals)
+
+
+def test_demo_distinguishes_file_lock_failure_from_a_connection_failure(tmp_path, monkeypatch):
+    from equitylake_core.lock import LockBusy
+
+    def fail(_config):
+        raise LockBusy("tdx.lock is held")
+
+    monkeypatch.setattr("cnequity.cli.demo._probe_tdx", fail)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "init",
+            "--profile",
+            "demo",
+            "--data-root",
+            str(tmp_path / "lake"),
+            "--config-out",
+            str(tmp_path / "demo.toml"),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "Local file lock failed: tdx.lock is held" in result.output
+    assert "Cannot connect to TDX" not in result.output
+
+
+def test_demo_reports_a_windows_permission_error_on_its_actual_tdx_lock(tmp_path, monkeypatch):
+    import ctypes
+    import errno
+
+    from cnequity.adapters.tdx_protocol import client
+    from equitylake_core import lock
+
+    limits = (tmp_path / "limits").resolve()
+    monkeypatch.setenv("CNE_RATE_LIMIT_ROOT", str(limits))
+    # Use a cached endpoint so the actual probe reaches one lock attempt and
+    # the network guard catches any mistaken attempt to start a connection.
+    monkeypatch.setattr(client, "_TDX_SERVER_CACHE", ("192.0.2.1", 7709))
+    native_try = lock._try_lock
+    native_range = lock._windows_range
+    denied_paths = []
+
+    def win_error(code):
+        exc = PermissionError(errno.EACCES, "Access is denied")
+        exc.winerror = code
+        return exc
+
+    def try_lock(handle, *, shared):
+        path = Path(handle.name).resolve()
+        if path.parent != limits:
+            return native_try(handle, shared=shared)
+        assert path.stat().st_size == 0
+        denied_paths.append(path)
+        return lock._try_windows(handle, shared=shared)
+
+    def windows_range(handle, **kwargs):
+        if Path(handle.name).resolve().parent == limits:
+            return 5
+        return native_range(handle, **kwargs)
+
+    monkeypatch.setattr(ctypes, "WinError", win_error, raising=False)
+    monkeypatch.setattr(lock, "_windows_range", windows_range)
+    monkeypatch.setattr(lock, "_try_lock", try_lock)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "init",
+            "--profile",
+            "demo",
+            "--data-root",
+            str(tmp_path / "lake"),
+            "--config-out",
+            str(tmp_path / "demo.toml"),
+        ],
+    )
+    assert result.exit_code == 1, result.output
+    assert len(denied_paths) == 1
+    assert "Local file lock failed" in result.output
+    assert denied_paths[0].name in result.output
+    assert "Access is denied" in result.output
+    assert "Cannot connect to TDX" not in result.output
 
 
 def test_demo_help_lists_command():
@@ -213,6 +284,48 @@ def test_sample_then_demo_with_defaults_do_not_collide(tmp_path, monkeypatch):
     assert demo.exit_code == 0, demo.output
     assert seen["data_root"] == Path("data/cnequity-demo")
     assert seen["config_out"] == Path("configs/cnequity.demo.toml")
+
+
+@pytest.mark.parametrize("empty_catalog", [False, True])
+def test_sample_init_can_retry_after_an_extension_failure(tmp_path, monkeypatch, empty_catalog):
+    from cnequity.query import load
+    from equitylake_core.catalog import CATALOG_FILE, _enable_wal
+    from equitylake_core.extensions import ExtensionUnavailableError
+
+    root = tmp_path / "sample"
+    catalog_path = root / "lake" / CATALOG_FILE
+    if empty_catalog:
+        catalog_path.parent.mkdir(parents=True)
+        _enable_wal(catalog_path)
+    args = [
+        "init",
+        "--profile",
+        "sample",
+        "--days",
+        "2",
+        "--symbols",
+        "600519.SH",
+        "--data-root",
+        str(root),
+        "--config-out",
+        str(tmp_path / "sample.toml"),
+    ]
+
+    def unavailable(*args, **kwargs):
+        raise ExtensionUnavailableError("ducklake", [("official", "offline")])
+
+    with monkeypatch.context() as patch:
+        patch.setattr("equitylake_core.catalog.ensure_extensions", unavailable)
+        failed = CliRunner().invoke(cli, args)
+    assert failed.exit_code == 1
+    assert "EQUITYLAKE_EXTENSION_DIR" in failed.output
+    assert catalog_path.exists() == empty_catalog
+
+    retry = CliRunner().invoke(cli, args)
+    assert retry.exit_code == 0, (retry.output, retry.exception)
+    bars = load("daily_bars", data_root=root)
+    assert bars.height == 2
+    assert bars["source"].unique().to_list() == ["mock"]
 
 
 def test_demo_refuses_a_data_root_holding_the_sample(tmp_path, monkeypatch):
@@ -275,9 +388,20 @@ def test_cne_demo_sample_needs_no_network(tmp_path, monkeypatch):
     assert "离线样例" in result.output
     assert "source=mock" in result.output
     assert config_out.exists()
-    bars = pl.read_parquet(list((data_root / "curated" / "daily_bars").glob("**/*.parquet")))
+    assert (data_root / "lake" / "catalog.sqlite").is_file()
+    dataset = data_root / "lake" / "data" / "main" / "daily_bars"
+    sample_files = sorted(dataset.rglob("*.parquet"))
+    assert sample_files
+    bars = pl.concat([pl.read_parquet(path) for path in sample_files])
     assert bars.height == 10
     assert bars["source"].unique().to_list() == ["mock"]
+    with duckdb.connect() as con:
+        dates = con.execute(
+            "SELECT DISTINCT trade_date FROM read_parquet(?, hive_partitioning = false) ORDER BY 1",
+            [[path.as_posix() for path in sample_files]],
+        ).fetchall()
+    assert dates == [(date(2024, 6, day),) for day in range(24, 29)]
+    _assert_query_keeps_daily_dates(config_out)
 
     status = CliRunner().invoke(cli, ["status", "--datasets", "--config", str(config_out)])
     assert status.exit_code == 0, status.output
@@ -288,6 +412,24 @@ def test_cne_demo_sample_needs_no_network(tmp_path, monkeypatch):
     assert audit.exit_code == 0, audit.output
     assert "0 error" in audit.output
     assert "预期 info" in audit.output
+
+
+def _assert_query_keeps_daily_dates(config_out):
+    result = CliRunner().invoke(
+        cli,
+        [
+            "query",
+            "--config",
+            str(config_out),
+            "--sql",
+            "SELECT DISTINCT trade_date, typeof(trade_date) FROM daily_bars "
+            "WHERE trade_date BETWEEN DATE '2024-06-27' AND DATE '2024-06-28' ORDER BY 1",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "DATE" in result.output
+    assert "2024-06-27" in result.output
+    assert "2024-06-28" in result.output
 
 
 def test_sample_ends_ready_for_the_panel_and_an_agent(tmp_path):
@@ -482,8 +624,16 @@ def test_return_summary_compares_raw_and_adjusted_series():
     assert result["rows"] == 2
 
 
-def test_research_demo_derives_factors_and_requires_exact_rows(monkeypatch):
+def _research_config(tmp_path):
+    """An empty lake for a research demo whose factor derivation and reads are faked."""
+    from cnequity.config import Config
+
+    return Config(data_root=tmp_path / "lake")
+
+
+def test_research_demo_derives_factors_and_requires_exact_rows(tmp_path, monkeypatch):
     from cnequity.cli.demo import _run_research_demo
+    from cnequity.storage.derived_output import DerivedOutput
 
     calls: dict[str, object] = {}
 
@@ -514,13 +664,16 @@ def test_research_demo_derives_factors_and_requires_exact_rows(monkeypatch):
     monkeypatch.setattr("cnequity.query.reader.load", fake_load)
 
     result = _run_research_demo(
-        object(),
+        _research_config(tmp_path),
         ["600519.SH"],
         date(2024, 6, 27),
         date(2024, 6, 28),
     )
 
-    assert calls["derive"] == {
+    derive = dict(calls["derive"])
+    # The factors are derived into a checkout of the lake, never its folders.
+    assert isinstance(derive.pop("output"), DerivedOutput)
+    assert derive == {
         "adjust_type": "hfq",
         "refresh_symbols": ["600519.SH"],
         "full": True,
@@ -642,6 +795,8 @@ def test_cne_demo_intraday_offline(tmp_path, monkeypatch):
         out = config.curated_root / "trading_calendar" / "trade_date=2024"
         out.mkdir(parents=True, exist_ok=True)
         write_parquet_atomic(out / "part-000.parquet", df)
+        # The lake reads only its catalog: publish what the fake wrote.
+        publish_folders(config, "trading_calendar")
         return {"rows_read": df.height, "rows_written": df.height}
 
     def fake_daily_bars(config, trade_date, run_id, context):
@@ -664,11 +819,9 @@ def test_cne_demo_intraday_offline(tmp_path, monkeypatch):
         return {"rows_read": df.height, "rows_written": df.height}
 
     def fake_compact(config, trade_date, run_id, context):
-        from cnequity.storage.parquet import compact_dataset
-
         total = 0
         for dataset in ("daily_bars", "minute_bars"):
-            total += compact_dataset(config.staging_root, config.curated_root, dataset, run_id)
+            total += compact_into_lake(config, dataset, run_id)
         return {"rows_read": total, "rows_written": total}
 
     names = ("trading_calendar", "daily_bars", "minute_bars", "compact")
@@ -704,7 +857,7 @@ def test_cne_demo_intraday_offline(tmp_path, monkeypatch):
         assert "是完整的 240 根/日" in result.output
         assert "bar_time 是这一分钟的**收盘**时刻" in result.output
         assert 'load("minute_bars"' in result.output
-        assert list((data_root / "curated" / "minute_bars").glob("**/*.parquet"))
+        assert root_parquet_files(data_root / "curated" / "minute_bars")
     finally:
         STEP_REGISTRY.update(originals)
 
@@ -808,7 +961,7 @@ def test_demo_enables_sina_only_for_the_research_view(tmp_path, monkeypatch, res
 
 
 @pytest.mark.usefixtures("chinese_output")
-def test_research_demo_keeps_bars_when_no_factor_source_is_available(monkeypatch):
+def test_research_demo_keeps_bars_when_no_factor_source_is_available(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from cnequity.cli.demo import _run_research_demo
@@ -820,14 +973,16 @@ def test_research_demo_keeps_bars_when_no_factor_source_is_available(monkeypatch
             findings=[{"severity": "error", "check": "adj_factor_fetch_failed"}],
         ),
     )
-    result = _run_research_demo(None, ["600519.SH"], date(2024, 6, 27), date(2024, 6, 28))
+    result = _run_research_demo(
+        _research_config(tmp_path), ["600519.SH"], date(2024, 6, 27), date(2024, 6, 28)
+    )
     assert result["execution_status"] == "completed"
     assert result["rows"] == 0
     assert "unadjusted daily bars" in result["fallback"]
 
 
 @pytest.mark.usefixtures("chinese_output")
-def test_research_demo_does_not_hide_factor_integrity_errors(monkeypatch):
+def test_research_demo_does_not_hide_factor_integrity_errors(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from cnequity.cli.demo import _run_research_demo
@@ -839,11 +994,13 @@ def test_research_demo_does_not_hide_factor_integrity_errors(monkeypatch):
         ),
     )
     with pytest.raises(click.ClickException, match="因子校验失败"):
-        _run_research_demo(None, ["600519.SH"], date(2024, 6, 27), date(2024, 6, 28))
+        _run_research_demo(
+            _research_config(tmp_path), ["600519.SH"], date(2024, 6, 27), date(2024, 6, 28)
+        )
 
 
 @pytest.mark.parametrize("missing", ["bars", "factors"])
-def test_research_demo_uses_a_later_symbol_with_exact_inputs(monkeypatch, missing):
+def test_research_demo_uses_a_later_symbol_with_exact_inputs(tmp_path, monkeypatch, missing):
     from types import SimpleNamespace
 
     from cnequity.cli.demo import _run_research_demo
@@ -875,14 +1032,16 @@ def test_research_demo_uses_a_later_symbol_with_exact_inputs(monkeypatch, missin
 
     monkeypatch.setattr("cnequity.query.reader.load", load)
     result = _run_research_demo(
-        None, ["600519.SH", "000001.SZ"], date(2024, 6, 27), date(2024, 6, 28)
+        _research_config(tmp_path), ["600519.SH", "000001.SZ"], date(2024, 6, 27), date(2024, 6, 28)
     )
     assert result["symbol"] == "000001.SZ"
     assert result["exact"] is True
 
 
 @pytest.mark.usefixtures("chinese_output")
-def test_research_demo_finishes_when_derived_factors_do_not_cover_requested_bars(monkeypatch):
+def test_research_demo_finishes_when_derived_factors_do_not_cover_requested_bars(
+    tmp_path, monkeypatch
+):
     from types import SimpleNamespace
 
     from cnequity.cli.demo import _run_research_demo
@@ -899,13 +1058,15 @@ def test_research_demo_finishes_when_derived_factors_do_not_cover_requested_bars
         return pl.DataFrame({"trade_date": [date(2024, 6, 28)], "close": [10.0]})
 
     monkeypatch.setattr("cnequity.query.reader.load", load)
-    result = _run_research_demo(None, ["600519.SH"], date(2024, 6, 27), date(2024, 6, 28))
+    result = _run_research_demo(
+        _research_config(tmp_path), ["600519.SH"], date(2024, 6, 27), date(2024, 6, 28)
+    )
     assert result["execution_status"] == "completed"
     assert result["status"] == "degraded"
     assert "unadjusted daily bars" in result["fallback"]
 
 
-def test_research_demo_does_not_hide_other_reader_errors(monkeypatch):
+def test_research_demo_does_not_hide_other_reader_errors(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     from cnequity.cli.demo import _run_research_demo
@@ -921,7 +1082,9 @@ def test_research_demo_does_not_hide_other_reader_errors(monkeypatch):
 
     monkeypatch.setattr("cnequity.query.reader.load", load)
     with pytest.raises(ReaderError, match="invalid adjustment dataset"):
-        _run_research_demo(None, ["600519.SH"], date(2024, 6, 27), date(2024, 6, 28))
+        _run_research_demo(
+            _research_config(tmp_path), ["600519.SH"], date(2024, 6, 27), date(2024, 6, 28)
+        )
 
 
 def test_run_intraday_demo_displays_an_available_symbol_from_partial_scope(tmp_path, monkeypatch):

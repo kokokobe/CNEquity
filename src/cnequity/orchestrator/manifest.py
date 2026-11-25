@@ -10,7 +10,18 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from cnequity.orchestrator.outcomes import step_outcome
+from cnequity.orchestrator.outcomes import (
+    LEGACY_STATUSES,
+    RESULT_SCHEMA_VERSION,
+    STEP_STATUSES,
+    ExecutionStatus,
+    RunStatus,
+    run_status,
+    status_word,
+    step_outcome,
+    summarize_coverage,
+    summarize_publication,
+)
 
 
 def _utcnow() -> str:
@@ -47,9 +58,7 @@ UNLOCKED_RUN_GRACE_SECONDS = 60.0
 DATASET_RESULT_STAGES = frozenset(
     {"fetch", "stage", "compact", "derive", "audit", "publish_revision"}
 )
-DATASET_RESULT_STATUSES = frozenset(
-    {"success", "warning", "failed", "skipped", "blocked", "degraded"}
-)
+DATASET_RESULT_STATUSES = frozenset(status.value for status in STEP_STATUSES)
 DATASET_RESULT_CRITICALITIES = frozenset({"core", "research", "advisory"})
 
 # A batch that a step has planned but no worker has picked up yet.
@@ -72,7 +81,37 @@ ACTIVE_BATCH_STATUSES = ("running", "stale", QUEUED_BATCH_STATUS)
 # Statuses a retry may pick a batch up from. ``queued`` belongs here because
 # such a row carries its full symbol list and window: it is work this run
 # planned and can still perform, not a failure needing diagnosis.
-RETRYABLE_BATCH_STATUSES = ("failed", "warning", QUEUED_BATCH_STATUS)
+RETRYABLE_BATCH_STATUSES = ("failed", "degraded", QUEUED_BATCH_STATUS)
+
+
+#: Bump whenever ``Manifest._ensure_schema`` changes, so existing databases
+#: run it once more; a current database skips it on open.
+SCHEMA_VERSION = 1
+
+
+def _rewrite_legacy_statuses(conn: sqlite3.Connection) -> None:
+    """Rewrite statuses stored before :class:`RunStatus` into it, once per word.
+
+    ``warning`` and ``partial`` become ``degraded``; ``skipped_<why>`` becomes
+    ``skipped`` with ``<why>`` as the reason. Idempotent: nothing matches the
+    second time.
+    """
+    for word, (status, reason) in LEGACY_STATUSES.items():
+        conn.execute(
+            "UPDATE ingestion_runs SET status = ?, reason_code = COALESCE(reason_code, ?) "
+            "WHERE status = ?",
+            (status.value, reason, word),
+        )
+        conn.execute(
+            "UPDATE ingestion_batches SET status = ?, reason_code = COALESCE(reason_code, ?) "
+            "WHERE status = ?",
+            (status.value, reason, word),
+        )
+        conn.execute(
+            "UPDATE dataset_results SET status = ?, reason_code = COALESCE(reason_code, ?) "
+            "WHERE status = ?",
+            (status.value, reason, word),
+        )
 
 
 def _sql_tuple(values: tuple[str, ...]) -> str:
@@ -164,7 +203,8 @@ class _ClosingConnection(sqlite3.Connection):
 
 
 class Manifest:
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, config=None):
+        self._config = config
         # Worker-pool children pass a str path across process boundaries.
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,6 +221,11 @@ class Manifest:
 
     def _ensure_schema(self) -> None:
         with self._connect() as conn:
+            # Every reader opens a Manifest; the DDL and the legacy status
+            # rewrite below are full-table writes that would take the write
+            # lock on each open. Once a database is current, skip them.
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS ingestion_runs (
@@ -212,6 +257,7 @@ class Manifest:
                     error_message TEXT,
                     heartbeat_at TEXT,
                     blocks_compaction INTEGER DEFAULT 1,
+                    source_routes_json TEXT,
                     PRIMARY KEY (run_id, batch_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_batches_run_status
@@ -251,12 +297,15 @@ class Manifest:
                 conn.execute("ALTER TABLE ingestion_batches ADD COLUMN execution_status TEXT")
             if "reason_code" not in cols:
                 conn.execute("ALTER TABLE ingestion_batches ADD COLUMN reason_code TEXT")
+            if "source_routes_json" not in cols:
+                conn.execute("ALTER TABLE ingestion_batches ADD COLUMN source_routes_json TEXT")
             run_cols = {row[1] for row in conn.execute("PRAGMA table_info(ingestion_runs)")}
             for name, definition in (
                 ("execution_status", "TEXT"),
                 ("coverage_status", "TEXT NOT NULL DEFAULT 'unknown'"),
                 ("publication_status", "TEXT NOT NULL DEFAULT 'none'"),
                 ("result_schema_version", "INTEGER NOT NULL DEFAULT 1"),
+                ("reason_code", "TEXT"),
             ):
                 if name not in run_cols:
                     conn.execute(f"ALTER TABLE ingestion_runs ADD COLUMN {name} {definition}")
@@ -311,6 +360,8 @@ class Manifest:
                 "CREATE INDEX IF NOT EXISTS idx_dataset_results_dataset "
                 "ON dataset_results(dataset, stage, status)"
             )
+            _rewrite_legacy_statuses(conn)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
     def _batch_activity_at(row: sqlite3.Row) -> datetime | None:
@@ -340,6 +391,10 @@ class Manifest:
         """
         run_id = run_id or str(uuid.uuid4())
         metadata = dict(metadata or {})
+        if self._config is not None:
+            from cnequity.config.provenance import run_configuration
+
+            metadata["effective_config"] = run_configuration(self._config)
         # A dashboard job sets this in its own process, and in every child that
         # process starts (retry --failed-groups inherits the environment). A
         # run tagged this way is not "the day's scheduled pipeline".
@@ -378,18 +433,21 @@ class Manifest:
         rows_read: int = 0,
         rows_written: int = 0,
         error_message: str | None = None,
+        *,
+        reason_code: str | None = None,
     ) -> None:
-        # A caller may still pass the legacy ``warning`` spelling or may
-        # finalize a run without first asking for its aggregate.  Once logical
-        # receipts exist, make the persisted run status obey the same
-        # execution/coverage policy as ``aggregate_run_status``. Runs from before
-        # this table was introduced retain their original status.
+        # A caller may finalize a run without first asking for its aggregate.
+        # Once logical receipts exist, make the persisted run status obey the
+        # same execution/coverage policy as ``aggregate_run_status``. Runs from
+        # before this table was introduced retain their original status.
+        status, reason_code = run_status(status, reason_code)
+        status = status.value
         aggregate = self.aggregate_run_status(run_id)
-        if status in {"success", "warning", "degraded", "failed"}:
+        if status in {"success", "degraded", "failed"}:
             if aggregate["results"]:
                 if aggregate["status"] == "failed" or status == "failed":
                     status = "failed"
-                elif aggregate["status"] == "degraded" or status in {"warning", "degraded"}:
+                elif aggregate["status"] == "degraded" or status == "degraded":
                     status = "degraded"
                 else:
                     status = "success"
@@ -398,7 +456,8 @@ class Manifest:
                 """
                 UPDATE ingestion_runs
                 SET status = ?, finished_at = ?, rows_read = ?, rows_written = ?, error_message = ?,
-                    execution_status = ?, coverage_status = ?, publication_status = ?
+                    execution_status = ?, coverage_status = ?, publication_status = ?,
+                    reason_code = ?
                 WHERE run_id = ?
                 """,
                 (
@@ -410,6 +469,7 @@ class Manifest:
                     "failed" if status == "failed" else aggregate["execution_status"],
                     aggregate["coverage_status"],
                     aggregate["publication_status"],
+                    reason_code,
                     run_id,
                 ),
             )
@@ -565,6 +625,7 @@ class Manifest:
         request_retry_count: int | None = None,
         execution_status: str | None = None,
         reason_code: str | None = None,
+        source_routes: dict[str, list[str]] | None = None,
     ) -> None:
         if request_retry_count is not None:
             try:
@@ -573,6 +634,7 @@ class Manifest:
                 raise ValueError("request_retry_count must be an integer") from exc
             if request_retry_count < 0:
                 raise ValueError("request_retry_count must be non-negative")
+        status = status_word(status)
         with self._connect() as conn:
             conn.execute(
                 """
@@ -585,8 +647,9 @@ class Manifest:
                     END,
                     execution_status = ?,
                     reason_code = ?,
+                    source_routes_json = ?,
                     blocks_compaction = CASE
-                        WHEN ? IN ('warning', 'failed', 'stale') THEN 1
+                        WHEN ? IN ('degraded', 'failed', 'stale') THEN 1
                         ELSE blocks_compaction
                     END
                 WHERE run_id = ? AND batch_id = ? AND status = 'running'
@@ -602,6 +665,7 @@ class Manifest:
                     request_retry_count,
                     execution_status or step_outcome(status).execution_status,
                     reason_code,
+                    json.dumps(source_routes, sort_keys=True) if source_routes else None,
                     status,
                     run_id,
                     batch_id,
@@ -772,7 +836,7 @@ class Manifest:
                 UPDATE ingestion_batches
                 SET status = 'superseded', error_message = ?
                 WHERE run_id = ? AND batch_id IN ({placeholders})
-                  AND status IN ('failed', 'warning', 'stale')
+                  AND status IN ('failed', 'degraded', 'stale')
                 """,
                 (message, run_id, *ids),
             )
@@ -790,7 +854,7 @@ class Manifest:
                 UPDATE ingestion_batches
                 SET retry_count = retry_count + 1
                 WHERE run_id = ? AND batch_id IN ({placeholders})
-                  AND status IN ('failed', 'warning')
+                  AND status IN ('failed', 'degraded')
                 """,
                 (run_id, *ids),
             )
@@ -1188,6 +1252,7 @@ class Manifest:
         """Upsert a versioned result, preserving detailed retry attempts."""
         if stage not in DATASET_RESULT_STAGES:
             raise ValueError(f"invalid dataset result stage: {stage!r}")
+        status = status_word(status)
         if status not in DATASET_RESULT_STATUSES:
             raise ValueError(f"invalid dataset result status: {status!r}")
         if criticality not in DATASET_RESULT_CRITICALITIES:
@@ -1322,12 +1387,12 @@ class Manifest:
             ) or (criticality == "core" and status in {"failed", "blocked"}):
                 core_failures.append(item)
             elif (
-                status in {"warning", "degraded", "failed", "blocked"}
+                status in {"degraded", "failed", "blocked"}
                 or row["reason_code"] == "input_unavailable"
             ):
                 degraded_results.append(item)
         usable = any(
-            row["status"] in {"success", "warning", "degraded"}
+            row["status"] in {"success", "degraded"}
             and row["stage"] not in {"audit", "compact"}
             and (row["usable_result"] or row["rows_written"] > 0)
             for row in rows
@@ -1338,31 +1403,17 @@ class Manifest:
             status = "degraded"
         else:
             status = "success"
-        coverage = {row["coverage_status"] for row in rows} - {"not_applicable"}
-        publications = {
-            row["publication_status"] for row in rows if row["stage"] == "publish_revision"
-        }
+        execution = (
+            ExecutionStatus.FAILED if status == RunStatus.FAILED else ExecutionStatus.COMPLETED
+        )
         return {
             "status": status,
-            "result_schema_version": 2,
-            "execution_status": "failed" if status == "failed" else "completed",
-            "coverage_status": "partial"
-            if "partial" in coverage
-            else "unknown"
-            if "unknown" in coverage
-            else "complete"
-            if coverage
-            else "not_applicable",
-            "publication_status": "partial"
-            if "partial" in publications
-            or ("published" in publications and "rejected" in publications)
-            else "published"
-            if "published" in publications
-            else "rejected"
-            if "rejected" in publications
-            else "unchanged"
-            if "unchanged" in publications
-            else "none",
+            "result_schema_version": RESULT_SCHEMA_VERSION,
+            "execution_status": execution.value,
+            "coverage_status": summarize_coverage(row["coverage_status"] for row in rows).value,
+            "publication_status": summarize_publication(
+                row["publication_status"] for row in rows if row["stage"] == "publish_revision"
+            ).value,
             "usable_result": usable,
             "counts": counts,
             "core_failures": core_failures,

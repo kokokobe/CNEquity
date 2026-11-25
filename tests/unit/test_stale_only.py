@@ -22,30 +22,56 @@ BEHIND = date(2026, 7, 29)
 FETCHED = datetime(2026, 7, 31, 12, 0, tzinfo=timezone.utc)
 
 
-def _write(config, dataset: str, day: date) -> None:
-    part = config.curated_root / dataset / f"trade_date={day}"
-    part.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame(
-        {
-            "symbol": ["600519.SH"],
-            "trade_date": [day],
-            "source": ["tdx_protocol"],
-            "data_version": ["v1"],
-            "fetched_at": [FETCHED],
-        }
-    ).write_parquet(part / "part-0.parquet")
+def _write(config, dataset: str, day: date, column: str = "trade_date", **extra) -> None:
+    """Rows of *dataset* through *day*, published into the lake's catalog."""
+    from tests.catalog_seed import publish_rows
+
+    publish_rows(
+        config,
+        dataset,
+        pl.DataFrame(
+            {
+                "symbol": ["600519.SH"],
+                column: [day],
+                **{name: [value] for name, value in extra.items()},
+                "source": ["tdx_protocol"],
+                "data_version": ["v1"],
+                "fetched_at": [FETCHED],
+            }
+        ),
+        run_id=f"seed-{dataset}",
+    )
 
 
 def _watermark(config, dataset: str, day: date) -> None:
-    from cnequity.storage.state import StateStore
-
-    StateStore(config.meta_root).set_date(dataset, day)
+    """The watermark is read off the rows ``_write`` published."""
 
 
 def _snapshot_capture(config, dataset: str, day: date) -> None:
-    from cnequity.storage.state import StateStore
+    """A capture of a rolling snapshot: a refresh on the coverage ledger."""
+    from datetime import time
+    from zoneinfo import ZoneInfo
 
-    StateStore(config.meta_root).set_date(dataset, day, field="last_snapshot_date")
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core import coverage as cov
+    from equitylake_core.catalog import Catalog
+
+    asked = datetime.combine(day, time(12), ZoneInfo("Asia/Shanghai"))
+    with Catalog(lake_root(config), create=True) as catalog:
+        cov.record(
+            catalog,
+            pl.DataFrame(
+                {
+                    "dataset": [dataset],
+                    "period": [day.isoformat()],
+                    "entity": [""],
+                    "run": [f"run:seed:{dataset}:refresh"],
+                    "asked_at": [asked],
+                    "outcome": ["empty"],
+                }
+            ),
+            message=f"seed {dataset}",
+        )
 
 
 @pytest.fixture
@@ -67,18 +93,7 @@ def test_a_feed_the_events_job_owns_is_left_to_that_job(lake):
     """Two jobs, two locks: the daily stale pass must not re-fetch an event feed."""
     from cnequity.config.loader import ScheduleGroup
 
-    part = lake.curated_root / "announcement_index" / f"announce_date={BEHIND}"
-    part.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame(
-        {
-            "announcement_id": ["A-1"],
-            "symbol": ["600519.SH"],
-            "announce_date": [BEHIND],
-            "source": ["cninfo"],
-            "data_version": ["v1"],
-            "fetched_at": [FETCHED],
-        }
-    ).write_parquet(part / "part-0.parquet")
+    _write(lake, "announcement_index", BEHIND, "announce_date", announcement_id="A-1")
     _watermark(lake, "announcement_index", BEHIND)
 
     assert "announcement_index" in stale_fetch_steps(lake, ANCHOR)
@@ -118,7 +133,7 @@ def test_nothing_stale_is_a_clean_no_op(config, monkeypatch):
     _snapshot_capture(config, "economic_calendar", ANCHOR)
     _snapshot_capture(config, "share_unlock_schedule", ANCHOR)
     _snapshot_capture(config, "etf_profiles", ANCHOR)
-    monkeypatch.setattr("cnequity.cli.run_cmds.last_trading_day", lambda *_a, **_k: ANCHOR)
+    monkeypatch.setattr("cnequity.cli.run_cmds.current_anchor", lambda _cfg: ANCHOR)
 
     result = CliRunner().invoke(
         cli, ["run", "daily", "--stale-only", "--config", str(config.config_path)]
@@ -164,3 +179,81 @@ def test_scoped_retry_derives_core_outputs_after_compaction(config, monkeypatch)
         ["compact"],
         ["derive_adj_factors", "derive_industry_index"],
     ]
+
+
+@pytest.mark.parametrize(
+    ("selection", "configured_events", "expected"),
+    [
+        ("news_headlines", True, [("events:news", [["news_headlines"], ["compact"]])]),
+        ("news_headlines", False, [("events:stale", [["news_headlines"], ["compact"]])]),
+        ("daily_bars", True, [("daily:stale", [["daily_bars"], ["compact"]])]),
+        ("adj_factors", True, [("daily:stale", [["derive_adj_factors"]])]),
+        (
+            "daily_bars,adj_factors,news_headlines",
+            True,
+            [
+                ("daily:stale", [["daily_bars"], ["compact"], ["derive_adj_factors"]]),
+                ("events:news", [["news_headlines"], ["compact"]]),
+            ],
+        ),
+        ("index_bars", True, []),
+    ],
+)
+def test_explicit_stale_datasets_control_executed_steps(
+    config, monkeypatch, selection, configured_events, expected
+):
+    from cnequity.config import ScheduleGroup
+
+    config.best_effort_enabled = frozenset({"news_headlines", "flash_news_wire"})
+    config.schedule_groups = {
+        "core": ScheduleGroup(at="16:00", steps=["daily_bars", "compact", "derive_adj_factors"])
+    }
+    if configured_events:
+        config.events_groups = {
+            "news": ScheduleGroup(
+                at="21:00",
+                steps=["news_headlines", "flash_news_wire", "announcement_index", "compact"],
+            )
+        }
+    names = ["daily_bars", "adj_factors", "news_headlines", "announcement_index", "index_bars"]
+    marks = [BEHIND] * 4 + [ANCHOR]
+    rows = pl.DataFrame(
+        {
+            "dataset": names,
+            "has_data": [True] * len(names),
+            "watermarked": [True] * len(names),
+            "watermark": marks,
+            "coverage_end": marks,
+        }
+    )
+    monkeypatch.setattr("cnequity.cli.run_cmds._cfg", lambda _path: config)
+    monkeypatch.setattr("cnequity.query.reader.list_datasets", lambda **_kwargs: rows)
+    monkeypatch.setattr("cnequity.cli.run_cmds.last_trading_day", lambda *_a, **_k: ANCHOR)
+
+    weekend = date(2026, 8, 2)
+    jobs = []
+
+    class Engine:
+        def __init__(self, _config):
+            pass
+
+        def run_job(self, name, *, trade_date, waves, **_kwargs):
+            assert trade_date == (weekend if name.startswith("events:") else ANCHOR)
+            jobs.append((name, [wave.steps for wave in waves]))
+            return {"run_id": name, "status": "success"}
+
+    monkeypatch.setattr("cnequity.cli.run_cmds.JobEngine", Engine)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "run",
+            "daily",
+            "--stale-only",
+            "--trade-date",
+            weekend.isoformat(),
+            "--datasets",
+            selection,
+        ],
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert jobs == expected

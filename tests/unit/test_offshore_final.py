@@ -3,6 +3,7 @@
 from datetime import date, datetime, timezone
 
 import polars as pl
+from tests.catalog_seed import commit_tree
 
 from cnequity.config import Config
 from cnequity.domain.schemas import DATASET_SCHEMAS
@@ -45,7 +46,8 @@ def _lake(tmp_path):
     pl.DataFrame(rows, schema=DATASET_SCHEMAS["commodity_bars"]).write_parquet(
         root / "part.parquet"
     )
-    RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).commit(
+    commit_tree(
+        RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root),
         "commodity_bars",
         run_id="seed",
         changed_files=[root / "part.parquet"],
@@ -60,8 +62,8 @@ def _final(cfg, start, end):
     return pl.DataFrame(rows).drop("data_version", "fetched_at")
 
 
-def test_stale_rows_are_replaced_missing_ones_added_and_others_untouched(tmp_path):
-    cfg = _lake(tmp_path)
+def test_stale_rows_are_replaced_missing_ones_added_and_others_untouched(tmp_path, settle):
+    cfg = settle(_lake(tmp_path))
     plan = repair_offshore_final(cfg, fetch=_final)
     assert (plan["rows"], plan["replaced"], plan["added"]) == (2, 1, 1)
     repair_offshore_final(cfg, apply=True, fetch=_final)

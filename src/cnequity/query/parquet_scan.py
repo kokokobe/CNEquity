@@ -26,7 +26,7 @@ from cnequity.domain.partitions import (
     parse_partition,
     partition_value,
 )
-from cnequity.storage.revisions import resolve_committed_root
+from cnequity.storage.revisions import catalog_only, resolve_committed_root
 
 # Re-exported for callers that reach for it here; it is dataset registry
 # metadata and lives in the domain layer so `storage` can read it without
@@ -50,6 +50,22 @@ def _resolved_root(
     )
 
 
+def _current_from_catalog_only(resolved: Path, *, meta_root: Path | None, current: bool) -> bool:
+    """Whether a read of *resolved* may only be answered by the lake catalog.
+
+    The current revision of a lake that reads only its catalog comes from the
+    catalog or not at all: a generation folder left on disk is never read in
+    its place. A read pinned to a revision (``revision=``, a read context) may
+    still read a generation kept on disk: a held revision from before the
+    catalog has no other copy.
+    """
+    from cnequity.query.catalog_read import generation_identity
+
+    if not current or generation_identity(resolved) is None:
+        return False
+    return catalog_only(Path(meta_root) if meta_root is not None else Path(resolved).parents[3])
+
+
 def dataset_has_parquet(
     root: Path,
     *,
@@ -63,11 +79,15 @@ def dataset_has_parquet(
         if committed
         else Path(root)
     )
-    if resolved.exists() and any(resolved.rglob("*.parquet")):
-        return True
     # A published revision the lake catalog holds has data whether or not its
     # generation directory is on disk.
-    return _scan_catalog_files(resolved, config_root=meta_root) is not None
+    if _scan_catalog_files(resolved, config_root=meta_root) is not None:
+        return True
+    if _current_from_catalog_only(
+        resolved, meta_root=meta_root, current=committed and revision is None
+    ):
+        return False
+    return resolved.exists() and any(resolved.rglob("*.parquet"))
 
 
 def parquet_glob(root: Path) -> str:
@@ -207,6 +227,37 @@ def uses_hive_partitions(
     return bool(list_partitions(root, partition_col, resolve=resolve))
 
 
+def loose_root_files(root: Path) -> list[Path]:
+    """Parquet files directly under *root*'s committed revision, outside any partition.
+
+    Only a generation directory can hold them: the lake catalog files every
+    row of a partitioned dataset under its partition.
+    """
+    resolved = _resolved_root(root)
+    return sorted(resolved.glob("*.parquet")) if resolved.is_dir() else []
+
+
+def root_parquet_files(root: Path, *, resolve: bool = True) -> list[Path]:
+    """Every parquet file of *root*'s committed revision, one only the lake catalog holds included.
+
+    A revision published into the catalog names a generation directory that
+    is never created, so walking it finds nothing; its files are the
+    catalog's.
+    """
+    if resolve:
+        root = _resolved_root(root)
+    root = Path(root)
+    if root.is_dir():
+        return sorted(root.rglob("*.parquet"))
+    from cnequity.query.catalog_read import generation_identity, published_files
+
+    identity = generation_identity(root)
+    if identity is None:
+        return []
+    found = published_files(_ConfigRoots(root.parents[3]), *identity)
+    return [] if found is None else sorted(Path(path) for path in found[0])
+
+
 def partition_files_in_range(
     root: Path,
     partition_col: str,
@@ -226,6 +277,15 @@ def partition_files_in_range(
     """
     if resolve:
         root = _resolved_root(root)
+    if not root.is_dir():
+        # A revision only the lake catalog holds: its files sit in folders
+        # named by their partition's value.
+        out = []
+        for path in root_parquet_files(root, resolve=False):
+            part = parse_partition(path.parent.name)
+            if part is None or part.overlaps(start, end):
+                out.append(path)
+        return out
     files = sorted(root.glob("*.parquet"))
     for part in list_partitions(root, partition_col, resolve=False):
         if not part.overlaps(start, end):
@@ -352,6 +412,7 @@ def scan_parquet_root(
     # concurrent compact publishes another revision; retaining this concrete
     # generation path makes the whole query internally consistent.
     logical_dataset = dataset or root.name
+    current = committed and revision is None
     if committed:
         root = _resolved_root(
             root,
@@ -381,6 +442,8 @@ def scan_parquet_root(
             traded_only=traded_only,
             logical_dataset=logical_dataset,
         )
+    if _current_from_catalog_only(root, meta_root=meta_root, current=current):
+        raise FileNotFoundError(f"the lake catalog does not hold the current revision under {root}")
 
     partitioned = uses_hive_partitions(root, partition_col, resolve=False)
     use_hive = (

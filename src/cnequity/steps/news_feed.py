@@ -14,15 +14,15 @@ import base64
 import logging
 import threading
 from datetime import date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
 
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.domain.market_time import SHANGHAI_TZ
 from cnequity.orchestrator.outcomes import SourceUnavailableError
 
 logger = logging.getLogger(__name__)
-CST = ZoneInfo("Asia/Shanghai")
+CST = SHANGHAI_TZ
 # Items keep their news_id, so re-reading a few minutes costs nothing but a
 # duplicate the compact collapses; it guards against items that appear late.
 _OVERLAP = timedelta(minutes=30)
@@ -159,11 +159,11 @@ def _stage_news_locked(config: Config, trade_date: date, run_id: str, dataset: s
     # Archived even when empty: a quiet window is still an observed response.
     _archive(config, canonical, run_id, scope, pages)
     if frame.is_empty():
-        from cnequity.storage.state import StateStore
+        from cnequity.quality.verify import covered_through
 
         if (
             not dataset_has_parquet(config.curated_root / canonical)
-            and StateStore(config.meta_root).get_date(canonical) is None
+            and covered_through(config, canonical) is None
         ):
             # A first capture that finds nothing must not look like a clean start
             # (an empty success once left the dataset unregistered in curated).

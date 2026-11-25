@@ -73,23 +73,29 @@ function pageShell(content, active = "overview") {
 // (the overview's heatmap, say) must not paint over the page the user has
 // since moved to, so every render checks live() after each await.
 let routeSeq = 0;
-function beginRoute() {
+function beginRoute(controls) {
   const seq = ++routeSeq;
   const live = () => seq === routeSeq;
-  return { live, setPage: (content, active) => (live() ? setPage(content, active) : undefined) };
+  let status;
+  const opsStatus = () => (status ??= api(controls ? "/api/ops/status?controls=true" : "/api/ops/status"));
+  return {
+    live,
+    opsStatus,
+    setPage: (content, active) => (live() ? setPage(content, active, opsStatus) : undefined),
+  };
 }
 
-function setPage(content, active = "overview") {
+function setPage(content, active = "overview", opsStatus = () => api("/api/ops/status")) {
   app.innerHTML = pageShell(content, active);
   document.getElementById("refresh-page")?.addEventListener("click", () => location.reload());
-  paintMode();
+  void paintMode(opsStatus);
 }
 
 let modePaint = 0;
-async function paintMode() {
+async function paintMode(opsStatus) {
   const ticket = ++modePaint;
   try {
-    const body = await api("/api/ops");
+    const body = await opsStatus();
     if (ticket !== modePaint) return;
     const el = document.querySelector(".console-mode");
     if (el) el.textContent = modeLabel(body.mode?.label || "");
@@ -122,7 +128,7 @@ async function paintMode() {
       meta.prepend(link);
     }
   } catch {
-    /* a page that cannot read /api/ops still renders its own error */
+    /* The page handles its own load errors. */
   }
 }
 
@@ -155,7 +161,45 @@ async function api(path, options) {
     }
     throw new Error(detail);
   }
+  if (res.headers?.get?.("X-CNE-Refreshing")) noteRefreshing();
   return res.json();
+}
+
+// The server answered from its previous build while the lake moved under it.
+// Say so in the top bar, and once the rebuild lands offer a one-click reload
+// rather than repainting under the reader.
+let refreshWatch = null;
+function noteRefreshing() {
+  if (refreshWatch) return;
+  const show = (html) => {
+    const meta = document.querySelector(".topbar-meta");
+    if (!meta) return;
+    let slot = meta.querySelector(".data-refresh");
+    if (!slot) {
+      slot = document.createElement("span");
+      slot.className = "data-refresh muted";
+      meta.prepend(slot);
+    }
+    slot.innerHTML = html;
+    slot.querySelector("button")?.addEventListener("click", () => {
+      slot.remove();
+      route();
+    });
+  };
+  show(tr("数据后台更新中…", "Updating in the background…"));
+  refreshWatch = setInterval(async () => {
+    try {
+      const sep = TOKEN ? `?token=${encodeURIComponent(TOKEN)}` : "";
+      const res = await fetch(`/api/health${sep}`, { headers: { "X-CNE-Lang": getLang() === "en" ? "en" : "zh-CN" } });
+      if (res.ok && !res.headers?.get?.("X-CNE-Refreshing")) {
+        clearInterval(refreshWatch);
+        refreshWatch = null;
+        show(`<button class="button button-ghost" type="button">${tr("数据已更新 · 刷新", "Updated · Reload")}</button>`);
+      }
+    } catch {
+      /* try again on the next tick */
+    }
+  }, 5000);
 }
 
 const fmt = (n) => (n ?? 0).toLocaleString(getLang() === "en" ? "en" : "zh-CN");
@@ -252,14 +296,7 @@ function dsLink(id) {
   return `<span class="ds-link" data-ds="${esc(id)}">${dsMarkup(id)}</span>`;
 }
 
-async function renderOverview(view) {
-  const [h, tiers, datasets, hm] = await Promise.all([
-    api("/api/health"),
-    api("/api/tiers"),
-    api("/api/datasets"),
-    api(`/api/heatmap?days=${DAYS}`),
-  ]);
-  if (!view.live()) return;
+function overviewSummary(h, ops) {
   const sev = h.findings_by_severity || {};
   const notes = [];
   // The reason strings come from the ingestion layer and are English, with a
@@ -281,59 +318,53 @@ async function renderOverview(view) {
       tone: "stale",
       title: tr(`${h.stale_datasets.length} 个数据集落后`, `${h.stale_datasets.length} stale ${h.stale_datasets.length === 1 ? "dataset" : "datasets"}`),
       chips: h.stale_datasets.map((d) => dsLink(d)).join(""),
-      action: { href: "#/ops?op=daily.stale", label: tr("补抓落后数据集", "Catch up stale datasets") },
+      action: { href: opsHref("daily.stale", { datasets: h.stale_datasets }), label: tr("补抓落后数据集", "Catch up stale datasets") },
     });
   }
   let primaryHref = "#/quality";
   let primaryLabel = tr("查看质量", "Open quality");
-  try {
-    const ops = await api("/api/ops");
-    if (!view.live()) return;
-    const pending = ops.occupancy?.incomplete_init;
-    if (pending?.running) {
-      // An empty lake during its first init is expected; offering to start
-      // another init sent people into a form that could only refuse.
-      notes.push({
-        tone: "info",
-        title: tr("初始化正在进行", "Initialization is running"),
-        detail: tr("数据会随批次陆续出现，进度在运行记录里。", "Data appears batch by batch; the run shows its progress."),
-        action: { href: "#/runs", label: tr("查看进度", "View progress") },
-      });
-      primaryHref = "#/runs";
-      primaryLabel = tr("查看进度", "View progress");
-    } else if (pending) {
-      const resume = `#/ops?op=init.resume&run_id=${encodeURIComponent(pending.run_id)}`;
-      if (ops.occupancy?.lake_empty) {
-        notes.push({
-          tone: "stale",
-          title: tr("湖里还没有 curated 数据", "The lake has no curated data yet"),
-          detail: tr("初始化会下载全市场行情主干。", "Initialization downloads the full-market price spine."),
-          action: { href: "#/ops?op=init.start", label: tr("初始化数据湖", "Initialize the lake") },
-        });
-      }
+  const pending = ops?.occupancy?.incomplete_init;
+  if (pending?.running) {
+    // An empty lake during its first init is expected; offering to start
+    // another init sent people into a form that could only refuse.
+    notes.push({
+      tone: "info",
+      title: tr("初始化正在进行", "Initialization is running"),
+      detail: tr("数据会随批次陆续出现，进度在运行记录里。", "Data appears batch by batch; the run shows its progress."),
+      action: { href: "#/runs", label: tr("查看进度", "View progress") },
+    });
+    primaryHref = "#/runs";
+    primaryLabel = tr("查看进度", "View progress");
+  } else if (pending) {
+    const resume = `#/ops?op=init.resume&run_id=${encodeURIComponent(pending.run_id)}`;
+    if (ops.occupancy?.lake_empty) {
       notes.push({
         tone: "stale",
-        title: tr("初始化没跑完", "Initialization did not finish"),
-        detail: tr("已成功的批次会保留。", "Batches that succeeded are kept."),
-        action: { href: resume, label: tr("继续初始化", "Resume initialization") },
-      });
-      primaryHref = resume;
-      primaryLabel = tr("继续初始化", "Resume initialization");
-    } else if (ops.occupancy?.lake_empty) {
-      notes.push({
-        tone: "stale",
-        title: tr("湖里还没有 curated 数据", "The lake has no curated data yet"),
+        title: tr("湖里还没有发布数据", "The lake has no published data yet"),
         detail: tr("初始化会下载全市场行情主干。", "Initialization downloads the full-market price spine."),
         action: { href: "#/ops?op=init.start", label: tr("初始化数据湖", "Initialize the lake") },
       });
-      primaryHref = "#/ops?op=init.start";
-      primaryLabel = tr("初始化数据湖", "Initialize the lake");
-    } else if (h.stale_datasets.length) {
-      primaryHref = "#/ops?op=daily.stale";
-      primaryLabel = tr("补抓落后数据集", "Catch up stale datasets");
     }
-  } catch {
-    /* overview still renders without the operations summary */
+    notes.push({
+      tone: "stale",
+      title: tr("初始化没跑完", "Initialization did not finish"),
+      detail: tr("已成功的批次会保留。", "Batches that succeeded are kept."),
+      action: { href: resume, label: tr("继续初始化", "Resume initialization") },
+    });
+    primaryHref = resume;
+    primaryLabel = tr("继续初始化", "Resume initialization");
+  } else if (ops?.occupancy?.lake_empty) {
+    notes.push({
+      tone: "stale",
+      title: tr("湖里还没有发布数据", "The lake has no published data yet"),
+      detail: tr("初始化会下载全市场行情主干。", "Initialization downloads the full-market price spine."),
+      action: { href: "#/ops?op=init.start", label: tr("初始化数据湖", "Initialize the lake") },
+    });
+    primaryHref = "#/ops?op=init.start";
+    primaryLabel = tr("初始化数据湖", "Initialize the lake");
+  } else if (h.stale_datasets.length) {
+    primaryHref = opsHref("daily.stale", { datasets: h.stale_datasets });
+    primaryLabel = tr("补抓落后数据集", "Catch up stale datasets");
   }
   if (h.empty_required.length) {
     notes.push({
@@ -342,20 +373,6 @@ async function renderOverview(view) {
       chips: h.empty_required.map((d) => dsLink(d)).join(""),
     });
   }
-
-  const byTier = {};
-  for (const d of datasets) (byTier[d.tier] ||= []).push(d);
-  const totalBytes = tiers.reduce((sum, tier) => sum + (tier.bytes || 0), 0);
-  const tierMeters = (tier) => {
-    const count = tier.datasets || 0;
-    const width = (n) => (count ? ((n || 0) / count) * 100 : 0);
-    const share = totalBytes ? ((tier.bytes || 0) / totalBytes) * 100 : 0;
-    const title = tr(
-      `${tier.fresh} 最新，${tier.stale} 落后，${tier.empty} 为空`,
-      `${tier.fresh} fresh, ${tier.stale} stale, ${tier.empty} empty`,
-    );
-    return `<span class="tier-meters"><span class="tier-health" title="${esc(title)}"><i class="fresh" style="width:${width(tier.fresh)}%"></i><i class="stale" style="width:${width(tier.stale)}%"></i><i class="empty" style="width:${width(tier.empty)}%"></i></span><span class="tier-share" title="${esc(mb(tier.bytes))}"><i style="width:${share}%"></i></span></span>`;
-  };
 
   const state = sev.error ? "error" : notes.length ? "attention" : "healthy";
   const stateLabel = {
@@ -378,6 +395,46 @@ async function renderOverview(view) {
   const headerAction = notes.some((note) => note.action?.href === primaryHref)
     ? ""
     : `<a class="button button-primary" href="${primaryHref}">${esc(primaryLabel)}</a>`;
+  const stateDetail = state === "healthy"
+    ? `${tr("基准日", "Anchor")} ${esc(h.anchor || "-")}`
+    : tr(`${notes.length} 项待核查`, `${notes.length} to review`);
+  return `
+    <section class="page-heading">
+      <div class="heading-row"><h1>${tr("概览", "Overview")}</h1>
+        <div class="action-row"><a class="button button-ghost" href="#/runs">${tr("运行记录", "Runs")}</a>${headerAction}</div>
+      </div>
+    </section>
+    <section class="status-hero status-${state}" aria-live="polite">
+      <span class="dot ${state === "healthy" ? "fresh" : state === "error" ? "error" : "stale"}" aria-hidden="true"></span>
+      <div><strong>${stateLabel}</strong><span>${stateDetail}</span></div>
+      ${attention}
+    </section>
+    <section class="metric-grid" aria-label="${tr("关键指标", "Key metrics")}">
+      ${kpi(num(h.datasets), tr("数据集", "Datasets"))}
+      ${kpi(num(h.fresh), tr("最新", "Fresh"))}
+      ${kpi(num(h.stale, "err"), tr("落后", "Stale"), tr("超过容忍窗口", "Outside tolerance"), h.stale ? "alert" : "")}
+      ${kpi(`<span title="${fmt(h.rows)} ${tr("行", "rows")}">${compact(h.rows)}</span>`, tr("行数", "Rows"), tr("已发布", "published"))}
+      ${kpi(mb(h.bytes), tr("存储", "Storage"), tr("已发布", "published"))}
+      ${kpi(`${num(sev.error, "err")}<span class="metric-secondary"> / ${fmt(sev.warning)}</span>`, tr("审计", "Audit"), "", sev.error ? "alert" : "")}
+    </section>
+  `;
+}
+
+function overviewTiers(tiers, datasets) {
+  const byTier = {};
+  for (const d of datasets) (byTier[d.tier] ||= []).push(d);
+  const totalBytes = tiers.reduce((sum, tier) => sum + (tier.bytes || 0), 0);
+  const tierMeters = (tier) => {
+    const count = tier.datasets || 0;
+    const width = (n) => (count ? ((n || 0) / count) * 100 : 0);
+    const share = totalBytes ? ((tier.bytes || 0) / totalBytes) * 100 : 0;
+    const title = tr(
+      `${tier.fresh} 最新，${tier.stale} 落后，${tier.empty} 为空`,
+      `${tier.fresh} fresh, ${tier.stale} stale, ${tier.empty} empty`,
+    );
+    return `<span class="tier-meters"><span class="tier-health" title="${esc(title)}"><i class="fresh" style="width:${width(tier.fresh)}%"></i><i class="stale" style="width:${width(tier.stale)}%"></i><i class="empty" style="width:${width(tier.empty)}%"></i></span><span class="tier-share" title="${esc(mb(tier.bytes))}"><i style="width:${share}%"></i></span></span>`;
+  };
+
   const tierCards = tiers
     .map((tier) => {
       const status = tier.stale
@@ -396,38 +453,80 @@ async function renderOverview(view) {
     })
     .join("");
 
-  const visibleHeatmapRows = hm.rows.filter((row) => /[#.]/.test(row.cells));
-  const heatmapData = { ...hm, rows: visibleHeatmapRows };
+  return `
+    <section class="surface-panel dataset-panel"><div class="panel-header"><h2>${tr("数据层", "Layers")}</h2><a class="panel-link" href="#/datasets">${tr("全部数据集", "All datasets")}</a></div><div class="tier-grid">${tierCards}</div></section>
+  `;
+}
 
-  const stateDetail = state === "healthy"
-    ? `${tr("基准日", "Anchor")} ${esc(h.anchor || "-")}`
-    : tr(`${notes.length} 项待核查`, `${notes.length} to review`);
-  setPage(`
-    <section class="page-heading">
-      <div class="heading-row"><h1>${tr("概览", "Overview")}</h1>
-        <div class="action-row"><a class="button button-ghost" href="#/runs">${tr("运行记录", "Runs")}</a>${headerAction}</div>
-      </div>
-    </section>
-    <section class="status-hero status-${state}" aria-live="polite">
-      <span class="dot ${state === "healthy" ? "fresh" : state === "error" ? "error" : "stale"}" aria-hidden="true"></span>
-      <div><strong>${stateLabel}</strong><span>${stateDetail}</span></div>
-      ${attention}
-    </section>
-    <section class="metric-grid" aria-label="${tr("关键指标", "Key metrics")}">
-      ${kpi(num(h.datasets), tr("数据集", "Datasets"))}
-      ${kpi(num(h.fresh), tr("最新", "Fresh"))}
-      ${kpi(num(h.stale, "err"), tr("落后", "Stale"), tr("超过容忍窗口", "Outside tolerance"), h.stale ? "alert" : "")}
-      ${kpi(`<span title="${fmt(h.rows)} ${tr("行", "rows")}">${compact(h.rows)}</span>`, tr("行数", "Rows"), "curated")}
-      ${kpi(mb(h.bytes), tr("存储", "Storage"), "curated")}
-      ${kpi(`${num(sev.error, "err")}<span class="metric-secondary"> / ${fmt(sev.warning)}</span>`, tr("审计", "Audit"), "", sev.error ? "alert" : "")}
-    </section>
-    <article class="surface-panel heat-panel"><div class="panel-header"><h2>${tr("覆盖", "Coverage")}</h2><span class="panel-meta">${tr(`${visibleHeatmapRows.length}/${hm.rows.length} 个数据集，${hm.days.length} 个交易日`, `${visibleHeatmapRows.length}/${hm.rows.length} datasets, ${hm.days.length} sessions`)}</span></div>
+function paintOverviewHeatmap(host, hm) {
+  const visibleHeatmapRows = hm.rows.filter((row) => /[#.]/.test(row.cells));
+  host.innerHTML = `
+    <div class="panel-header"><h2>${tr("覆盖", "Coverage")}</h2><span class="panel-meta">${tr(`${visibleHeatmapRows.length}/${hm.rows.length} 个数据集，${hm.days.length} 个交易日`, `${visibleHeatmapRows.length}/${hm.rows.length} datasets, ${hm.days.length} sessions`)}</span></div>
       ${visibleHeatmapRows.length ? `<div id="heat" aria-label="${tr("覆盖", "Coverage")}"></div>` : `<p class="heat-empty">${tr("当前窗口没有分区。", "No partitions in this window.")}</p>`}
       ${visibleHeatmapRows.length ? `<p class="legend"><span><i class="swatch" style="background:var(--cell-covered)"></i> ${tr("有分区", "Present")}</span><span><i class="swatch" style="background:var(--cell-gap)"></i> ${tr("日更缺口", "Daily gap")}</span><span><i class="swatch" style="background:var(--cell-cadence)"></i> ${tr("采集间隔", "Cadence")}</span><span><i class="swatch" style="background:var(--cell-outside)"></i> ${tr("窗口外", "Outside")}</span></p>` : ""}
+  `;
+  if (visibleHeatmapRows.length) heatmap(document.getElementById("heat"), { ...hm, rows: visibleHeatmapRows });
+}
+
+async function renderOverview(view, ctx) {
+  const loading = `<p class="muted" role="status">${tr("正在读取…", "Reading…")}</p>`;
+  view.setPage(`
+    <div id="overview-summary">
+    <section class="page-heading">
+      <div class="heading-row"><h1>${tr("概览", "Overview")}</h1>
+        <div class="action-row"><a class="button button-ghost" href="#/runs">${tr("运行记录", "Runs")}</a></div>
+      </div>
+    </section>
+      ${loading}
+    </div>
+    <article class="surface-panel heat-panel" id="overview-heatmap">
+      <div class="panel-header"><h2>${tr("覆盖", "Coverage")}</h2></div>${loading}
     </article>
-    <section class="surface-panel dataset-panel" id="dataset-list"><div class="panel-header"><h2>${tr("数据层", "Layers")}</h2><a class="panel-link" href="#/datasets">${tr("全部数据集", "All datasets")}</a></div><div class="tier-grid">${tierCards}</div></section>
+    <div id="dataset-list">
+      <section class="surface-panel dataset-panel"><div class="panel-header"><h2>${tr("数据层", "Layers")}</h2></div>${loading}</section>
+    </div>
   `);
-  if (visibleHeatmapRows.length) heatmap(document.getElementById("heat"), heatmapData);
+
+  const paintPanel = async (id, request, paint) => {
+    const host = document.getElementById(id);
+    try {
+      const data = await request;
+      if (view.live() && host) paint(host, data);
+    } catch (err) {
+      if (view.live() && host) {
+        host.innerHTML = `<p class="panel-note err">${tr("读取失败。", "Failed to load.")} ${esc(err.message)}</p>`;
+      }
+    }
+  };
+
+  let health;
+  let ops;
+  const paintSummary = () => {
+    const host = document.getElementById("overview-summary");
+    if (view.live() && health && host) host.innerHTML = overviewSummary(health, ops);
+  };
+  const statusRequest = view.opsStatus().catch(() => null);
+  void statusRequest.then((status) => {
+    ops = status;
+    paintSummary();
+  });
+  const healthRequest = api("/api/health");
+  void paintPanel("dataset-list", Promise.all([api("/api/tiers"), api("/api/datasets")]), (host, [tiers, datasets]) => {
+    host.innerHTML = overviewTiers(tiers, datasets);
+  });
+
+  try {
+    health = await healthRequest;
+  } catch (err) {
+    const status = await statusRequest;
+    if (!view.live()) return;
+    if (status?.mode?.setup) await renderOps(ctx);
+    else throw err;
+    return;
+  }
+  if (!view.live()) return;
+  paintSummary();
+  void paintPanel("overview-heatmap", api(`/api/heatmap?days=${DAYS}`), paintOverviewHeatmap);
 }
 
 function datasetOpLabel(op, why) {
@@ -450,8 +549,8 @@ function datasetActionButtons(dataset) {
 }
 
 function datasetQuick(d) {
+  if (d.freshness === "stale") return `<a class="table-link" href="${opsHref("daily.stale", { datasets: [d.dataset] })}">${tr("补抓", "Catch up")}</a>`;
   if (d.history_mode === "derived") return `<a class="table-link" href="${opsHref("derive.run", { name: d.dataset })}">${tr("重算", "Recompute")}</a>`;
-  if (d.freshness === "stale") return `<a class="table-link" href="${opsHref("daily.stale")}">${tr("补抓", "Catch up")}</a>`;
   if (!d.has_data && d.history_mode !== "snapshot_only") return `<a class="table-link" href="${opsHref("backfill.run", { dataset: d.dataset })}">${tr("回填", "Backfill")}</a>`;
   return `<a class="table-link" href="#/dataset/${encodeURIComponent(d.dataset)}/data">${tr("数据", "Data")}</a>`;
 }
@@ -459,7 +558,8 @@ function datasetQuick(d) {
 async function renderDatasets(view) {
   const datasets = await api("/api/datasets");
   if (!view.live()) return;
-  const stale = datasets.filter((d) => d.freshness === "stale").length;
+  const lagging = datasets.filter((d) => d.freshness === "stale").map((d) => d.dataset);
+  const stale = lagging.length;
   const removed = datasets.some((d) => d.freshness === "removed");
   const filters = [
     ["all", tr("全部", "All")],
@@ -478,7 +578,7 @@ async function renderDatasets(view) {
       )
       .join("");
   setPage(`<section class="page-heading"><div class="heading-row"><h1>${tr("数据集", "Datasets")}</h1>
-    ${stale ? `<div class="action-row"><a class="button button-primary" href="#/ops?op=daily.stale">${tr(`补抓 ${stale} 个落后数据集`, `Catch up ${stale} stale ${stale === 1 ? "dataset" : "datasets"}`)}</a></div>` : ""}</div></section>
+    ${stale ? `<div class="action-row"><a class="button button-primary" href="${opsHref("daily.stale", { datasets: lagging })}">${tr(`补抓 ${stale} 个落后数据集`, `Catch up ${stale} stale ${stale === 1 ? "dataset" : "datasets"}`)}</a></div>` : ""}</div></section>
     <section class="surface-panel catalog-panel"><div class="catalog-toolbar"><label class="search-field"><span aria-hidden="true">⌕</span><input id="dataset-search" type="search" placeholder="${tr("搜索数据集、层级或语义", "Search name, layer, or semantics")}" autocomplete="off"></label><span class="panel-meta" id="dataset-count">${datasets.length} ${tr("个结果", "results")}</span></div>
     <div class="catalog-filters" id="dataset-filters">${filters.map(([id, label]) => `<button type="button" class="button ${id === "all" ? "button-primary" : "button-ghost"}" data-freshness="${id}">${label}</button>`).join("")}</div>
     <div class="catalog-filters" id="dataset-tiers"><button type="button" class="button button-primary" data-tier="all">${tr("全部层级", "All layers")}</button>${tiers.map((code) => `<button type="button" class="button button-ghost" data-tier="${esc(code)}">${esc(tierText(code))}</button>`).join("")}</div>
@@ -1089,12 +1189,11 @@ async function dataTab(d, host, view) {
 async function renderDetail(name, tab, view) {
   view.setPage(`<div class="loading-state"><span>${tr(`加载 ${esc(ds(name))}…`, `Loading ${esc(ds(name))}…`)}</span></div>`, "datasets");
   const enc = encodeURIComponent(name);
-  const [d, series, prov, parts, health] = await Promise.all([
+  const [d, series, prov, parts] = await Promise.all([
     api(`/api/datasets/${enc}`),
     api(`/api/datasets/${enc}/provenance/series`),
     api(`/api/datasets/${enc}/provenance`),
     api(`/api/datasets/${enc}/partitions`).catch(() => []),
-    api("/api/health").catch(() => null),
   ]);
   if (!view.live()) return;
   const cls = d.freshness === "fresh" ? "fresh" : d.freshness === "stale" ? "stale" : "empty";
@@ -1106,8 +1205,8 @@ async function renderDetail(name, tab, view) {
       </div>
     </section>
     <section class="metric-grid detail-metrics" aria-label="${tr("数据集关键指标", "Dataset metrics")}">
-      ${kpi(`<span title="${fmt(d.row_count)} ${tr("行", "rows")}">${compact(d.row_count)}</span>`, tr("行数", "Rows"), "curated")}
-      ${kpi(mb(d.bytes), tr("存储", "Storage"), "curated")}
+      ${kpi(`<span title="${fmt(d.row_count)} ${tr("行", "rows")}">${compact(d.row_count)}</span>`, tr("行数", "Rows"), tr("已发布", "published"))}
+      ${kpi(mb(d.bytes), tr("存储", "Storage"), tr("已发布", "published"))}
       ${kpi(esc(d.watermark || "-"), tr("水位", "Watermark"), d.watermarked ? tr("维护中", "Maintained") : tr("不维护水位", "No watermark"))}
       ${kpi(esc(d.coverage_end || "-"), tr("覆盖至", "Covered through"), partitionText(d.granularity))}
     </section>
@@ -1122,7 +1221,7 @@ async function renderDetail(name, tab, view) {
         )
         .join("")}
     </nav>
-    <div id="tabbody" class="tab-body">${tab === "meta" ? metaTab(d) : tab === "data" ? "" : stateTab(d, prov, health?.anchor || "")}</div>
+    <div id="tabbody" class="tab-body">${tab === "meta" ? metaTab(d) : tab === "data" ? "" : stateTab(d, prov, d.anchor || "")}</div>
     </section>`, "datasets");
 
   if (tab === "state") {
@@ -1294,13 +1393,13 @@ async function route() {
   closeRunStream();
   closeStorage();
   closeOps();
-  const view = beginRoute();
-  const ctx = { api, setPage: view.setPage, esc, dataTable };
   const dataset = location.hash.match(/^#\/dataset\/([^/]+)(?:\/(state|meta|data))?/);
   const run = location.hash.match(/^#\/runs\/([^/?]+)/);
   const qrun = location.hash.match(/^#\/quality\/(.+)$/);
   const opsJob = location.hash.match(/^#\/ops\/jobs\/([^/?]+)/);
   const opsPage = location.hash === "#/ops" || location.hash.startsWith("#/ops?");
+  const view = beginRoute(opsPage);
+  const ctx = { api, setPage: view.setPage, esc, dataTable, opsStatus: view.opsStatus };
   try {
     if (opsJob) await renderOps({ ...ctx, jobId: decodeURIComponent(opsJob[1]) });
     else if (opsPage) await renderOps(ctx);
@@ -1311,7 +1410,7 @@ async function route() {
     else if (qrun) await renderQualityRun(decodeURIComponent(qrun[1]), view);
     else if (location.hash.startsWith("#/quality")) await renderQuality(view);
     else if (location.hash.startsWith("#/datasets")) await renderDatasets(view);
-    else await renderOverview(view);
+    else await renderOverview(view, ctx);
     if (view.live() && !location.hash.includes("?")) window.scrollTo(0, 0);
   } catch (err) {
     if (!view.live()) return;

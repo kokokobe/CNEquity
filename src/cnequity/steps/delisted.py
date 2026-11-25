@@ -42,6 +42,7 @@ from cnequity.domain.rate_limit import (
     sina_retry,
 )
 from cnequity.domain.symbols import is_cdr_symbol, issued_code_space, parse_symbol
+from cnequity.meta_layout import CHECKPOINTS, SOURCE_CACHE  # noqa: E402
 from cnequity.quality.delisted_coverage import (
     _bar_spans as _bar_spans,
 )
@@ -317,14 +318,14 @@ def _recovery_symbol_hash(symbols: list[str] | set[str]) -> str:
 
 
 def _ingested_symbols(config: Config) -> set[str]:
-    path = config.meta_root / "state" / f"{_INGESTED_STATE}.json"
+    path = config.meta_root / CHECKPOINTS / f"{_INGESTED_STATE}.json"
     if not path.exists():
         return set()
     return set(json.loads(path.read_text(encoding="utf-8")).get("completed", []))
 
 
 def _mark_ingested(config: Config, symbols: list[str]) -> None:
-    path = config.meta_root / "state" / f"{_INGESTED_STATE}.json"
+    path = config.meta_root / CHECKPOINTS / f"{_INGESTED_STATE}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     completed = sorted(_ingested_symbols(config) | set(symbols))
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
@@ -467,7 +468,7 @@ def _recovery_scope(start: date, end: date, targets: dict[str, dict[str, str]]) 
 def _recovery_checkpoint_path(config: Config, scope_id: str) -> Path:
     return (
         config.meta_root
-        / "state"
+        / SOURCE_CACHE
         / _RECOVERY_CLAIM
         / f"v{_RECOVERY_EVIDENCE_VERSION}"
         / f"{scope_id}.json"
@@ -523,7 +524,7 @@ def _publish_recovery_receipt(config: Config, checkpoint: dict) -> Path:
             missing.append(symbol)
     if missing:
         raise ValueError(
-            f"cannot publish delisted recovery before {len(missing)} symbol(s) reach curated storage"
+            f"cannot publish delisted recovery before {len(missing)} symbol(s) are published"
         )
     payload = {
         "schema_version": 2,
@@ -542,7 +543,7 @@ def _publish_recovery_receipt(config: Config, checkpoint: dict) -> Path:
 
 def publish_delisted_receipts_for_compacted_run(config: Config, run_id: str) -> list[Path]:
     """Publish recovery authority only after the completing run was compacted."""
-    root = config.meta_root / "state" / _RECOVERY_CLAIM / f"v{_RECOVERY_EVIDENCE_VERSION}"
+    root = config.meta_root / SOURCE_CACHE / _RECOVERY_CLAIM / f"v{_RECOVERY_EVIDENCE_VERSION}"
     if not root.exists():
         return []
     published: list[Path] = []
@@ -973,7 +974,12 @@ def reconcile_delisted_catalog(config: Config, *, sample: int = 15, probe=None) 
         if not source.exists():
             raise RuntimeError("delisted catalogue does not exist")
 
-        backup = config.meta_root / "state" / "history" / f"delisted_catalog-{stamp}.json"
+        backup = (
+            config.meta_root
+            / SOURCE_CACHE
+            / "delisted_catalog_history"
+            / f"delisted_catalog-{stamp}.json"
+        )
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, backup)
         before_sha256 = _file_sha256(backup)
@@ -1037,8 +1043,10 @@ def repair_delisted_instruments(
     # carry no delist_date (or no instruments row at all). Same structural
     # tell the survivorship audit uses.
     retired_orphans: list[str] = []
+    from cnequity.query.parquet_scan import dataset_has_parquet
+
     bars_root = config.curated_root / "daily_bars"
-    lake_last = coverage_end_date(config, "daily_bars") if bars_root.exists() else None
+    lake_last = coverage_end_date(config, "daily_bars") if dataset_has_parquet(bars_root) else None
     if lake_last is not None:
         cutoff = lake_last - timedelta(days=RETIRED_GAP_DAYS)
         from cnequity.query.parquet_scan import scan_parquet_root
@@ -1391,7 +1399,7 @@ def backfill_delisted_bars(
     instruments = _instruments_rows(config, spans)
     if not instruments.is_empty():
         write_fetched(config, run_id, "instruments", instruments, source="sina")
-    write_delisting_events(config, events)
+    write_delisting_events(config, run_id, events)
 
     resolved = set(recovered_spans) | expected_no_data
     all_targets = set(targets)
@@ -1514,11 +1522,16 @@ def classify_ending(bars: pl.DataFrame) -> dict:
     return out
 
 
-def write_delisting_events(config: Config, events: list[dict]) -> int:
-    """Merge *events* into ``derived/delisting_events`` (one row per symbol)."""
+def write_delisting_events(config: Config, run_id: str, events: list[dict]) -> int:
+    """Merge *events* into ``delisting_events`` and publish it (one row per symbol).
+
+    A later classification of a symbol replaces the earlier one; symbols this
+    run did not classify keep theirs. Returns the rows the dataset holds.
+    """
     from cnequity.domain.canonical import dedupe_by_primary_key
+    from cnequity.domain.contracts import contract_fingerprint, dataset_contract
     from cnequity.domain.schemas import DELISTING_EVENTS_SCHEMA, with_provenance
-    from cnequity.storage.atomic import write_parquet_atomic
+    from cnequity.storage.lake_write import DatasetPublish, LakeWrite
 
     if not events:
         return 0
@@ -1534,19 +1547,21 @@ def write_delisting_events(config: Config, events: list[dict]) -> int:
         source="sina",
         data_version="v1",
     )
-    out_dir = config.derived_root / "delisting_events"
-    out_path = out_dir / "part-merged.parquet"
-    frames = [incoming]
-    if out_dir.exists():
-        frames.extend(pl.read_parquet(path) for path in sorted(out_dir.rglob("*.parquet")))
-    merged = (
-        pl.concat(frames, how="diagonal_relaxed")
-        .pipe(dedupe_by_primary_key, "delisting_events")
-        .sort("last_trade_date", descending=True)
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    write_parquet_atomic(out_path, merged, compression="zstd")
-    for stale in out_dir.rglob("*.parquet"):
-        if stale != out_path:
-            stale.unlink()
+    contract = dataset_contract("delisting_events")
+    with LakeWrite(config, run_id) as write:
+        checkout = write.checkout("delisting_events")
+        merged = (
+            pl.concat([incoming, checkout.rows("")], how="diagonal_relaxed")
+            .pipe(dedupe_by_primary_key, "delisting_events")
+            .sort("last_trade_date", descending=True)
+        )
+        checkout.rewrite("", merged)
+        write.publish(
+            {
+                "delisting_events": DatasetPublish(
+                    int(contract["schema_version"]), contract_fingerprint(contract)
+                )
+            },
+            message=f"delisting_events from run {run_id}",
+        )
     return merged.height

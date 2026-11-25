@@ -36,7 +36,6 @@ from cnequity.storage.raw_archive import (
 # Moved to storage.raw_archive so adapters can verify a capture without the
 # step layer; steps keep importing it from here.
 from cnequity.storage.raw_archive import verify_raw_archive as verify_raw_archive
-from cnequity.storage.state import StateStore
 
 logger = logging.getLogger(__name__)
 
@@ -194,17 +193,6 @@ def call_with_run_id(
     return fetch_fn(value, run_id=run_id, **kwargs)
 
 
-def _mark_snapshot_capture(config: Config, dataset: str, snapshot_date: date) -> None:
-    """Record a live-window capture without turning future dates into a watermark."""
-    spec = DATASETS.get(dataset)
-    if spec is not None and not spec.watermark and spec.fetch_semantics == "snapshot":
-        StateStore(config.meta_root).update_max_date(
-            dataset,
-            snapshot_date,
-            field="last_snapshot_date",
-        )
-
-
 def _archive_fetched_payload(
     config: Config,
     run_id: str,
@@ -345,8 +333,6 @@ def write_fetched(
                 )
         except (OSError, ValueError, TypeError) as exc:
             logger.warning("%s: could not save passive source evidence: %s", dataset, exc)
-    if snapshot_date is not None:
-        _mark_snapshot_capture(config, dataset, snapshot_date)
     return result
 
 
@@ -395,7 +381,7 @@ def run_incremental_fetched(
         writer = StagingWriter(config.staging_root)
         missing_days = {
             row["start"]
-            for row in StateStore(config.meta_root).get_payload(dataset).get("missing_ranges", [])
+            for row in _ledger_view(config, dataset).get("missing_ranges", [])
             if row.get("last_failure") == "source_scope_incomplete"
         }
         # A day that staged only part of its rows is fetched again, not reused.
@@ -495,7 +481,6 @@ def run_incremental_fetched(
                     source=source,
                     df=df,
                 )
-            _mark_snapshot_capture(config, dataset, trade_date)
         if findings:
             out["context_updates"] = {"audit_findings": findings}
             # Snapshot coverage gaps are deliberately not promoted here: those
@@ -537,10 +522,6 @@ def run_incremental_fetched(
             request_params=request_params,
             url=url,
         )
-        rejected_days = {date.fromisoformat(day) for day in result.get("rejected_dates", [])}
-        successful_days = [day for day in successful_days if day not in rejected_days]
-    StateStore(config.meta_root).mark_staged_request_days(dataset, run_id, successful_days)
-    _mark_snapshot_capture(config, dataset, trade_date)
     if findings:
         existing = result.get("context_updates", {}).get("audit_findings", [])
         result["context_updates"] = {"audit_findings": [*existing, *findings]}
@@ -548,8 +529,8 @@ def run_incremental_fetched(
         if status is not None:
             result["status"] = status
         if checkpoint_days and status == "degraded":
-            # The missing date is in StateStore and its neighbours are durable
-            # individual files. The batch may settle while coverage remains
+            # The missing date is a gap the planner retries and its neighbours
+            # are durable individual files. The batch may settle while coverage remains
             # explicitly incomplete and the next plan retries that date.
             result["batch_settled"] = True
     return result
@@ -558,3 +539,9 @@ def run_incremental_fetched(
 def empty_ok(df: pl.DataFrame, dataset: str, trade_date: date) -> None:
     if df.is_empty():
         raise SourceUnavailableError(f"{dataset}: no rows returned for {trade_date.isoformat()}")
+
+
+def _ledger_view(config, dataset: str) -> dict:
+    from cnequity.quality.planned_coverage import ledger_view
+
+    return ledger_view(config, dataset)

@@ -56,37 +56,15 @@ def test_mcp_registry_metadata_tracks_the_package():
     assert scripts["cnequity"] == scripts["cne"]
 
 
-def test_documented_counts_match_the_registries():
-    """Counts in prose rot silently; nothing else reads them.
-
-    Found stale in one sweep: the steps module page said 40 registered steps
-    when there were 47, and the contract page still described `pit_quality`
-    falling back to the literal `strict` — a convergence that had already
-    shipped as `not_applicable`.
-    """
+def test_non_pit_datasets_do_not_advertise_strict_pit():
     from cnequity.domain.datasets import DATASETS
 
-    claims = [
-        (ROOT / "README.md", f"**{len(DATASETS)} 个数据集"),
-        (ROOT / "README.en.md", f"**{len(DATASETS)} datasets"),
-        (ROOT / "README.pypi.md", f"**{len(DATASETS)} 个数据集"),
-    ]
-    for path, needle in claims:
-        assert needle in path.read_text(encoding="utf-8"), (
-            f"{path.name} no longer states {needle!r}"
-        )
-
-    # `pit_quality` no longer falls back to a literal "strict" for non-PIT
-    # tables; the contract page must not describe it as if it did.
     placeholders = [
         n
         for n, spec in DATASETS.items()
         if not getattr(spec, "pit", False) and getattr(spec, "pit_quality", None) == "strict"
     ]
-    assert not placeholders, (
-        f"{placeholders} are non-PIT but still carry pit_quality='strict'; "
-        "docs/zh/datasets/contract.md says that fallback is gone"
-    )
+    assert not placeholders, f"{placeholders} are non-PIT but still carry pit_quality='strict'."
 
 
 def test_the_lockfile_records_the_current_version():
@@ -110,3 +88,106 @@ def test_the_lockfile_records_the_current_version():
     assert locked == declared, (
         f"uv.lock says {locked}, pyproject.toml says {declared}; run `uv lock`"
     )
+
+
+def _toml_paths(node: object, prefix: str = "") -> set[str]:
+    paths: set[str] = set()
+    if isinstance(node, dict):
+        for key, value in node.items():
+            path = f"{prefix}.{key}" if prefix else key
+            paths.add(path)
+            paths.update(_toml_paths(value, path))
+    elif isinstance(node, list):
+        for item in node:
+            paths.update(_toml_paths(item, prefix))
+    return paths
+
+
+def test_documented_config_sections_exist_in_example_toml():
+    """Every active `[section]` and `[section].key` in docs must exist in the template."""
+    import re
+
+    example_path = ROOT / "configs" / "cnequity.example.toml"
+    example_text = example_path.read_text(encoding="utf-8")
+    valid_paths = _toml_paths(tomllib.loads(example_text)) | set(
+        re.findall(r"^\s*#?\s*\[\[?([a-z0-9_.-]+)\]?\]\s*$", example_text, re.M)
+    )
+    # Include commented-out `# key = ...` under their active or commented section in the template.
+    current_section = ""
+    for line in example_text.splitlines():
+        if sec := re.match(r"^\s*#?\s*\[\[?([a-z0-9_.-]+)\]?\]\s*$", line):
+            current_section = sec.group(1)
+        elif current_section and (kv := re.match(r"^\s*#\s*([a-z][a-z0-9_]*)\s*=", line)):
+            valid_paths.add(f"{current_section}.{kv.group(1)}")
+
+    section_pattern = re.compile(r"`\[\[?([a-z0-9_.<>一-鿿-]+)\]?\]`")
+    key_pattern = re.compile(r"`\[([a-z0-9_.-]+)\]\.([a-z][a-z0-9_]*)`")
+    for lang in ("zh", "en"):
+        for doc_path in sorted((ROOT / "docs" / lang).rglob("*.md")):
+            page = doc_path.read_text(encoding="utf-8")
+            active = page.split("{#retired}", 1)[0]
+            if doc_path.name == "configuration.md":
+                for raw in section_pattern.findall(active):
+                    cleaned = re.sub(r"\.<[^>]+>", "", raw)
+                    assert cleaned in valid_paths, (
+                        f"{doc_path.relative_to(ROOT)} documents [{raw}], "
+                        f"which is not in configs/cnequity.example.toml"
+                    )
+            for sec, key in key_pattern.findall(active):
+                full_key = f"{sec}.{key}"
+                assert full_key in valid_paths, (
+                    f"{doc_path.relative_to(ROOT)} documents [{sec}].{key}, "
+                    f"which is not in configs/cnequity.example.toml"
+                )
+
+
+def test_quickstart_offline_sample_commands_execute(tmp_path, monkeypatch):
+    """The 3-line offline sample block in quickstart.md and index.md runs end-to-end."""
+    import re
+    import shlex
+
+    from click.testing import CliRunner
+
+    from cnequity.cli.main import cli
+
+    block_re = re.compile(r"```bash\n(.*?cne init --profile sample.*?)```", re.S)
+    blocks = []
+    for rel in (
+        "docs/zh/getting-started/quickstart.md",
+        "docs/en/getting-started/quickstart.md",
+        "docs/zh/index.md",
+        "docs/en/index.md",
+    ):
+        match = block_re.search((ROOT / rel).read_text(encoding="utf-8"))
+        assert match is not None, f"missing sample quickstart block in {rel}"
+        cne_lines = [
+            line.strip() for line in match.group(1).splitlines() if line.strip().startswith("cne ")
+        ]
+        blocks.append(cne_lines)
+
+    assert all(b == blocks[0] for b in blocks), "sample quickstart commands drifted across pages"
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    for cmd_line in blocks[0]:
+        args = shlex.split(cmd_line)[1:]
+        result = runner.invoke(cli, args)
+        assert result.exit_code == 0, f"`{cmd_line}` failed: {result.output}"
+    assert "mock" in result.output
+
+
+def test_documented_cli_commands_exist_in_click_registry():
+    """Every `cne <command>` mentioned in docs must be a registered Click command or moved alias."""
+    import re
+
+    from cnequity.cli._root import MOVED
+    from cnequity.cli.main import cli
+
+    valid_top = set(cli.commands) | {cmd.split()[0] for cmd in MOVED}
+    pattern = re.compile(r"`cne\s+([a-z][a-z0-9-]*)\b")
+    unknown: list[str] = []
+    for lang in ("zh", "en"):
+        for path in sorted((ROOT / "docs" / lang).rglob("*.md")):
+            for cmd in pattern.findall(path.read_text(encoding="utf-8")):
+                if cmd not in valid_top:
+                    unknown.append(f"{path.relative_to(ROOT)}: cne {cmd}")
+    assert unknown == []

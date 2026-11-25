@@ -32,8 +32,9 @@ from cnequity.domain.schemas import validate_dataframe, with_provenance
 from cnequity.i18n import _
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.run_scope import set_backfill
-from cnequity.storage.atomic import replace_with_retry, write_parquet_atomic
+from cnequity.storage.atomic import replace_with_retry
 from cnequity.storage.layout import init_data_layout
+from equitylake_core.lock import LockIOError, LockUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -186,17 +187,6 @@ def _demo_config(
     )
 
 
-def _configure_logging() -> None:
-    from cnequity.cli._shared import terminal_formatter
-
-    handler = logging.StreamHandler()
-    handler.setFormatter(terminal_formatter(handler.stream))
-    logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
-    # Keep httpx noise down; TDX/session logs stay visible.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-
-
 def _probe_tdx(cfg: Config) -> None:
     from cnequity.adapters.tdx_protocol.client import _quotes_client
     from cnequity.adapters.tdx_protocol.session import close_quotes_client
@@ -212,6 +202,45 @@ def _probe_tdx(cfg: Config) -> None:
         # interpreter alive after the demo has printed everything — the run looks
         # like it hangs when in fact all six steps already finished.
         close_quotes_client(client)
+
+
+def _publish_demo_frames(
+    cfg: Config,
+    frames: dict[str, pl.DataFrame],
+    *,
+    run_id: str,
+    message: str,
+) -> dict[str, object]:
+    """Publish demo/sample DataFrames through the lake catalog like any real run."""
+    from cnequity.query import catalog_read
+    from cnequity.storage.lake_write import publish_frames
+
+    # A cached read connection would keep answering from before this publish.
+    catalog_read.close(cfg)
+    try:
+        return publish_frames(cfg, frames, run_id=run_id, message=message)
+    finally:
+        catalog_read.close(cfg)
+
+
+def _holds_sample_lake(data_root: Path) -> bool:
+    """Whether *data_root* already holds a synthetic sample lake (catalog or legacy)."""
+    if any((data_root / "curated").rglob("part-sample.parquet")):
+        return True
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.catalog import CATALOG_FILE
+
+    cfg = Config(data_root=data_root)
+    if not (lake_root(cfg) / CATALOG_FILE).is_file():
+        return False
+    from cnequity.storage import revision_records
+
+    records = revision_records.records_for(cfg.meta_root)
+    if records is not None and any(
+        getattr(rev, "run_id", None) == "sample" for rev in records.current.values()
+    ):
+        return True
+    return False
 
 
 def _write_demo_instruments(cfg: Config, symbols: list[str]) -> list[str]:
@@ -248,9 +277,13 @@ def _write_demo_instruments(cfg: Config, symbols: list[str]) -> list[str]:
         with_provenance(kept, source="tdx_protocol", data_version="v1"),
         "instruments",
     )
-    out = cfg.curated_root / "instruments" / "part-merged.parquet"
-    write_parquet_atomic(out, df, compression="zstd")
-    click.echo(_("Wrote {height} instruments → {out}").format(height=df.height, out=out))
+    _publish_demo_frames(
+        cfg,
+        {"instruments": df},
+        run_id="demo-instruments",
+        message="demo: publish instruments",
+    )
+    click.echo(_("Published {height} instruments to the demo lake").format(height=df.height))
     return df["symbol"].to_list()
 
 
@@ -332,12 +365,29 @@ def _run_research_demo(
     from cnequity.query.reader import MissingAdjustmentError, load
 
     click.echo(_("Deriving hfq adjustment factors for the demo symbols from Sina…"))
-    result = compute_adj_factors(
-        cfg,
-        adjust_type="hfq",
-        refresh_symbols=symbols,
-        full=True,
-    )
+    from cnequity.steps.finalize import capture_derive_inputs, publish_derived_revision
+    from cnequity.storage.derived_output import DerivedOutput
+
+    with DerivedOutput(cfg, "adj_factors", "demo-research") as output:
+        input_revisions = capture_derive_inputs(cfg, "adj_factors", trade_date=end)
+        result = compute_adj_factors(
+            cfg,
+            adjust_type="hfq",
+            refresh_symbols=symbols,
+            full=True,
+            output=output,
+        )
+        if output.changed():
+            publish_derived_revision(
+                cfg,
+                "adj_factors",
+                "demo-research",
+                end,
+                output,
+                input_revisions=input_revisions,
+                coverage_status="partial" if result.failed else "unknown",
+                factor_findings=result.findings,
+            )
     # A vendor gap on one of five symbols is not a reason to abandon the whole
     # demonstration: Sina serves the factor series per symbol, and the point
     # here is to show one raw-vs-adjusted comparison. Name what was missed and
@@ -461,7 +511,7 @@ def _run_intraday_demo(cfg: Config, engine, symbols: list[str], end: date, days:
         waves=[WaveConfig(name="intraday", parallel=False, steps=["minute_bars", "compact"])],
         backfill=True,
     )
-    if _run_status_exit_code(result.get("status")):
+    if _run_status_exit_code(result.get("status"), result.get("reason_code")):
         raise click.ClickException(_("minute_bars failed: {result}").format(result=result))
 
     from cnequity.query.reader import load
@@ -662,22 +712,12 @@ def run_sample_demo(
         ),
     )
     instruments, bars = _sample_frames(symbols, sessions)
-    write_parquet_atomic(
-        cfg.curated_root / "instruments" / "part-sample.parquet",
-        instruments,
-        compression="zstd",
+    _publish_demo_frames(
+        cfg,
+        {"instruments": instruments, "daily_bars": bars},
+        run_id="sample",
+        message="sample: publish synthetic instruments and daily_bars",
     )
-    # Same period as every other writer (month for daily_bars), so a fresh
-    # sample lake does not start out with a layout the audit calls mixed.
-    from cnequity.domain.datasets import DATASETS
-
-    spec = DATASETS["daily_bars"]
-    periods = bars.with_columns(
-        pl.col("trade_date").map_elements(spec.partition_for, return_dtype=pl.Utf8).alias("_p")
-    )
-    for (period,), frame in periods.partition_by("_p", as_dict=True).items():
-        out = cfg.curated_root / "daily_bars" / f"{spec.partition_col}={period}"
-        write_parquet_atomic(out / "part-sample.parquet", frame.drop("_p"), compression="zstd")
     ensure_duckdb_views(cfg)
     _rebuild_demo_stats(cfg)
 
@@ -721,14 +761,16 @@ def run_demo(
     force: bool = False,
 ) -> dict:
     """Run the mini real-source demo. Returns a small summary dict."""
-    _configure_logging()
+    from cnequity.cli._shared import _progress_logging, attach_log_file
+
+    _progress_logging()
     symbols = [s.strip().upper() for s in symbols if s.strip()]
     if not symbols:
         raise click.ClickException(_("--symbols needs at least one symbol"))
     if days < 1:
         raise click.ClickException(_("--days must be >= 1"))
 
-    if any((data_root / "curated").rglob("part-sample.parquet")):
+    if _holds_sample_lake(data_root):
         raise click.ClickException(
             _(
                 "{data_root} holds the synthetic sample lake (source=mock). Real data is not written over it: pass another --data-root, or delete that directory first."
@@ -740,6 +782,7 @@ def run_demo(
     _write_demo_toml(config_out, data_root, force=force)
     cfg = _demo_config(data_root, config_path=config_out.resolve(), research=research)
     init_data_layout(cfg)
+    attach_log_file(cfg, "init-demo")
     click.echo(f"data_root = {cfg.data_root}")
     click.echo(f"config    = {config_out}")
     click.echo(
@@ -751,6 +794,8 @@ def run_demo(
     _banner(f"2/{steps}", _("Probing TDX"))
     try:
         _probe_tdx(cfg)
+    except (LockUnavailable, LockIOError) as exc:
+        raise click.ClickException(_("Local file lock failed: {exc}").format(exc=exc)) from exc
     except Exception as exc:
         raise click.ClickException(
             _(
@@ -776,7 +821,7 @@ def run_demo(
         waves=[WaveConfig(name="calendar", parallel=False, steps=["trading_calendar", "compact"])],
         backfill=True,
     )
-    if _run_status_exit_code(cal.get("status")):
+    if _run_status_exit_code(cal.get("status"), cal.get("reason_code")):
         raise click.ClickException(_("trading_calendar failed: {cal}").format(cal=cal))
     end = _last_trading_day(cfg, as_of)
     window_days = max(days, RESEARCH_MIN_DAYS) if research else days
@@ -807,7 +852,7 @@ def run_demo(
         waves=[WaveConfig(name="bars", parallel=False, steps=["daily_bars", "compact"])],
         backfill=True,
     )
-    if _run_status_exit_code(bars.get("status")):
+    if _run_status_exit_code(bars.get("status"), bars.get("reason_code")):
         # Name the step's own reason rather than guessing one. This blamed TDX
         # connectivity for every failure, sending people to debug a network
         # that was fine.

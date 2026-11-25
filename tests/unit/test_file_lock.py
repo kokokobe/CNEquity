@@ -1,9 +1,4 @@
-"""Cross-platform file lock: real semantics on this host, both backends faked.
-
-The backend tests inject a fake ``msvcrt`` / ``fcntl`` into ``sys.modules`` so
-the Windows branch is covered from a Unix CI runner and vice versa — the whole
-point of the module is that the two agree, and only one is importable per host.
-"""
+"""Application lock policy and contention tested with native locks."""
 
 from __future__ import annotations
 
@@ -61,19 +56,6 @@ def test_blocking_acquire_waits_for_the_holder(tmp_path):
     assert acquired.is_set()
 
 
-def test_posix_blocking_acquire_has_a_total_timeout(monkeypatch, win_handle):
-    _install(monkeypatch, "fcntl", FakeFcntl(raises=BlockingIOError()))
-    monkeypatch.setattr(file_lock.time, "monotonic", lambda: 1.0)
-    monkeypatch.setattr(
-        file_lock.time,
-        "sleep",
-        lambda _: pytest.fail("zero timeout must not sleep"),
-    )
-
-    with pytest.raises(LockUnavailable, match="timed out"):
-        file_lock._acquire_posix(win_handle, blocking=True, timeout=0)
-
-
 def test_is_locked_reports_holder_state(tmp_path):
     path = tmp_path / "run.lock"
     assert is_locked(path) is False  # absent
@@ -83,14 +65,35 @@ def test_is_locked_reports_holder_state(tmp_path):
     assert is_locked(path) is False
 
 
-def test_lake_mutation_lock_shares_compact_lock_with_run_lock(tmp_path):
-    """Maintenance must contend with the orchestrator's compact lock."""
-    from cnequity.orchestrator.run_lock import RunLockError, run_lock
+def test_a_writable_catalog_and_the_mutation_lock_are_one_lock(tmp_path):
+    """Compact, retention and every writable catalog connection contend on one lock."""
+    from equitylake_core.catalog import Catalog
 
-    with lake_mutation_lock(tmp_path):
-        with pytest.raises(RunLockError):
-            with run_lock(tmp_path, "compact", blocking=False):
+    meta = tmp_path / "meta"
+    lake = file_lock.lake_lock_root(meta)
+    Catalog(lake, create=True).close()
+    taken = threading.Event()
+    release = threading.Event()
+
+    def _write():
+        with Catalog(lake):
+            taken.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=_write)
+    thread.start()
+    try:
+        assert taken.wait(10)
+        with pytest.raises(LockUnavailable):
+            with lake_mutation_lock(meta, blocking=False):
                 pass
+    finally:
+        release.set()
+        thread.join(10)
+    # The thread that holds it opens writable connections inside, as compact does.
+    with lake_mutation_lock(meta):
+        with Catalog(lake) as catalog:
+            assert not catalog.read_only
 
 
 def _hold_lock(path: str, seconds: float) -> bool:
@@ -114,174 +117,6 @@ def test_lock_is_exclusive_across_processes(tmp_path):
                 pass
         assert future.result(timeout=10) is True
     assert is_locked(path) is False
-
-
-# ------------------------------------------------------------- Windows branch
-
-
-class FakeMsvcrt:
-    """Enough of ``msvcrt`` to drive ``_acquire_windows`` off Windows."""
-
-    LK_NBLCK = 2
-    LK_UNLCK = 0
-
-    def __init__(self, *, busy: int = 0, error: int = errno.EACCES):
-        self.calls: list[tuple[int, int, int]] = []
-        self.busy = busy
-        self.error = error
-
-    def locking(self, fd: int, mode: int, nbytes: int) -> None:
-        self.calls.append((fd, mode, nbytes))
-        if mode == self.LK_NBLCK and self.busy > 0:
-            self.busy -= 1
-            raise OSError(self.error, "lock violation")
-
-
-@pytest.fixture
-def win_handle(tmp_path):
-    # "a+" is what exclusive_lock uses; seeded so the position starts past 0.
-    path = tmp_path / "run.lock"
-    path.write_text("stale", encoding="utf-8")
-    with open(path, "a+", encoding="utf-8") as handle:
-        yield handle
-
-
-def _install(monkeypatch, name: str, module) -> None:
-    monkeypatch.setitem(sys.modules, name, module)
-
-
-def test_windows_acquire_locks_one_byte_at_offset_zero(monkeypatch, win_handle):
-    fake = FakeMsvcrt()
-    _install(monkeypatch, "msvcrt", fake)
-
-    assert win_handle.tell() != 0  # opened at EOF
-    file_lock._acquire_windows(win_handle, blocking=False)
-
-    assert win_handle.tell() == 0
-    assert fake.calls == [(win_handle.fileno(), FakeMsvcrt.LK_NBLCK, 1)]
-
-
-def test_windows_release_unlocks_the_same_byte(monkeypatch, win_handle):
-    fake = FakeMsvcrt()
-    _install(monkeypatch, "msvcrt", fake)
-
-    file_lock._release_windows(win_handle)
-
-    assert win_handle.tell() == 0
-    assert fake.calls == [(win_handle.fileno(), FakeMsvcrt.LK_UNLCK, 1)]
-
-
-def test_windows_non_blocking_contention_raises_lock_unavailable(monkeypatch, win_handle):
-    _install(monkeypatch, "msvcrt", FakeMsvcrt(busy=1))
-
-    with pytest.raises(LockUnavailable):
-        file_lock._acquire_windows(win_handle, blocking=False)
-
-
-def test_windows_blocking_acquire_has_a_total_timeout(monkeypatch, win_handle):
-    _install(monkeypatch, "msvcrt", FakeMsvcrt(busy=1))
-    monkeypatch.setattr(file_lock.time, "monotonic", lambda: 1.0)
-    monkeypatch.setattr(
-        file_lock.time,
-        "sleep",
-        lambda _: pytest.fail("zero timeout must not sleep"),
-    )
-
-    with pytest.raises(LockUnavailable, match="timed out"):
-        file_lock._acquire_windows(win_handle, blocking=True, timeout=0)
-
-
-@pytest.mark.parametrize("code", sorted(file_lock._WIN_BUSY_ERRNOS))
-def test_windows_blocking_retries_every_busy_errno(monkeypatch, win_handle, code):
-    fake = FakeMsvcrt(busy=3, error=code)
-    _install(monkeypatch, "msvcrt", fake)
-    sleeps: list[float] = []
-    monkeypatch.setattr(file_lock.time, "sleep", sleeps.append)
-
-    file_lock._acquire_windows(win_handle, blocking=True)
-
-    assert len(fake.calls) == 4  # three refusals, then the grant
-    assert sleeps == [file_lock._WIN_RETRY_INTERVAL] * 3
-
-
-def test_windows_unexpected_oserror_is_not_swallowed(monkeypatch, win_handle):
-    _install(monkeypatch, "msvcrt", FakeMsvcrt(busy=1, error=errno.EBADF))
-    monkeypatch.setattr(file_lock.time, "sleep", lambda _: pytest.fail("must not retry EBADF"))
-
-    with pytest.raises(OSError) as excinfo:
-        file_lock._acquire_windows(win_handle, blocking=True)
-    assert excinfo.value.errno == errno.EBADF
-    assert not isinstance(excinfo.value, LockUnavailable)
-
-
-# --------------------------------------------------------------- POSIX branch
-
-
-class FakeFcntl:
-    LOCK_EX = 2
-    LOCK_NB = 4
-    LOCK_UN = 8
-
-    def __init__(self, *, raises: BaseException | None = None):
-        self.calls: list[int] = []
-        self.raises = raises
-
-    def flock(self, handle, flags: int) -> None:
-        self.calls.append(flags)
-        if self.raises is not None:
-            raise self.raises
-
-
-def test_posix_blocking_acquire_uses_plain_lock_ex(monkeypatch, win_handle):
-    fake = FakeFcntl()
-    _install(monkeypatch, "fcntl", fake)
-
-    file_lock._acquire_posix(win_handle, blocking=True)
-
-    assert fake.calls == [FakeFcntl.LOCK_EX]
-
-
-def test_posix_non_blocking_acquire_adds_lock_nb(monkeypatch, win_handle):
-    fake = FakeFcntl()
-    _install(monkeypatch, "fcntl", fake)
-
-    file_lock._acquire_posix(win_handle, blocking=False)
-
-    assert fake.calls == [FakeFcntl.LOCK_EX | FakeFcntl.LOCK_NB]
-
-
-@pytest.mark.parametrize("exc", [BlockingIOError(), PermissionError()])
-def test_posix_contention_raises_lock_unavailable(monkeypatch, win_handle, exc):
-    _install(monkeypatch, "fcntl", FakeFcntl(raises=exc))
-
-    with pytest.raises(LockUnavailable):
-        file_lock._acquire_posix(win_handle, blocking=False)
-
-
-def test_posix_blocking_acquire_propagates_real_errors(monkeypatch, win_handle):
-    _install(monkeypatch, "fcntl", FakeFcntl(raises=OSError(errno.EBADF, "bad fd")))
-
-    with pytest.raises(OSError) as excinfo:
-        file_lock._acquire_posix(win_handle, blocking=True)
-    assert excinfo.value.errno == errno.EBADF
-
-
-def test_posix_release_unlocks(monkeypatch, win_handle):
-    fake = FakeFcntl()
-    _install(monkeypatch, "fcntl", fake)
-
-    file_lock._release_posix(win_handle)
-
-    assert fake.calls == [FakeFcntl.LOCK_UN]
-
-
-def test_selected_backend_matches_platform():
-    if sys.platform == "win32":
-        assert file_lock._acquire is file_lock._acquire_windows
-        assert file_lock._release is file_lock._release_windows
-    else:
-        assert file_lock._acquire is file_lock._acquire_posix
-        assert file_lock._release is file_lock._release_posix
 
 
 def test_is_locked_treats_open_oserror_as_held(tmp_path, monkeypatch):
@@ -502,9 +337,9 @@ def test_the_lake_lock_keeps_a_holder_note_only_while_held(tmp_path):
 
     from cnequity.progress import step_scope
 
-    lock = tmp_path / file_lock.MUTATION_LOCK_RELATIVE
+    lock = file_lock.lake_lock_file(tmp_path / "meta")
     note = file_lock.holder_path(lock)
-    with step_scope("compact"), lake_mutation_lock(tmp_path):
+    with step_scope("compact"), lake_mutation_lock(tmp_path / "meta"):
         record = json.loads(note.read_text(encoding="utf-8"))
         assert record["pid"] == os.getpid()
         assert record["activity"] == "compact"
@@ -532,7 +367,7 @@ def test_a_wait_names_the_thread_and_step_that_hold_the_lock(tmp_path, caplog, m
     release = threading.Event()
 
     def _hold():
-        with step_scope("derive_industry_index"), lake_mutation_lock(tmp_path):
+        with step_scope("derive_industry_index"), lake_mutation_lock(tmp_path / "meta"):
             holding.set()
             release.wait(10)
 
@@ -542,7 +377,7 @@ def test_a_wait_names_the_thread_and_step_that_hold_the_lock(tmp_path, caplog, m
         assert holding.wait(10)
         with caplog.at_level(logging.INFO, logger="cnequity.file_lock"):
             with pytest.raises(LockUnavailable) as exc:
-                with lake_mutation_lock(tmp_path, timeout=0.3):
+                with lake_mutation_lock(tmp_path / "meta", timeout=0.3):
                     pass
     finally:
         release.set()
@@ -563,7 +398,7 @@ def test_a_queued_acquire_reports_how_long_it_waited(tmp_path, caplog, monkeypat
     holding = threading.Event()
 
     def _hold():
-        with lake_mutation_lock(tmp_path):
+        with lake_mutation_lock(tmp_path / "meta"):
             holding.set()
             time.sleep(0.3)
 
@@ -571,16 +406,16 @@ def test_a_queued_acquire_reports_how_long_it_waited(tmp_path, caplog, monkeypat
     thread.start()
     assert holding.wait(10)
     with caplog.at_level(logging.INFO, logger="cnequity.file_lock"):
-        with lake_mutation_lock(tmp_path, timeout=10):
+        with lake_mutation_lock(tmp_path / "meta", timeout=10):
             pass
     thread.join(10)
-    assert any("acquired compact.lock after waiting" in r.getMessage() for r in caplog.records)
+    assert any("acquired the lake lock after waiting" in r.getMessage() for r in caplog.records)
 
 
 def test_another_process_is_named_by_pid_step_and_command(tmp_path):
-    lock = tmp_path / file_lock.MUTATION_LOCK_RELATIVE
+    lock = file_lock.lake_lock_file(tmp_path / "meta")
     with ProcessPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(_hold_mutation_lock, str(tmp_path), 1.0)
+        future = pool.submit(_hold_mutation_lock, str(tmp_path / "meta"), 1.0)
         _wait_for_note(lock)
         described = file_lock.describe_holder(lock)
         child = future.result(timeout=20)
@@ -624,9 +459,9 @@ def test_a_note_that_cannot_be_written_does_not_affect_the_lock(tmp_path, monkey
         return real_write(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "write_text", _fail)
-    with lake_mutation_lock(tmp_path):
-        assert is_locked(tmp_path / file_lock.MUTATION_LOCK_RELATIVE)
-    assert not file_lock.holder_path(tmp_path / file_lock.MUTATION_LOCK_RELATIVE).exists()
+    with lake_mutation_lock(tmp_path / "meta"):
+        assert is_locked(file_lock.lake_lock_file(tmp_path / "meta"))
+    assert not file_lock.holder_path(file_lock.lake_lock_file(tmp_path / "meta")).exists()
 
 
 def test_a_busy_run_lock_names_its_holder(tmp_path):
@@ -666,7 +501,7 @@ def test_a_stalled_run_lock_names_its_holder(tmp_path, monkeypatch):
     def _hold():
         from cnequity.progress import step_scope
 
-        with step_scope("ths_official_snapshot"), lake_mutation_lock(tmp_path):
+        with step_scope("ths_official_snapshot"), run_lock_mod.run_lock(tmp_path, "compact"):
             holding.set()
             release.wait(10)
 

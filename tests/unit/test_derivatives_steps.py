@@ -8,15 +8,17 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from tests.catalog_seed import compact_into_lake
+from tests.coverage_fakes import covered
 
 from cnequity.adapters.futures_exchange.cffex import parse_daily_csv
 from cnequity.adapters.futures_exchange.common import ExchangeDay, FuturesDayUnavailable
 from cnequity.config import Config
 from cnequity.derive.derivative_contracts import build_futures_contracts, build_option_contracts
 from cnequity.domain.datasets import is_dataset_enabled
+from cnequity.query.parquet_scan import root_parquet_files
 from cnequity.run_scope import set_backfill, set_run_flags
 from cnequity.steps import derivatives
-from cnequity.storage.parquet import compact_dataset
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "futures" / "cffex_20260924.csv"
 
@@ -73,11 +75,13 @@ def test_the_family_is_off_until_configured(tmp_path):
     assert not is_dataset_enabled("option_bars", config)
 
 
-def test_daily_run_writes_the_reconciliation_tail(cfg, reader):
+def test_daily_run_writes_the_reconciliation_tail(cfg, reader, monkeypatch):
     calls, _missing = reader
+    # A lake already covered through the run day: the planner owes nothing older.
+    covered(monkeypatch, "futures_bars", date(2026, 9, 24))
     result = derivatives.step_futures_bars(cfg, date(2026, 9, 24), "run", {})
     staged = _staged(cfg, "futures_bars")
-    # Three sessions: the lookback includes the run day.
+    # Three sessions: the lookback includes the watermark, here the run day.
     assert sorted(set(calls)) == [date(2026, 9, 22), date(2026, 9, 23), date(2026, 9, 24)]
     assert result["rows_written"] == staged.height == 7 * 3
     assert set(staged["source"]) == {"futures_exchange"}
@@ -120,9 +124,8 @@ def test_backfill_walks_sessions_and_resumes_by_exchange(cfg, reader):
     set_backfill(cfg, active=True, start=date(2026, 9, 21), end=date(2026, 9, 24))
     result = derivatives.step_option_bars(cfg, date(2026, 9, 24), "bf", {})
     assert result["rows_written"] == 5 * 4
-    compact_dataset(
-        cfg.staging_root,
-        cfg.curated_root,
+    compact_into_lake(
+        cfg,
         "option_bars",
         "bf",
         partition_col="trade_date",
@@ -455,10 +458,12 @@ def test_pre_ine_route_receipt_requires_refresh_only_for_2018_shf_futures(cfg):
             assert not session_matches(cfg, "futures_bars", day, exchange, frame)
 
 
-def test_failed_session_remains_retryable_outside_reconciliation_tail(cfg, reader):
+def test_failed_session_remains_retryable_outside_reconciliation_tail(cfg, reader, monkeypatch):
     from cnequity.storage.derivative_evidence import owed_sessions
 
     calls, missing = reader
+    # Only the exchange receipt keeps the old session owed, not a planner gap.
+    covered(monkeypatch, "futures_bars", date(2026, 9, 23))
     old = date(2026, 9, 1)
     missing.add(old)
     derivatives.fetch_session(cfg, old, "futures", findings=[], raise_when_empty=False)
@@ -468,9 +473,8 @@ def test_failed_session_remains_retryable_outside_reconciliation_tail(cfg, reade
     assert calls.count(old) == 2
     assert old in _staged(cfg, "futures_bars")["trade_date"]
     assert old in owed_sessions(cfg, "futures_bars", date(2026, 9, 24))
-    compact_dataset(
-        cfg.staging_root,
-        cfg.curated_root,
+    compact_into_lake(
+        cfg,
         "futures_bars",
         "repair",
         partition_col="trade_date",
@@ -519,8 +523,8 @@ def test_cli_backfill_publishes_contracts_and_derivatives_even_on_weekend(cfg, r
     )
     assert result.exit_code == 0, result.output
     assert '"followup"' in result.output
-    assert list(read_root(cfg, "futures_contracts").glob("**/*.parquet"))
-    assert list(read_root(cfg, "futures_continuous").glob("**/*.parquet"))
+    assert root_parquet_files(read_root(cfg, "futures_contracts"))
+    assert root_parquet_files(read_root(cfg, "futures_continuous"))
 
 
 def test_exchange_scope_also_limits_reference_requests(cfg, reader, monkeypatch):

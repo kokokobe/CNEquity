@@ -1,6 +1,6 @@
 # Network and write inventory
 
-Checked against the Click command registry by `scripts/dev/sync_docs.py`. “When run” means when the command body executes; `--help` executes nothing. For source selection and limits, see [Fetching and source protection](../operations/fetch-policy.md).
+Checked against the Click command registry by `scripts/dev/sync_docs.py`. “When run” means when the command body executes; `--help` executes nothing. Run `cne <command> --help` for options. See [Update and troubleshoot](../operations/runbook.md) for common tasks.
 
 | Command | Third-party fetching | Local effects |
 |---|---|---|
@@ -25,7 +25,7 @@ Checked against the Click command registry by `scripts/dev/sync_docs.py`. “Whe
 | `cne import shfe-archive` | none | Read-only preview by default; --apply verifies a local SHFE annual package and writes its partial-field daily rows without overwriting existing keys, keeping the package as evidence |
 | `cne init` | conditional | sample is offline; demo/quick/full fetch data; layout-only creates directories |
 | `cne mcp` | conditional | Reads the lake by default; --live may fetch source data; --http listens on a local port |
-| `cne migrate` | conditional | Read-only preview by default; --apply runs the owed migrations in order, publishes through the repair gate keeping the old version, and writes the results to meta/state/lake.json; fund-listing-dates reads the exchanges' fund lists, misdated-valuation reads the EastMoney datacenter when it has rows to replace |
+| `cne migrate` | conditional | Previews pending migrations by default; --only selects migrations; --apply runs them and records results. Selected migrations can contact sources or remove superseded data files |
 | `cne profile list` | none | Lists built-in scopes |
 | `cne profile show` | none | Shows a built-in scope |
 | `cne query` | conditional | SQL reads the lake; fetches data on an on-demand cache miss or refresh |
@@ -35,19 +35,13 @@ Checked against the Click command registry by `scripts/dev/sync_docs.py`. “Whe
 | `cne repair bse-tip-turnover` | only with --apply | Read-only preview by default; --apply requests the BSE quote board and fills turnover for the latest session only |
 | `cne repair corporate-action-gaps` | with --apply | Offline preview by default; --apply queries Baostock and CNINFO per gap, publishes a new version after verification and keeps the old one |
 | `cne repair delisted-actions` | only with --apply | Read-only preview by default; --apply fills delisted securities' historical dividends and ex-rights from Baostock (Shanghai/Shenzhen) or THS (Beijing) and writes the lake |
-| `cne repair delisted-day-status` | none | Read-only preview by default; --apply writes delisted status rows for instruments-recorded delisting dates, publishes a new version via the repair gate, and reports contradicting delist-day bars without overwriting them |
 | `cne repair ex-dates` | only with --apply | Read-only preview by default; --apply requests historical ex-rights rows from EastMoney day by day for the given ex-dates and writes the lake |
 | `cne repair financial-originals` | --refresh-sources only | Replays original periodic reports offline by default; --apply appends identifiable current-period consolidated figures, publishes through the repair gate and retains existing vintages and honest observation times |
 | `cne repair fund-no-print` | --refresh-sources only | Offline preview by default; source refresh archives reports and updates caches; --apply approves explicit official fund auction-bar coverage evidence, retires corresponding debts and refreshes watermarks without creating bars or halt rows |
 | `cne repair fund-volume` | only with --refresh-sources | Offline preview by default; online refresh archives historical K-lines from the SSE quote service and reuses or collects EastMoney evidence when turnover conflicts; --apply repairs verified Shanghai and Shenzhen fund volume, passes publication checks and retains old revisions |
 | `cne repair index-history` | --refresh-sources only | Replays the reviewed official attachment catalog for the selected SZSE Component or STAR 50 index offline by default; --apply replaces whole books on effective dates, retaining official dated weights and old revisions; unknown historical weights remain null |
 | `cne repair index-snapshots` | --refresh-sources only | Replays official files offline by default; --apply replaces complete dated constituent snapshots and real weights, publishes through the repair gate and retains old revisions |
-| `cne repair layout` | none | Preview only by default; --apply publishes a new version, keeping the old version and duplicate-observation evidence |
 | `cne repair payment-dates` | only with --apply | Read-only preview by default; --apply repairs cash payment dates from reviewed issuer announcements (CNINFO, BSE) and Baostock, published through the backfill gate |
-| `cne repair phantom-bars` | when run | Preview also fetches (baostock/tdx/qmt verify the day has no bar); --apply drops zero-volume or copy-artifact rows with no first-hand corroboration under the lake lock, publishes a new version and records negative evidence to block refetch |
-| `cne repair qmt-amounts` | only with --apply | Read-only preview by default; --apply requests the BigQMT bridge to cross-check Sina rows' OHLC and volume and fills turnover only, never prices or volumes |
-| `cne repair qmt-bars` | only with --apply | Read-only preview by default; --apply fills missing Beijing daily bars from the BigQMT bridge and writes only keys the curated lake lacks |
-| `cne repair repartition` | none | Read-only listing or preview by default; --apply rewrites partitions at the registered granularity under the lake lock and swaps them in |
 | `cne repair status-traded` | none | Read-only preview by default; --apply fills missing status keys from committed positive-volume bars, leaves ST unknown, publishes a new version and keeps the old one |
 | `cne repair stock-listing-dates` | --refresh-sources only | Replays IPO calendars offline by default; --apply fills stock listing dates confirmed by official listed events, publishes through the repair gate and retains old revisions |
 | `cne repair valuation-outage` | only with --apply | Read-only preview by default; --apply requests the EastMoney datacenter valuation report for the outage window and writes only when the whole market is retrieved |
@@ -55,8 +49,7 @@ Checked against the Click command registry by `scripts/dev/sync_docs.py`. “Whe
 | `cne run compact` | none | Publishes finished, unpublished staging data to the lake |
 | `cne run daily` | when run | Fetches incrementally and writes the lake; includes all schedule groups and event streams by default |
 | `cne run events` | when run | Fetches events and writes the lake |
-| `cne run maintain` | when run | Post-update maintenance: audit, freshness gate, source probes and SLO, run-evidence check (read-only); writes a metadata backup and rotates old ones by retention; expired files are only previewed |
-| `cne run reclaim` | none | Moves staging from failed runs, and batches already in the lake, to meta/staging_reclaim; deletes nothing; a run whose keys the lake lacks is kept whole |
+| `cne run maintain` | when run | Post-update maintenance: retries older outstanding keys, checks audit and freshness, probes sources, applies catalog retention, rotates metadata backups, and previews routine cleanup |
 | `cne run retry` | when run | Retries failed scopes and writes the lake |
 | `cne schedule install` | none | After confirmation, registers the current user's system timer (launchd/cron/Task Scheduler) and writes schedule settings; keeps the backup and event schedules set on the dashboard; --events runs event streams on the config's [[job.events.schedules]] |
 | `cne schedule remove` | none | After confirmation, pauses scheduling and unregisters the system task; jobs already running continue |
@@ -64,9 +57,6 @@ Checked against the Click command registry by `scripts/dev/sync_docs.py`. “Whe
 | `cne serve` | conditional | Starts the lake dashboard. On a loopback address the operations page can start allowlisted fetches and daily updates; --read-only disables write endpoints; remote fetches require --allow-remote-ops; storage cleanup still needs web confirmation; fetch toggles are written back to the config, with a backup, after preview confirmation and do not start a fetch |
 | `cne snapshot create` | none | Creates a local snapshot |
 | `cne snapshot delete` | none | Deletes a local snapshot and releases the stale retention references it contributed |
-| `cne snapshot delta apply` | none | Applies a local delta package; --dry-run only validates |
-| `cne snapshot delta create` | none | Creates a local delta package |
-| `cne snapshot delta verify` | none | Verifies a local delta package |
 | `cne snapshot export` | none | Exports a local snapshot |
 | `cne snapshot import` | none | Imports a local snapshot |
 | `cne snapshot restore` | none | Restores a local snapshot to the target directory |
@@ -80,21 +70,32 @@ Checked against the Click command registry by `scripts/dev/sync_docs.py`. “Whe
 | `cne stats rebuild` | none | Rebuilds local stats |
 | `cne stats show` | none | Reads local stats; recomputes automatically when stale or when a detail view needs it |
 | `cne status` | none | Reads run state and dataset coverage |
-| `cne storage apply` | none | Removed with the mark-and-wait phase; only reports the error and what to use instead |
 | `cne storage catalog-retention` | none | Read-only preview; --apply expires old lake catalog snapshots and deletes files past the grace period |
 | `cne storage explain` | none | Reads the retention reasons for versions |
-| `cne storage hold` | none | Adds object protection; automatic retention no longer deletes it |
-| `cne storage import` | none | Validates and registers a reference manifest; only adds protection |
+| `cne storage export` | none | Reads the lake only; exports published datasets from the lake catalog to plain Parquet and writes only under --out |
+| `cne storage hold` | none | Adds object protection, with --until for its last day; automatic retention does not delete it while held |
+| `cne storage import` | none | Validates and registers reviewed holds and cases; only adds protection |
 | `cne storage inspect` | none | Reads versions and retention reasons |
-| `cne storage merge-files` | none | Read-only preview; --apply merges many-file partitions and publishes a new version with the rows unchanged |
 | `cne storage plan` | none | Previews which generations retention would delete now; deletes no data |
 | `cne storage raw-external` | none | Registers external payload storage; retains local source sidecars and does not move or delete files |
-| `cne storage refresh` | none | Re-scans the reference roots and adds holds for the versions they cite; never releases a hold |
-| `cne storage release` | none | Drops manual holds and stale references on the named versions; case dependencies and live references stay |
-| `cne storage sync-catalog` | none | Brings the lake catalog to the committed revisions; reads the revision store only and writes only under lake/ |
+| `cne storage release` | none | Drops manual holds on the named versions; case dependencies stay |
+| `cne storage usage` | none | Reads disk use: each part's files, space on disk and what deleting it frees at least (APFS clones seen), and the lake data files by catalog state |
 | `cne storage verify-catalog` | none | Read-only; checks that each revision published into the lake catalog still holds, at its snapshot, the rows whose digest was recorded at publish |
 | `cne ths-official backfill` | when run | Calls the credentialed source and fills gaps |
 | `cne ths-official capture` | when run | Calls the credentialed source and writes comparison evidence |
 | `cne ths-official repair-bars` | when run | Fetches even in a dry run; --apply writes repairs |
 | `cne ths-official resource-sectors` | when run | Fetches even in a dry run; --apply writes staging |
+| `cne upgrade` | conditional | Preview checks extensions and disk and can download missing extensions; --apply backs up lake records by default, then runs owed migrations and clears superseded files. Migrations can fetch data |
 | `cne verify` | conditional | Local validation by default; --repair accesses sources and repairs |
+
+## Renamed commands
+
+| Previous command | Current command |
+|---|---|
+| `cne clean` | `cne run clean` |
+| `cne compact` | `cne run compact` |
+| `cne demo` | `cne init --profile demo` |
+| `cne retry` | `cne run retry` |
+| `cne servers` | `cne sources probe --only tdx_protocol` |
+| `cne stability` | `cne verify --runs` |
+| `cne verify-bars` | `cne verify --bars --start <date>` |

@@ -8,7 +8,8 @@ from pathlib import Path
 import click
 
 from cnequity.cli._root import cli
-from cnequity.cli._shared import _cfg, config_option
+from cnequity.cli._shared import _cfg, attach_log_file, config_option
+from cnequity.config.retention import revision_keep
 from cnequity.file_lock import LockUnavailable
 from cnequity.i18n import N_, _
 from cnequity.storage.lifecycle import LifecycleError, LifecycleStore
@@ -40,11 +41,7 @@ def _emit(value: dict) -> None:
 
 
 def _keep(config_path: str, keep: int | None) -> int:
-    """``--keep``, else the count backfill and the daily run keep (5 when they keep all)."""
-    if keep is not None:
-        return keep
-    configured = getattr(_cfg(config_path), "revision_keep_generations", 5)
-    return configured if isinstance(configured, int) and configured >= 1 else 5
+    return revision_keep(_cfg(config_path) if keep is None else None, keep)
 
 
 _KEEP_HELP = N_(
@@ -81,7 +78,7 @@ def raw_external(config_path: str, dataset: str, source: str, root: Path, format
 
 @storage.command("inspect")
 @config_option
-@click.option("--keep", type=click.IntRange(min=1), default=None, help=_KEEP_HELP)
+@click.option("--keep", type=click.IntRange(min=0), default=None, help=_KEEP_HELP)
 def inspect(config_path: str, keep: int | None):
     """List versions and their retention reasons, read-only."""
     _emit(_store(config_path).inspect(keep=_keep(config_path, keep)))
@@ -109,8 +106,8 @@ def explain(config_path: str, object_id: str):
 @click.option(
     "--manifest", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True
 )
-def import_references(config_path: str, manifest: Path):
-    """Import a reviewed reference list; only adds protection and never releases old holds automatically."""
+def import_holds(config_path: str, manifest: Path):
+    """Import reviewed holds and cases; only adds protection and never releases old holds."""
     value = _store(config_path).import_manifest(json.loads(manifest.read_text(encoding="utf-8")))
     _emit(
         {
@@ -118,40 +115,6 @@ def import_references(config_path: str, manifest: Path):
             "held_objects": len(value["holds"]),
         }
     )
-
-
-@storage.command("refresh")
-@config_option
-def refresh_references(config_path: str):
-    """Re-scan the registered reference roots and hold every version they now cite; never releases a hold."""
-    summary = _store(config_path).refresh_references()
-    if summary is None:
-        raise click.ClickException("No reference inventory has been imported for this lake.")
-    _emit(summary)
-
-
-@storage.command("sync-catalog")
-@config_option
-@click.option(
-    "--create",
-    is_flag=True,
-    help=N_(
-        "Create the lake catalog when it does not exist yet; the first run copies every dataset."
-    ),
-)
-def sync_catalog(config_path: str, create: bool):
-    """Bring the lake catalog to the committed revision of every dataset; reads the revision store only."""
-    from cnequity.storage.catalog_bridge import lake_root, sync_all, sync_summary
-    from equitylake_core.catalog import CATALOG_FILE, Catalog
-
-    config = _cfg(config_path)
-    root = lake_root(config)
-    if not create and not (root / CATALOG_FILE).exists():
-        raise click.ClickException(
-            _("No lake catalog at {root}; run again with --create to build it.").format(root=root)
-        )
-    with Catalog(root, create=create, memory_limit="8GB", temp_directory=root / "tmp") as catalog:
-        _emit(sync_summary(sync_all(config, catalog)))
 
 
 @storage.command("catalog-retention")
@@ -167,10 +130,136 @@ def catalog_retention_cmd(config_path: str, apply: bool):
     """Keep each dataset's recent and held revisions in the lake catalog; expire the rest."""
     from cnequity.storage.catalog_bridge import catalog_retention
 
-    result = catalog_retention(_cfg(config_path), apply=apply)
+    config = _cfg(config_path)
+    attach_log_file(config, "storage-catalog-retention")
+    result = catalog_retention(config, apply=apply)
     if result is None:
         raise click.ClickException(_("This lake has no lake catalog."))
     _emit(result)
+
+
+#: Parts under this size share one line of the table; ``--json`` lists every part.
+_SMALL_PART = 10_000_000
+
+
+def _gb(value: int) -> str:
+    return f"{value / 1e9:,.2f} GB"
+
+
+@storage.command("usage")
+@config_option
+@click.option("--json", "as_json", is_flag=True, help=N_("Output machine-readable JSON."))
+def usage_cmd(config_path: str, as_json: bool):
+    """Show where the lake's disk space goes and what deleting each part would free; reads only."""
+    from cnequity.storage.usage import storage_usage
+
+    report = storage_usage(_cfg(config_path))
+    if as_json:
+        _emit(report)
+        return
+    say = click.echo
+    disk = report["disk"]
+    say(
+        _("Disk: {free} free of {total}").format(
+            free=_gb(disk["free_bytes"]), total=_gb(disk["total_bytes"])
+        )
+    )
+    total = report["total"]
+    say(
+        _("{root}: {files} files, {allocated} on disk").format(
+            root=report["data_root"],
+            files=f"{total['files']:,}",
+            allocated=_gb(total["allocated_bytes"]),
+        )
+    )
+    if not report["clone_aware"]:
+        say(_("Shared clone blocks cannot be seen here; what deletion frees may be less."))
+    say("")
+    part, files, on_disk, frees = _("Part"), _("Files"), _("On disk"), _("Frees at least")
+    say(f"{part:<36} {files:>10} {on_disk:>12} {frees:>15}")
+    small = [p for p in report["parts"].values() if p["allocated_bytes"] < _SMALL_PART]
+    for name, part in report["parts"].items():
+        if part["allocated_bytes"] >= _SMALL_PART:
+            say(
+                f"{name:<36} {part['files']:>10,} {_gb(part['allocated_bytes']):>12} "
+                f"{_gb(part['freeable_bytes']):>15}"
+            )
+    if small:
+        label = _("{count} smaller parts").format(count=len(small))
+        files = sum(p["files"] for p in small)
+        allocated = sum(p["allocated_bytes"] for p in small)
+        freeable = sum(p["freeable_bytes"] for p in small)
+        say(f"{label:<36} {files:>10,} {_gb(allocated):>12} {_gb(freeable):>15}")
+    lake = report.get("lake_files")
+    if lake:
+        say("")
+        say(_("Lake data files by catalog state:"))
+        labels = {
+            "current": _("in the current snapshot"),
+            "history": _("kept for older revisions"),
+            "expired": _("expired, deleted by retention after the grace period"),
+            "unregistered": _("registered nowhere"),
+        }
+        for state, label in labels.items():
+            say(
+                f"  {label:<54} {lake[state]['files']:>8,} {_gb(lake[state]['allocated_bytes']):>12}"
+            )
+        first, last = lake["expired_between"]
+        if first:
+            say(
+                _(
+                    "Expired between {first} and {last}; `cne storage catalog-retention --apply` "
+                    "deletes each file once {hours} hours have passed since it expired."
+                ).format(hours=lake["grace_hours"], first=first, last=last)
+            )
+
+
+@storage.command("export")
+@config_option
+@click.argument("datasets", nargs=-1, required=True)
+@click.option(
+    "--out",
+    "out",
+    required=True,
+    type=click.Path(file_okay=False),
+    help=N_("Directory to write to; each dataset goes into its own empty subdirectory."),
+)
+@click.option(
+    "--start",
+    type=click.DateTime(["%Y-%m-%d"]),
+    default=None,
+    help=N_("First date to export (inclusive), by the dataset's date column."),
+)
+@click.option(
+    "--end",
+    type=click.DateTime(["%Y-%m-%d"]),
+    default=None,
+    help=N_("Last date to export (inclusive), by the dataset's date column."),
+)
+def export_cmd(config_path: str, datasets: tuple[str, ...], out: str, start, end):
+    """Export published datasets from the lake catalog to plain Parquet for tools that read files directly."""
+    from pathlib import Path
+
+    from cnequity.storage.catalog_bridge import ExportRefused, export_dataset
+
+    config = _cfg(config_path)
+    attach_log_file(config, "storage-export")
+    exported = []
+    for dataset in datasets:
+        try:
+            exported.append(
+                export_dataset(
+                    config,
+                    dataset.lower(),
+                    Path(out),
+                    start=start.date() if start else None,
+                    end=end.date() if end else None,
+                )
+            )
+        except ExportRefused as exc:
+            _emit({"exported": exported})
+            raise click.ClickException(str(exc)) from exc
+    _emit({"exported": exported})
 
 
 @storage.command("verify-catalog")
@@ -178,14 +267,25 @@ def catalog_retention_cmd(config_path: str, apply: bool):
 @click.option("--dataset", default=None, help=N_("Check only this dataset's revisions."))
 def verify_catalog(config_path: str, dataset: str | None):
     """Check that each revision published into the lake catalog still holds the rows recorded for it."""
+    from cnequity.config.resources import resources_for
     from cnequity.storage.catalog_bridge import lake_root
     from cnequity.storage.lake_write import verify_revisions
     from equitylake_core.catalog import CATALOG_FILE, Catalog
+    from equitylake_core.lock import lake_read
 
-    root = lake_root(_cfg(config_path))
+    config = _cfg(config_path)
+    attach_log_file(config, "storage-verify-catalog")
+    root = lake_root(config)
     if not (root / CATALOG_FILE).exists():
         raise click.ClickException(_("This lake has no lake catalog."))
-    with Catalog(root, read_only=True, memory_limit="4GB", temp_directory=root / "tmp") as catalog:
+    with (
+        lake_read(root),
+        Catalog(
+            root,
+            read_only=True,
+            **resources_for(config, "maintenance").options(scratch=root / "tmp"),
+        ) as catalog,
+    ):
         checks = verify_revisions(catalog, dataset)
     counts: dict[str, int] = {}
     for check in checks:
@@ -204,10 +304,23 @@ def verify_catalog(config_path: str, dataset: str | None):
 @config_option
 @click.argument("object_id")
 @click.option("--reason", required=True)
-def hold(config_path: str, object_id: str, reason: str):
-    """Retain a version or an existing cleanup resource; retention then never deletes it."""
-    _store(config_path).hold(object_id, reason)
-    _emit({"object_id": object_id, "held": True})
+@click.option(
+    "--until",
+    type=click.DateTime(formats=["%Y-%m-%d"]),
+    default=None,
+    help=N_("Last day the hold protects (YYYY-MM-DD); without it the hold stays until released."),
+)
+def hold(config_path: str, object_id: str, reason: str, until):
+    """Retain a version or an existing cleanup resource; retention does not delete it while held."""
+    last_day = until.date() if until is not None else None
+    _store(config_path).hold(object_id, reason, until=last_day)
+    _emit(
+        {
+            "object_id": object_id,
+            "held": True,
+            "until": last_day.isoformat() if last_day else None,
+        }
+    )
 
 
 @storage.command("release")
@@ -215,14 +328,14 @@ def hold(config_path: str, object_id: str, reason: str):
 @click.argument("object_ids", nargs=-1, required=True)
 @click.option("--note", required=True, help=N_("Why the protection is no longer needed."))
 def release(config_path: str, object_ids: tuple[str, ...], note: str):
-    """Drop manual holds and stale references on versions; case dependencies and live references stay."""
+    """Drop manual holds on versions; case dependencies stay."""
     store = _store(config_path)
     _emit({"released": [store.release(object_id, note) for object_id in object_ids]})
 
 
 @storage.command("plan")
 @config_option
-@click.option("--keep", type=click.IntRange(min=1), default=None, help=_KEEP_HELP)
+@click.option("--keep", type=click.IntRange(min=0), default=None, help=_KEEP_HELP)
 @click.option("--phase", type=click.Choice(["mark", "purge"]), default=None, hidden=True)
 def plan(config_path: str, keep: int | None, phase: str | None):
     """Preview which generations retention would delete now; deletes nothing."""
@@ -246,47 +359,3 @@ def plan(config_path: str, keep: int | None, phase: str | None):
             "logical_bytes_selected": sum(item.logical_bytes_selected for item in preview),
         }
     )
-
-
-@storage.command("apply", hidden=True, context_settings={"ignore_unknown_options": True})
-@click.argument("args", nargs=-1, type=click.UNPROCESSED)
-def apply(args: tuple[str, ...]):
-    """Removed: marking versions for a waiting period."""
-    raise click.ClickException(
-        _(
-            "`cne storage apply` was removed with the mark-and-wait phase: backfill and the daily run already delete generations beyond [storage.retention].keep_generations. Keep a version with `cne storage hold`; delete chosen history earlier on the storage page of `cne serve`."
-        )
-    )
-
-
-@storage.command("merge-files")
-@config_option
-@click.argument("datasets", nargs=-1)
-@click.option(
-    "--min-files",
-    type=click.IntRange(min=2),
-    default=None,
-    help=N_("Merge partitions with at least this many files (default 4)."),
-)
-@click.option(
-    "--apply", is_flag=True, help=N_("Publish the merge; without it, only report what would merge.")
-)
-def merge_files(config_path: str, datasets: tuple[str, ...], min_files: int | None, apply: bool):
-    """Merge partitions that incremental writes left in several files.
-
-    \b
-    New keys are written as a file of their own instead of rewriting the partition, so
-    partitions gather files over time. `cne run maintain` merges them after each daily
-    update; run this to merge now or to see what would merge.
-    """
-    from cnequity.storage.merge_files import MERGE_AT_FILES, merge_all, merge_dataset_files
-
-    cfg = _cfg(config_path)
-    threshold = min_files or MERGE_AT_FILES
-    if datasets:
-        reports = [
-            merge_dataset_files(cfg, name, apply=apply, min_files=threshold) for name in datasets
-        ]
-    else:
-        reports = merge_all(cfg, apply=apply, min_files=threshold)
-    _emit({"applied": apply, "min_files": threshold, "datasets": reports})

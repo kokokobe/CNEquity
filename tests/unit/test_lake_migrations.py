@@ -43,7 +43,8 @@ def test_a_new_lake_is_stamped_and_owes_nothing(config):
     assert owed(config) == [
         m
         for m in MIGRATIONS
-        if migrations._parse(m.introduced_in) > migrations._parse(record["created_with"])
+        if not m.optional
+        and migrations._parse(m.introduced_in) > migrations._parse(record["created_with"])
     ]
 
 
@@ -58,7 +59,7 @@ def test_an_old_lake_re_running_init_is_not_stamped(config):
     init_data_layout(config)
 
     assert not lake_path(config).exists()
-    assert owed(config) == list(MIGRATIONS)
+    assert owed(config) == [m for m in MIGRATIONS if not m.optional]
 
 
 def test_preview_changes_nothing_and_apply_records(config, fake_registry):
@@ -100,6 +101,8 @@ def test_only_reruns_a_recorded_migration_and_rejects_unknown_ids(config, fake_r
 
 
 def test_a_failure_stops_and_records_nothing_after_it(config, monkeypatch):
+    monkeypatch.delenv("CNE_LOG_DIR", raising=False)
+
     def boom(config, *, apply):
         raise RuntimeError("exchange source disabled")
 
@@ -114,9 +117,13 @@ def test_a_failure_stops_and_records_nothing_after_it(config, monkeypatch):
     )
 
     assert result.exit_code == 1
-    payload = json.loads(result.output)
+    payload = json.loads(result.stdout)
+    assert "cne-migrate-" in result.stderr
     assert [item["id"] for item in payload["migrations"]] == ["broken"]
     assert read_lake(config).get("migrations", {}) == {}
+    (log,) = (config.data_root / "logs").glob("cne-migrate-*.log")
+    text = log.read_text(encoding="utf-8")
+    assert "migration broken failed" in text and "exchange source disabled" in text
 
 
 def test_doctor_reports_owed_migrations(config, fake_registry):

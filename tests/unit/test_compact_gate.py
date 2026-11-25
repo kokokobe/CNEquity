@@ -2,16 +2,17 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import polars as pl
+from tests.catalog_seed import record_revisions
 
 import cnequity.steps  # noqa: F401
 from cnequity.config import Config, FailoverDatasetSpec
 from cnequity.orchestrator.compact_gate import compact_allowed
 from cnequity.orchestrator.manifest import Manifest
+from cnequity.quality.verify import covered_through
 from cnequity.steps.finalize import step_audit, step_compact
 from cnequity.storage import StagingWriter
 from cnequity.storage.revisions import RevisionStore
 from cnequity.storage.source_snapshots import SnapshotStore
-from cnequity.storage.state import StateStore
 
 
 def test_cross_source_correction_retains_parent_and_records_changed_keys(tmp_path):
@@ -96,14 +97,11 @@ def test_compact_skips_dataset_with_failed_batches(tmp_path):
     for path in writer.list_run_files("daily_bars", run_id):
         path.with_suffix(".sealed.json").unlink()
 
-    state = StateStore(cfg.meta_root)
-    state.set_date("daily_bars", date(2024, 6, 27))
-
     result = step_compact(cfg, trade_date, run_id, {})
     assert result["status"] == "warning"
     skipped = result.get("context_updates", {}).get("compact_skipped_datasets", [])
     assert skipped == [{"dataset": "daily_bars", "incomplete_batches": 1}]
-    assert state.get_date("daily_bars") == date(2024, 6, 27)
+    assert covered_through(cfg, "daily_bars") is None
     assert not (cfg.curated_root / "daily_bars" / "trade_date=2024-06-28").exists()
 
 
@@ -126,13 +124,10 @@ def test_compact_skips_dataset_with_running_batches(tmp_path):
         pl.DataFrame([_daily_bar_row("000001.SZ", trade_date)]),
     )
 
-    state = StateStore(cfg.meta_root)
-    state.set_date("daily_bars", date(2024, 6, 27))
-
     result = step_compact(cfg, trade_date, run_id, {})
     skipped = result.get("context_updates", {}).get("compact_skipped_datasets", [])
     assert skipped == [{"dataset": "daily_bars", "incomplete_batches": 1}]
-    assert state.get_date("daily_bars") == date(2024, 6, 27)
+    assert covered_through(cfg, "daily_bars") is None
     assert not (cfg.curated_root / "daily_bars" / "trade_date=2024-06-28").exists()
 
 
@@ -154,20 +149,16 @@ def test_compact_advances_watermark_when_all_batches_succeed(tmp_path):
         pl.DataFrame([_daily_bar_row("000001.SZ", trade_date)]),
     )
 
-    state = StateStore(cfg.meta_root)
-    state.set_date("daily_bars", date(2024, 6, 27))
-
     step_compact(cfg, trade_date, run_id, {})
-    assert state.get_date("daily_bars") == trade_date
-    assert (
-        # daily_bars is month-partitioned: the session merges into its month file.
-        cfg.curated_root / "daily_bars" / "trade_date=2024-06" / "part-merged.parquet"
-    ).exists()
+    assert covered_through(cfg, "daily_bars") == trade_date
+    from cnequity.query import catalog_read, load
+
+    catalog_read.close_all()
+    assert trade_date in load("daily_bars", config=cfg)["trade_date"].to_list()
 
 
 def test_partial_by_date_publication_keeps_the_missing_day_outstanding(tmp_path):
     cfg = Config(data_root=tmp_path / "data")
-    state = StateStore(cfg.meta_root)
     writer = StagingWriter(cfg.staging_root)
 
     def breadth(day):
@@ -192,21 +183,16 @@ def test_partial_by_date_publication_keeps_the_missing_day_outstanding(tmp_path)
         )
 
     day_26, day_27, day_28 = (date(2024, 6, d) for d in (26, 27, 28))
-    state.record_missing_dates("market_breadth", [day_27], reason="timeout")
     for day in (day_26, day_28):
         writer.write_batch("market_breadth", "partial", f"day-{day}", breadth(day))
-    state.mark_staged_request_days("market_breadth", "partial", [day_26, day_28])
 
+    # The hole on the 27th holds the watermark back though the 28th is published.
     step_compact(cfg, day_28, "partial", {})
-    assert state.get_missing_dates("market_breadth") == {day_27}
-    payload = state.get_payload("market_breadth")
-    assert payload["observed_max"] == "2024-06-28"
-    assert payload["coverage_status"] == "incomplete"
+    assert covered_through(cfg, "market_breadth") == day_26
 
     writer.write_batch("market_breadth", "repair", f"day-{day_27}", breadth(day_27))
-    state.mark_staged_request_days("market_breadth", "repair", [day_27])
     step_compact(cfg, day_28, "repair", {})
-    assert state.get_missing_dates("market_breadth") == set()
+    assert covered_through(cfg, "market_breadth") == day_28
 
 
 def test_source_diff_gate_rolls_back_mutable_candidate_before_next_partition(tmp_path):
@@ -253,9 +239,8 @@ def test_source_diff_gate_rolls_back_mutable_candidate_before_next_partition(tmp
     first = step_compact(cfg, day_one, "run-good", {})
     assert first["dataset_revisions"]["daily_bars"]["revision"] == 1
 
-    # The candidate contains the prior good partition plus this bad one.  The
-    # gate must quarantine the whole mutable candidate and restore the pointer
-    # generation, rather than leave day_bad to contaminate the next merge.
+    # The gate keeps the candidate aside and publishes nothing, so day_bad
+    # cannot contaminate the next merge.
     stage("run-bad", "batch-bad", day_bad, _gate_bar_frame(day_bad, 1800.0, "tdx_protocol"))
     backup_day("backup-bad", day_bad, 1802.0)
     blocked = step_compact(cfg, day_bad, "run-bad", {})
@@ -265,32 +250,23 @@ def test_source_diff_gate_rolls_back_mutable_candidate_before_next_partition(tmp
     assert quarantine.is_dir()
     assert list(quarantine.rglob("trade_date=2024-07/*.parquet"))
 
-    revisions = RevisionStore(cfg.meta_root, cfg.curated_root)
-    pointer = revisions.current_pointer("daily_bars")
-    published = revisions.current_root("daily_bars")
-    assert pointer is not None and pointer["revision"] == 1
-    assert published is not None
-    assert list(published.rglob("trade_date=2024-07-01/*.parquet")) == []
-    mutable = cfg.curated_root / "daily_bars"
-    assert list(mutable.rglob("trade_date=2024-07-01/*.parquet")) == []
-    assert pl.read_parquet(next(published.rglob("*.parquet")))["trade_date"].to_list() == [day_one]
+    from cnequity.query import catalog_read, load
 
-    # A later good partition must merge from the restored immutable revision,
-    # not from the quarantined candidate.
+    def published_days():
+        catalog_read.close_all()
+        return sorted(load("daily_bars", config=cfg)["trade_date"].to_list())
+
+    revisions = RevisionStore(cfg.meta_root, cfg.curated_root)
+    assert revisions.current_pointer("daily_bars")["revision"] == 1
+    assert published_days() == [day_one]
+
+    # A later good partition merges from the published revision, not from the
+    # quarantined candidate.
     stage("run-next", "batch-next", day_next, _gate_bar_frame(day_next, 1805.0, "tdx_protocol"))
     backup_day("backup-next", day_next, 1805.0)
     next_result = step_compact(cfg, day_next, "run-next", {})
     assert next_result["dataset_revisions"]["daily_bars"]["revision"] == 2
-    current = revisions.current_root("daily_bars")
-    assert current is not None
-    assert list(current.rglob("trade_date=2024-07-01/*.parquet")) == []
-    assert sorted(
-        pl.read_parquet(path)["trade_date"][0] for path in current.rglob("*.parquet")
-    ) == [
-        day_one,
-        day_next,
-    ]
-    assert list(mutable.rglob("trade_date=2024-07-01/*.parquet")) == []
+    assert published_days() == [day_one, day_next]
 
 
 def test_compact_snapshot_watermark_uses_run_date_not_max_partition(tmp_path):
@@ -324,11 +300,8 @@ def test_compact_snapshot_watermark_uses_run_date_not_max_partition(tmp_path):
         ),
     )
 
-    state = StateStore(cfg.meta_root)
-    state.set_date("fund_flow", date(2024, 6, 25))
-
     step_compact(cfg, trade_date, run_id, {})
-    assert state.get_date("fund_flow") == trade_date
+    assert covered_through(cfg, "fund_flow") == trade_date
 
 
 def test_audit_emits_compact_skipped_warning(tmp_path):
@@ -441,3 +414,84 @@ def test_a_warning_without_that_signal_still_blocks(tmp_path):
     )
 
     assert manifest.incomplete_batch_counts_by_dataset(run_id) == {"instruments": 1}
+
+
+def test_source_diff_gate_blocks_a_catalog_publish_and_judges_the_session_from_its_checkout(
+    tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    import pytest
+
+    from cnequity.query import catalog_read, load
+    from cnequity.storage.catalog_bridge import lake_root, sync_all
+    from equitylake_core.catalog import Catalog
+    from equitylake_core.extensions import ExtensionUnavailableError
+
+    cfg = Config(
+        data_root=tmp_path / "data",
+        failover_enabled=True,
+        failover_datasets=[
+            FailoverDatasetSpec(
+                name="daily_bars",
+                primary="tdx_protocol",
+                backup="eastmoney",
+                compare_fields=["close"],
+                price_tolerance_bps=10.0,
+                snapshot_cadence="daily",
+                revision_gate=True,
+            )
+        ],
+    )
+    manifest = Manifest(cfg.manifest_path)
+    writer = StagingWriter(cfg.staging_root)
+    backup = SnapshotStore(cfg.meta_root)
+
+    def stage(run_id: str, day: date, close: float) -> None:
+        frame = _gate_bar_frame(day, close, "tdx_protocol")
+        manifest.start_batch(run_id, run_id, "daily_bars", "daily_bars", symbols=["600519.SH"])
+        manifest.finish_batch(run_id, run_id, "success", rows_written=frame.height)
+        writer.write_batch("daily_bars", run_id, run_id, frame)
+
+    def backup_day(run_id: str, day: date, close: float) -> None:
+        backup.write(
+            "daily_bars",
+            _gate_bar_frame(day, close, "eastmoney"),
+            source="eastmoney",
+            data_version="v1",
+            run_id=run_id,
+            trade_date=day,
+        )
+
+    june, bad, good = date(2024, 6, 28), date(2024, 7, 1), date(2024, 7, 2)
+    stage("first", june, 1800.0)
+    backup_day("backup-first", june, 1800.0)
+    step_compact(cfg, june, "first", {})
+    try:
+        with Catalog(lake_root(cfg), create=True) as lake:
+            sync_all(cfg, lake)
+        record_revisions(cfg)
+    except ExtensionUnavailableError as exc:
+        pytest.skip(str(exc))
+    cfg = replace(cfg, storage_publish="catalog")
+    revisions = RevisionStore(cfg.meta_root, cfg.curated_root)
+
+    # A session that drifts from the backup source is not published.
+    stage("drift", bad, 1800.0)
+    backup_day("backup-drift", bad, 1802.0)
+    blocked = step_compact(cfg, bad, "drift", {})
+    skipped = blocked["context_updates"]["compact_skipped_datasets"]
+    assert skipped[0]["reason"] == "source_diff_gate"
+    assert revisions.current_pointer("daily_bars")["revision"] == 1
+
+    # A run that stages only another month still judges its session, June,
+    # from the published rows: June is checked out for the comparison, passes,
+    # and is not republished.
+    stage("other-month", good, 1805.0)
+    passed = step_compact(cfg, june, "other-month", {})
+    catalog_read.close_all()
+    assert not passed["context_updates"].get("compact_skipped_datasets")
+    pointer = revisions.current_pointer("daily_bars")
+    assert pointer["storage"] == "catalog" and pointer["revision"] == 2
+    assert revisions.latest("daily_bars").changed_partitions == ("daily_bars/trade_date=2024-07",)
+    assert load("daily_bars", config=cfg)["trade_date"].to_list() == [june, good]

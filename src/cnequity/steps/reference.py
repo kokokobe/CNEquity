@@ -9,7 +9,13 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from cnequity.adapters.calendar.exchange_calendar import calendar_seed_end, curated_bar_dates
+from cnequity.adapters.calendar.exchange_calendar import (
+    calendar_seed_end,
+    confirmed_calendar_end,
+    curated_bar_dates,
+    load_official_calendar,
+    szse_calendar_month_path,
+)
 from cnequity.adapters.eastmoney.instruments import enrich_instrument_list_dates
 from cnequity.adapters.qmt_bridge import (
     fetch_instrument_list_dates_qmt,
@@ -44,6 +50,7 @@ from cnequity.domain.trading_status import (
     split_before_listing,
 )
 from cnequity.i18n import N_
+from cnequity.meta_layout import SOURCE_CACHE
 from cnequity.orchestrator.manifest import Manifest
 from cnequity.orchestrator.outcomes import (
     SOURCE_LIMIT_REASONS,
@@ -608,6 +615,8 @@ def _instrument_basics_once(config: Config) -> Callable[[], pl.DataFrame]:
 _UNDATED_RECHECK_DAYS = 7
 _UNDATED_CHECKED_ON = "undated_checked_on"
 _UNDATED_SYMBOLS = "undated_symbols"
+#: ``meta/source_cache/instruments_undated.json``: names a vendor round could not date.
+_UNDATED_RECORD = "instruments_undated"
 
 
 def _carry_known_list_dates(config: Config, df: pl.DataFrame) -> pl.DataFrame:
@@ -647,18 +656,18 @@ def _undated_need_vendors(config: Config, df: pl.DataFrame, on: date) -> bool:
     undated = _undated_symbols(df)
     if not undated:
         return False
-    state = StateStore(config.meta_root)
-    checked_on = state.get_date("instruments", _UNDATED_CHECKED_ON)
+    state = StateStore(config.meta_root, SOURCE_CACHE)
+    checked_on = state.get_date(_UNDATED_RECORD, _UNDATED_CHECKED_ON)
     if checked_on is None or not 0 <= (on - checked_on).days < _UNDATED_RECHECK_DAYS:
         return True
-    return not undated <= state.get_string_set("instruments", _UNDATED_SYMBOLS)
+    return not undated <= state.get_string_set(_UNDATED_RECORD, _UNDATED_SYMBOLS)
 
 
 def _remember_undated(config: Config, df: pl.DataFrame, on: date) -> None:
     """Record the names a full vendor round could not date."""
-    state = StateStore(config.meta_root)
-    state.set_string_set("instruments", _UNDATED_SYMBOLS, _undated_symbols(df))
-    state.set_date("instruments", on, field=_UNDATED_CHECKED_ON)
+    state = StateStore(config.meta_root, SOURCE_CACHE)
+    state.set_string_set(_UNDATED_RECORD, _UNDATED_SYMBOLS, _undated_symbols(df))
+    state.set_date(_UNDATED_RECORD, on, field=_UNDATED_CHECKED_ON)
 
 
 def _merge_delisted_instruments(
@@ -764,9 +773,6 @@ def _earliest_bar_date(config: Config) -> date | None:
     """
     earliest: date | None = None
     for dataset in ("index_bars", "daily_bars"):
-        root = config.curated_root / dataset
-        if not root.exists():
-            continue
         dates = curated_bar_dates(config.curated_root, dataset)
         if not dates:
             continue
@@ -774,6 +780,33 @@ def _earliest_bar_date(config: Config) -> date | None:
         if first is not None and (earliest is None or first < earliest):
             earliest = first
     return earliest
+
+
+def _refresh_szse_calendar(config: Config, start: date, end: date) -> None:
+    """Cache SZSE's published months in [start, end]; best effort, one request per month.
+
+    Every month in the window is asked again on each run, since the exchange
+    can still change an announced month; months that are over keep their
+    cached copy. An unpublished month is not cached, so it stays unknown
+    rather than becoming closed.
+    """
+    from cnequity.adapters.exchange.szse_calendar import fetch_month, months_between, parse_month
+
+    if not config.sources.get("exchange", False):
+        return
+    for year, month in months_between(start, end):
+        path = szse_calendar_month_path(config.meta_root, year, month)
+        try:
+            payload = fetch_month(year, month, config=config)
+        except Exception as exc:
+            logger.warning("SZSE calendar %d-%02d unavailable: %s", year, month, exc)
+            continue
+        if not parse_month(payload, year, month):
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        staging = path.with_suffix(".json.tmp")
+        staging.write_bytes(payload)
+        staging.replace(path)
 
 
 @register_step("trading_calendar", group="core")
@@ -786,13 +819,32 @@ def step_trading_calendar(config: Config, trade_date: date, run_id: str, context
             start = earliest
     else:
         start = trade_date - timedelta(days=30)
-    # A year ahead, but never past the bundled holiday table. Beyond it no
-    # weekday can be classified, and asking anyway failed this step — and so
-    # phase 1 of every `cne init` and the daily calendar — from the first day
-    # the year ahead crossed the table's end. Shrinking forward coverage is
-    # the audit's `calendar_forward_coverage` warning to report, not a reason
-    # to stop.
-    end = min(trade_date + timedelta(days=365), max(calendar_seed_end(), trade_date))
+    # A year ahead, but never past what can be classified: the holiday table,
+    # then the months SZSE has published after it. Asking beyond that failed
+    # this step — and so phase 1 of every `cne init` and the daily calendar —
+    # from the first day the year ahead crossed the table's end. Shrinking
+    # forward coverage is the audit's `calendar_forward_coverage` warning to
+    # report, not a reason to stop.
+    horizon = trade_date + timedelta(days=365)
+    _refresh_szse_calendar(config, trade_date, horizon)
+    official = load_official_calendar(config.meta_root)
+    coverage_end = confirmed_calendar_end(official)
+    end = min(horizon, max(coverage_end, trade_date))
+    # Inside the table the table decides (the audit reports any disagreement);
+    # after it, SZSE's published days are the official answer.
+    beyond = {
+        day: is_session
+        for day, is_session in official.items()
+        if calendar_seed_end() < day <= coverage_end
+    }
+    known = (
+        pl.DataFrame(
+            {"trade_date": list(beyond), "is_trading": list(beyond.values())},
+            schema={"trade_date": pl.Date, "is_trading": pl.Boolean},
+        )
+        if beyond
+        else None
+    )
     rl = config.tdx_rate_limit_spec()
     seed_path = config.meta_root / "seeds" / "trading_calendar.csv"
     df = pl.DataFrame()
@@ -826,8 +878,16 @@ def step_trading_calendar(config: Config, trade_date: date, run_id: str, context
             allow_mock=config.tdx_allow_mock,
             curated_root=config.curated_root,
             seed_path=seed_path if seed_path.exists() else None,
+            known=known,
         )
         df = normalize_with_source(df, source="exchange_calendar")
+        if beyond:
+            df = df.with_columns(
+                pl.when(pl.col("trade_date") > calendar_seed_end())
+                .then(pl.lit("szse_calendar"))
+                .otherwise(pl.col("source"))
+                .alias("source")
+            )
     return write_simple(config, run_id, "trading_calendar", df)
 
 
@@ -900,7 +960,7 @@ def _beijing_status(
       the SH/SZ rate roughly a dozen BJ halts were stored as normal
       sessions.
 
-    Not a source switch under ADR-0003: there is no competing answer to
+    Not a source switch: there is no competing answer to
     override, only two columns the primary leaves unserved by construction.
     Best effort in both directions — a board that fails, or a walk too
     incomplete to read an absence, leaves EastMoney's rows exactly as they
@@ -1618,7 +1678,6 @@ def step_trading_status_derive(
     the whole bar history is reconstructed in one pass.
     """
     from cnequity.derive.trading_status_history import derive_suspension_history
-    from cnequity.storage.state import StateStore
 
     start = context.get("derive_start")
     end = context.get("derive_end")
@@ -1636,8 +1695,9 @@ def step_trading_status_derive(
         # staging file overwrite the other.
         batch_id=str(context.get("_batch_id") or "derive-0"),
     )
-    gaps = StateStore(config.meta_root).get_payload("daily_bars")
-    partial = any(gaps.get(key) for key in ("missing_ranges", "missing_units", "outstanding_keys"))
+    from cnequity.quality.planned_coverage import unanswered_keys
+
+    partial = not unanswered_keys(config, "daily_bars", start, end or trade_date).is_empty()
     return {
         "rows_read": rows,
         "rows_written": rows,
@@ -1716,14 +1776,22 @@ def _backfill_trading_status_st_source(
 
     start = backfill_of(config).start or BACKFILL_START
     end = backfill_of(config).end or trade_date
+    redo = backfill_of(config).redo
     scope = build_st_scope(universe, start, end, universe=universe_name, source=source)
     checkpoint = load_st_checkpoint(config, scope)
-    completed = reusable_st_checkpoint_symbols(config, checkpoint, run_id)
+    raw_completed = (
+        set() if redo == "all" else reusable_st_checkpoint_symbols(config, checkpoint, run_id)
+    )
     evidence_rows = {
         symbol: int(count)
         for symbol, count in (checkpoint.get("evidence_rows_by_symbol") or {}).items()
-        if symbol in completed
+        if symbol in raw_completed
     }
+    completed = (
+        {symbol for symbol in raw_completed if evidence_rows.get(symbol, 0) > 0}
+        if redo == "empty"
+        else raw_completed
+    )
     unresolved = set(checkpoint.get("unresolved_symbols", []))
     todo = [symbol for symbol in universe if symbol not in completed]
     if not todo:
