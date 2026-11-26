@@ -527,7 +527,7 @@ def test_compute_adj_factors_prefers_batched_qmt_bridge(adj_config, monkeypatch)
         "cnequity.derive.adj_factors.fetch_adj_factor_series", must_not_call_sina
     )
 
-    result = compute_adj_factors(adj_config)
+    result = derive_into_lake(adj_config, "adj_factors", compute_adj_factors)
 
     assert result.failed == []
     assert requested == [["600519.SH"]]
