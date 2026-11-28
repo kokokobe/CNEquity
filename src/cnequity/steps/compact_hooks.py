@@ -136,12 +136,14 @@ def _publish_st_history_receipt(config: Config, dataset: str, run_id: str) -> No
     only bury the rows that did land.
     """
     from cnequity.quality.st_history import publish_st_history_receipt
-    from cnequity.quality.st_history import read_checked_symbols
 
-    checked = read_checked_symbols(config, run_id)
     try:
+        from cnequity.quality.st_history import read_checked_symbols
+
+        checked = read_checked_symbols(config, run_id)
         publish_st_history_receipt(config, checked_symbols=checked)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
+        # 读记录失败与签收据失败同等降级：让闸门报 missing/stale，不拖垮 compact。
         logger.warning("st_history receipt not published: %s", exc)
 
 

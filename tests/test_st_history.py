@@ -1,6 +1,7 @@
 """st_history 区间参考数据集：适配器取数与数据集注册测试。"""
 
 import json
+import logging
 from datetime import date, datetime, timezone
 
 import polars as pl
@@ -767,6 +768,53 @@ def test_report_drift_when_table_rows_outside_receipt_checked_set(tmp_path):
 
     assert report["verified"] is False
     assert report["reason"] == "st_history_drift"
+
+
+# ---- 真湖验收缺陷：compact 钩子签收据必须拿到本次导入的 checked 记录 ----
+
+
+def _checked_hook_lake(tmp_path, *, checked):
+    """curated 区间行 + instruments 基线，并按 run_id 记录导入查询集。"""
+    cfg = Config(data_root=tmp_path, sources={"qmt": True})
+    _write_curated(
+        tmp_path, "instruments", pl.DataFrame({"symbol": NEVER_ST_BASELINE})
+    )
+    _write_curated(tmp_path, "st_history", _st_frame(VALID_ST_ROWS))
+    st_history_mod.record_checked_symbols(cfg, "run-checked", checked)
+    return cfg
+
+
+def test_compact_hook_signs_receipt_with_the_import_checked_record(tmp_path):
+    from cnequity.steps.compact_hooks import hooks_for
+
+    cfg = _checked_hook_lake(tmp_path, checked=NEVER_ST_BASELINE)
+
+    hooks_for("st_history").after_commit(cfg, "st_history", "run-checked")
+
+    receipts = list((cfg.meta_root / "quality" / "coverage" / "st_history").glob("*.json"))
+    assert len(receipts) == 1
+    payload = json.loads(receipts[0].read_text(encoding="utf-8"))
+    assert payload["checked_symbols"] == sorted(NEVER_ST_BASELINE)
+    assert payload["symbols_count"] == len(NEVER_ST_BASELINE)
+
+
+def test_compact_hook_warns_without_raising_when_receipt_unsignable(tmp_path, caplog):
+    """覆盖不足（记录漏掉基线标的）只告警：compact 不得失败。"""
+    from cnequity.steps.compact_hooks import hooks_for
+
+    cfg = _checked_hook_lake(
+        tmp_path, checked=["000004.SZ", "600001.SH", "600002.SH"]
+    )
+
+    with caplog.at_level(logging.WARNING):
+        hooks_for("st_history").after_commit(cfg, "st_history", "run-checked")
+
+    receipts = list((cfg.meta_root / "quality" / "coverage" / "st_history").glob("*.json"))
+    assert receipts == []
+    assert any(
+        "st_history receipt not published" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 # ---- 终审修复 C1：区间 ST 必须接入宇宙排除路径 ----
