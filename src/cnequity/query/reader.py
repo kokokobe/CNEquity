@@ -1211,6 +1211,10 @@ def load(
         as_of_d = _parse_date(as_of)
 
         dependencies = {dataset}
+        if dataset == "trading_status":
+            # The read-time ST merge reads the interval table, so pin its
+            # generation with the trading_status one.
+            dependencies.add("st_history")
         if dataset == "flash_news_wire":
             dependencies.add("news_headlines")
         if adjust and dataset in ADJUSTABLE_DATASETS:
@@ -1372,6 +1376,10 @@ def load(
                 c for c in PRIMARY_KEYS.get(dataset, []) if c in df.columns and c not in sort_cols
             ]
             df = df.sort(sort_cols, nulls_last=True)
+        if dataset == "trading_status" and not df.is_empty():
+            from cnequity.quality.st_history import apply_st_history
+
+            df = apply_st_history(df, cfg, read_context=read_context)
         return df
 
 
@@ -1413,7 +1421,7 @@ def scan(
         revision=_revision_for_dataset(revision_selection, dataset),
     ):
         raise ReaderError(_missing_dataset_message(dataset, root, cfg))
-    return scan_parquet_root(
+    frame = scan_parquet_root(
         root,
         partition_col=DATE_COLUMNS.get(dataset) or partition_col_for_dataset(dataset),
         start=_parse_date(start),
@@ -1423,6 +1431,17 @@ def scan(
         meta_root=cfg.meta_root,
         revision=_revision_for_dataset(revision_selection, dataset),
     )
+    if dataset == "trading_status":
+        # The ST interval merge is eager (it reads a small side table), so the
+        # frame is materialised here; the returned LazyFrame keeps the scan
+        # contract callers expect.
+        from cnequity.quality.st_history import apply_st_history
+
+        df = frame.collect()
+        if not df.is_empty():
+            df = apply_st_history(df, cfg)
+        return df.lazy()
+    return frame
 
 
 def dataset_schema(dataset: str) -> dict[str, pl.DataType]:

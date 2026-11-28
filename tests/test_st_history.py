@@ -400,3 +400,84 @@ def test_apply_st_history_returns_frame_unchanged_when_table_missing(tmp_path):
         }
     )
     assert st_history_mod.apply_st_history(df, tmp_path).equals(df)
+
+
+# ---- Task 4：读出口接线（scan / load 对 trading_status 应用合并） ----
+
+STATUS_ROWS = {
+    "symbol": ["000004.SZ", "000004.SZ", "000004.SZ", "600000.SH"],
+    # 1999-04-27 区间起点（左闭）覆盖；2001-03-05 覆盖；2001-03-06 右开不覆盖。
+    "trade_date": [d("19990427"), d("20010305"), d("20010306"), d("20010305")],
+    "status": ["normal"] * 4,
+    "is_trading": [True] * 4,
+    # 一个 NULL、一个显式 False 被区间翻 True；区间外与其它标的保持原值。
+    "risk_warning": [False, None, False, False],
+    "source": ["tdx"] * 4,
+    "data_version": ["v1"] * 4,
+    "fetched_at": [FETCHED] * 4,
+}
+
+
+def _status_lake(tmp_path, *, with_st):
+    """最小 curated 湖：trading_status 落盘，st_history 视需求落盘。"""
+    _lake(
+        tmp_path,
+        st_rows=[VALID_ST_ROWS[0]] if with_st else None,
+        trading_status=pl.DataFrame(
+            STATUS_ROWS, schema_overrides={"trade_date": pl.Date}
+        ),
+    )
+
+
+def _risk_map(frame):
+    return {(r["symbol"], r["trade_date"]): r["risk_warning"] for r in frame.to_dicts()}
+
+
+def test_scan_applies_st_history_merge(tmp_path):
+    from cnequity.query import scan
+
+    _status_lake(tmp_path, with_st=True)
+    frame = scan("trading_status", data_root=tmp_path).collect()
+    risk = _risk_map(frame)
+    assert risk[("000004.SZ", d("19990427"))] is True
+    assert risk[("000004.SZ", d("20010305"))] is True
+    assert risk[("000004.SZ", d("20010306"))] is False
+    assert risk[("600000.SH", d("20010305"))] is False
+
+
+def test_load_applies_st_history_merge(tmp_path):
+    from cnequity.query import load
+
+    _status_lake(tmp_path, with_st=True)
+    frame = load("trading_status", data_root=tmp_path)
+    risk = _risk_map(frame)
+    assert risk[("000004.SZ", d("19990427"))] is True
+    assert risk[("000004.SZ", d("20010305"))] is True
+    assert risk[("000004.SZ", d("20010306"))] is False
+    assert risk[("600000.SH", d("20010305"))] is False
+
+
+def test_scan_returns_frame_unchanged_without_st_history(tmp_path):
+    from cnequity.query import scan
+
+    _status_lake(tmp_path, with_st=False)
+    frame = scan("trading_status", data_root=tmp_path).collect()
+    assert _risk_map(frame) == {
+        ("000004.SZ", d("19990427")): False,
+        ("000004.SZ", d("20010305")): None,
+        ("000004.SZ", d("20010306")): False,
+        ("600000.SH", d("20010305")): False,
+    }
+
+
+def test_load_returns_frame_unchanged_without_st_history(tmp_path):
+    from cnequity.query import load
+
+    _status_lake(tmp_path, with_st=False)
+    frame = load("trading_status", data_root=tmp_path)
+    assert _risk_map(frame) == {
+        ("000004.SZ", d("19990427")): False,
+        ("000004.SZ", d("20010305")): None,
+        ("000004.SZ", d("20010306")): False,
+        ("600000.SH", d("20010305")): False,
+    }
