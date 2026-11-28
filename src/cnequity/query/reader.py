@@ -1223,7 +1223,12 @@ def load(
             # Fund distributions and which securities are funds are read as well.
             dependencies.update({"corporate_actions", "instruments"})
         if effective_universe:
-            dependencies.update({"instruments", "trading_status", "trading_calendar"})
+            # The strict gate reads the st_history table receipt for the qmt
+            # (SH/SZ) source group; without the dependency pinned in the read
+            # context that read raises KeyError before the gate can answer.
+            dependencies.update(
+                {"instruments", "trading_status", "trading_calendar", "st_history"}
+            )
         if dataset in OTC_SCOPED_DATASETS and not include_otc and _has_listing_dates(cfg):
             # Which Beijing rows are NEEQ quotes is read from listing dates.
             dependencies.add("instruments")

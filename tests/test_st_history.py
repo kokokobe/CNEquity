@@ -884,3 +884,104 @@ def test_compact_hook_tolerates_unpublishable_table(tmp_path):
     assert result.get("status", "success") != "failed"
     receipts = list((cfg.meta_root / "quality" / "coverage" / "st_history").glob("*.json"))
     assert receipts == []
+
+
+# ---- 追加修复：strict 宇宙读的 ReadContext 必须钉住 st_history ----
+
+STRICT_DAY = UNIVERSE_DAY
+
+
+def _strict_load_lake(tmp_path):
+    """qmt 开启（湖内标记）时的 strict 宇宙读湖：区间表 + 收据齐备。"""
+    cfg = Config(data_root=tmp_path)
+    marker = cfg.meta_root / "state" / "st_sources.json"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(json.dumps({"qmt": True}), encoding="utf-8")
+    _write_curated(
+        tmp_path,
+        "instruments",
+        pl.DataFrame(
+            {
+                "symbol": ["000004.SZ", "600001.SH"],
+                "list_date": [d("19910129"), d("19970416")],
+                "delist_date": [None, None],
+            }
+        ),
+    )
+    _write_curated(tmp_path, "st_history", _st_frame(VALID_ST_ROWS))
+    _write_curated(
+        tmp_path,
+        "trading_status",
+        pl.DataFrame(
+            {
+                "symbol": ["000004.SZ", "600001.SH"],
+                "trade_date": [STRICT_DAY, STRICT_DAY],
+                "is_trading": [True, True],
+                "status": ["normal", "normal"],
+                "risk_warning": [False, False],
+                "source": ["tdx"] * 2,
+                "data_version": ["v1"] * 2,
+                "fetched_at": [FETCHED] * 2,
+            }
+        ),
+    )
+    _write_curated(
+        tmp_path,
+        "daily_bars",
+        pl.DataFrame(
+            [
+                {
+                    "symbol": symbol,
+                    "trade_date": STRICT_DAY,
+                    "open": 10.0,
+                    "high": 11.0,
+                    "low": 9.0,
+                    "close": 10.5,
+                    "volume": 1000,
+                    "amount": 10_500.0,
+                    "source": "tdx_protocol",
+                    "data_version": "v1",
+                    "fetched_at": FETCHED,
+                }
+                for symbol in ("000004.SZ", "600001.SH")
+            ]
+        ),
+    )
+    st_history_mod.publish_st_history_receipt(cfg)
+    return cfg
+
+
+def test_strict_universe_read_pins_st_history_dependency(tmp_path, monkeypatch):
+    """qmt 证据闸门读表级收据时，strict 读的 ReadContext 必须含 st_history。
+
+    旧依赖集只有 instruments/trading_status/trading_calendar：qmt 开启的真实
+    湖上，闸门内 ``read_root(config, "st_history", read_context)`` 直接
+    ``KeyError('st_history')``，根本走不到证据判定。
+    """
+    from cnequity.query import load
+    from cnequity.quality import st_coverage as coverage_mod
+
+    _strict_load_lake(tmp_path)
+
+    seen: dict[str, set[str] | None] = {}
+    original = coverage_mod.st_evidence_coverage_report
+
+    def spy(config, *args, **kwargs):
+        context = kwargs.get("read_context")
+        seen["roots"] = set(context.roots) if context is not None else None
+        return original(config, *args, **kwargs)
+
+    monkeypatch.setattr(coverage_mod, "st_evidence_coverage_report", spy)
+
+    frame = load(
+        "daily_bars",
+        data_root=tmp_path,
+        universe="all_a_sh_sz",
+        strict_universe=True,
+        start=STRICT_DAY.isoformat(),
+        end=STRICT_DAY.isoformat(),
+    )
+
+    assert seen["roots"] is not None and "st_history" in seen["roots"]
+    # 闸门不是崩溃而是给出判定：表级收据 verified，区间 ST 被剔除。
+    assert set(frame["symbol"].to_list()) == {"600001.SH"}
