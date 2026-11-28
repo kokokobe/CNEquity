@@ -680,6 +680,17 @@ _SPECS = [
         watermark=False,
         backfill_source="baostock",
     ),
+    # QMT 原始 ST/*ST 区间（左闭右开；end_date 为 NULL = 仍在生效，哨兵
+    # 20380119 已在适配器归一）。这里是区间参考数据，不做逐日展开，逐日
+    # risk_warning 仍归 trading_status；表级证据回执由后续步骤构建。
+    DatasetSpec(
+        "st_history",
+        support="core",
+        primary_source="qmt",
+        tier="L1",
+        partition_col=None,
+        watermark=False,
+    ),
     # Every name a security has carried, with its dates (Tushare namechange,
     # filled by `cne backfill name_history`, never daily). The names are the
     # exchange's ST labels and, unlike a

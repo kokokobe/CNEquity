@@ -1444,8 +1444,20 @@ DELISTING_EVENTS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
+# QMT 原始 ST/*ST 区间（左闭右开）。end_date 为 NULL = 仍在生效。
+ST_HISTORY_SCHEMA = {
+    "symbol": pl.Utf8,
+    "label": pl.Utf8,
+    "start_date": pl.Date,
+    "end_date": pl.Date,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+
 DATASET_SCHEMAS = {
     "instruments": INSTRUMENTS_SCHEMA,
+    "st_history": ST_HISTORY_SCHEMA,
     "etf_profiles": ETF_PROFILES_SCHEMA,
     "trading_calendar": TRADING_CALENDAR_SCHEMA,
     "trading_status": TRADING_STATUS_SCHEMA,
@@ -1533,6 +1545,7 @@ DATASET_SCHEMAS = {
 
 PRIMARY_KEYS = {
     "instruments": ["symbol"],
+    "st_history": ["symbol", "label", "start_date"],
     "etf_profiles": ["symbol", "as_of_date"],
     "trading_calendar": ["trade_date"],
     "trading_status": ["symbol", "trade_date"],
