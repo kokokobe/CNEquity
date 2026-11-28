@@ -18,6 +18,8 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable, Mapping
 
+import polars as pl
+
 ST_QMT_SOURCE = "qmt"
 QMT_OPEN_END = "20380119"
 ST_LABELS = ("ST", "*ST")
@@ -129,6 +131,52 @@ def fetch_st_rows(
             )
         counts[symbol] = len(days)
     return rows, counts, failures
+
+
+def fetch_st_intervals(
+    config: Any,
+    symbols: Iterable[str],
+    *,
+    client: Any | None = None,
+    canary: Iterable[str] = ST_CANARY_CODES,
+) -> pl.DataFrame:
+    """Return the raw ST/*ST intervals as ``symbol, label, start_date, end_date``.
+
+    区间左闭右开；``end_date`` 为 None 表示仍在生效——QMT 哨兵 ``20380119``
+    归一成 NULL，其余按 ``%Y%m%d`` 解析成 date。canary 空返回依旧视为
+    本地终端未下载 ST 数据，整体拒绝。
+    """
+    terminal = _client(config, client)
+    for code in canary:
+        if not fetch_st_ranges(terminal, code):
+            raise QmtStSourceError(
+                f"QMT ST data not downloaded: canary {code} returned no history"
+            )
+
+    rows: list[dict[str, Any]] = []
+    for symbol in symbols:
+        ranges = fetch_st_ranges(terminal, symbol)
+        for label in ST_LABELS:
+            for begin, finish in ranges.get(label) or ():
+                rows.append(
+                    {
+                        "symbol": symbol,
+                        "label": label.lower(),
+                        "start_date": _parse_day(begin),
+                        "end_date": (
+                            None if str(finish) == QMT_OPEN_END else _parse_day(finish)
+                        ),
+                    }
+                )
+    return pl.DataFrame(
+        rows,
+        schema={
+            "symbol": pl.Utf8,
+            "label": pl.Utf8,
+            "start_date": pl.Date,
+            "end_date": pl.Date,
+        },
+    )
 
 
 def _window_days(start: date, end: date) -> tuple[date, ...]:
