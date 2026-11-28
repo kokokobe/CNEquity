@@ -167,6 +167,7 @@ def publish_st_history_receipt(
         "intervals_count": frame.height,
         "rows_sha256": rows_sha256,
         "max_confirmed_end": _max_confirmed_end(frame),
+        "canary_symbol": ST_HISTORY_CANARY,
         "imported_at": datetime.now(timezone.utc).isoformat(),
     }
     path = _receipt_dir(config) / f"{rows_sha256}.json"

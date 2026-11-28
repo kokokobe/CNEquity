@@ -256,6 +256,7 @@ def test_publish_writes_receipt_with_spec_fields(tmp_path):
     assert payload["symbols_count"] == 2
     assert payload["intervals_count"] == 2
     assert payload["max_confirmed_end"] == "2001-03-06"
+    assert payload["canary_symbol"] == "000004.SZ"
     assert payload["rows_sha256"] == st_history_mod.st_history_rows_digest(
         st_history_mod.read_st_history(tmp_path)
     )
