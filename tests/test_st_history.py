@@ -3,7 +3,6 @@
 
 import json
 from datetime import date, datetime, timezone
-from pathlib import Path
 
 import polars as pl
 import pytest
@@ -14,6 +13,11 @@ from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.datasets import get_dataset
 from cnequity.domain.schemas import DATASET_SCHEMAS, FETCHED_AT_DTYPE
 from cnequity.quality import st_history as st_history_mod
+from cnequity.quality.st_coverage import (
+    build_st_scope,
+    st_evidence_coverage_report,
+    symbol_scope_hash,
+)
 
 
 class FakeClient:
@@ -181,9 +185,9 @@ def _write_curated(tmp_path, dataset, frame):
     frame.write_parquet(directory / "part-merged.parquet")
 
 
-def _lake(tmp_path, *, st_rows=None, instruments=None, trading_status=None):
+def _lake(tmp_path, *, st_rows=None, instruments=None, trading_status=None, qmt=False):
     """造一个最小 curated 湖；未给出的数据集不落盘。"""
-    cfg = Config(data_root=tmp_path)
+    cfg = Config(data_root=tmp_path, sources={"qmt": qmt})
     if st_rows is not None:
         _write_curated(tmp_path, "st_history", _st_frame(st_rows))
     if instruments is not None:
@@ -253,6 +257,7 @@ def test_publish_writes_receipt_with_spec_fields(tmp_path):
     assert payload["schema_version"] == 1
     assert payload["source"] == "qmt"
     assert payload["universe"] == "all_a_sh_sz"
+    assert payload["symbols_sha256"] == symbol_scope_hash(["000004.SZ", "600001.SH"])
     assert payload["symbols_count"] == 2
     assert payload["intervals_count"] == 2
     assert payload["max_confirmed_end"] == "2001-03-06"
@@ -481,3 +486,178 @@ def test_load_returns_frame_unchanged_without_st_history(tmp_path):
         ("000004.SZ", d("20010306")): False,
         ("600000.SH", d("20010305")): False,
     }
+
+
+# ---- Task 5：st_evidence_coverage_report 的 qmt（沪深）分支改查表级收据 ----
+
+REPORT_DAY = date(2024, 6, 27)
+
+
+def _qmt_lake(tmp_path, *, instruments=("000004.SZ", "600001.SH")):
+    return _lake(
+        tmp_path,
+        st_rows=VALID_ST_ROWS,
+        instruments=list(instruments),
+        qmt=True,
+    )
+
+
+def test_coverage_report_qmt_verified_by_table_receipt(tmp_path):
+    cfg = _qmt_lake(tmp_path)
+    st_history_mod.publish_st_history_receipt(cfg)
+
+    report = st_evidence_coverage_report(cfg, REPORT_DAY, REPORT_DAY)
+
+    assert report["verified"] is True
+    assert report["reason"] is None
+    assert report["source_coverage"]["qmt"]["verified"] is True
+    assert report["source_coverage"]["qmt"]["required_symbols"] == 2
+    assert report["source_coverage"]["qmt"]["scope_id"] == st_history_mod.st_history_rows_digest(
+        st_history_mod.read_st_history(cfg)
+    )
+
+
+def test_coverage_report_qmt_missing_when_table_receipt_absent(tmp_path):
+    cfg = _qmt_lake(tmp_path)
+
+    report = st_evidence_coverage_report(cfg, REPORT_DAY, REPORT_DAY)
+
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_missing"
+    assert report["source_coverage"]["qmt"]["verified"] is False
+    assert report["source_coverage"]["qmt"]["reason"] == "st_history_missing"
+
+
+def test_coverage_report_qmt_stale_when_instruments_grew(tmp_path):
+    cfg = _qmt_lake(tmp_path)
+    st_history_mod.publish_st_history_receipt(cfg)
+    # 新股进入 instruments，但 st_history 未重导/未重签
+    _write_curated(
+        tmp_path, "instruments", pl.DataFrame({"symbol": ["000004.SZ", "600001.SH", "600002.SH"]})
+    )
+
+    report = st_evidence_coverage_report(cfg, REPORT_DAY, REPORT_DAY)
+
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_stale"
+    assert report["source_coverage"]["qmt"]["reason"] == "st_history_stale"
+
+
+def test_coverage_report_qmt_drift_when_table_changed_after_signing(tmp_path):
+    cfg = _qmt_lake(tmp_path)
+    st_history_mod.publish_st_history_receipt(cfg)
+    _write_curated(
+        tmp_path,
+        "st_history",
+        _st_frame(
+            [
+                ("000004.SZ", "st", d("19990427"), d("20010307")),
+                ("600001.SH", "*st", d("20220506"), None),
+            ]
+        ),
+    )
+
+    report = st_evidence_coverage_report(cfg, REPORT_DAY, REPORT_DAY)
+
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_drift"
+    assert report["source_coverage"]["qmt"]["reason"] == "st_history_drift"
+
+
+def test_coverage_report_qmt_ignores_legacy_window_receipts(tmp_path):
+    """旧逐窗 qmt 收据是既成历史，不得再被闸门读取。"""
+    cfg = _qmt_lake(tmp_path)
+    group = ["000004.SZ", "600001.SH"]
+    scope = build_st_scope(group, REPORT_DAY, REPORT_DAY, universe="all_a", source="qmt")
+    legacy = {
+        "schema_version": 1,
+        "claim": "historical_st_evidence",
+        "status": "complete",
+        "scope": {key: value for key, value in scope.items() if key != "expected_symbols"},
+        "completed_symbols": group,
+        "completed_symbols_count": len(group),
+        "completed_symbols_sha256": symbol_scope_hash(group),
+        "evidence_rows": 0,
+        "evidence_rows_by_symbol": {symbol: 0 for symbol in group},
+        "published_at": datetime.now(timezone.utc).isoformat(),
+    }
+    path = (
+        cfg.meta_root
+        / "quality"
+        / "coverage"
+        / "historical_st_evidence"
+        / f"{scope['scope_id']}.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    report = st_evidence_coverage_report(cfg, REPORT_DAY, REPORT_DAY)
+
+    # 表级收据缺失 → missing；若仍读旧逐窗收据，这里会被它误判为 verified。
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_missing"
+
+
+# ---- Rider A：过滤后无沪深代码的基线必须 fail-closed ----
+
+
+def test_report_stale_when_instruments_have_no_sh_sz_rows(tmp_path):
+    cfg = _lake(tmp_path, st_rows=VALID_ST_ROWS, instruments=["000004.SZ", "600001.SH"])
+    st_history_mod.publish_st_history_receipt(cfg)
+    _write_curated(
+        tmp_path,
+        "instruments",
+        pl.DataFrame(
+            {
+                "symbol": ["832317.BJ", "600001.SH"],
+                "name": ["北交所标的", "认购款"],
+            }
+        ),
+    )
+
+    report = st_history_mod.st_history_evidence_report(cfg)
+
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_stale"
+
+
+def test_publish_rejects_instruments_without_sh_sz_rows(tmp_path):
+    _lake(tmp_path, st_rows=VALID_ST_ROWS)
+    _write_curated(
+        tmp_path,
+        "instruments",
+        pl.DataFrame(
+            {
+                "symbol": ["832317.BJ", "600001.SH"],
+                "name": ["北交所标的", "认购款"],
+            }
+        ),
+    )
+
+    with pytest.raises(ValueError, match="instruments"):
+        st_history_mod.publish_st_history_receipt(Config(data_root=tmp_path))
+
+
+# ---- Rider B：symbols= 覆写分支 ----
+
+
+def test_report_symbols_override_verified_when_receipt_covers(tmp_path):
+    cfg = _lake(tmp_path, st_rows=VALID_ST_ROWS, instruments=["000004.SZ", "600001.SH"])
+    st_history_mod.publish_st_history_receipt(cfg)
+
+    report = st_history_mod.st_history_evidence_report(cfg, symbols=["000004.SZ"])
+
+    assert report["verified"] is True
+    assert report["reason"] is None
+
+
+def test_report_symbols_override_stale_when_symbol_not_covered(tmp_path):
+    cfg = _lake(tmp_path, st_rows=VALID_ST_ROWS, instruments=["000004.SZ", "600001.SH"])
+    st_history_mod.publish_st_history_receipt(cfg)
+
+    report = st_history_mod.st_history_evidence_report(
+        cfg, symbols=["000004.SZ", "600002.SH"]
+    )
+
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_stale"

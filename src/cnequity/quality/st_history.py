@@ -91,8 +91,9 @@ def _sh_sz_universe(
     Read straight from ``instruments`` rather than through ``steps.common``:
     ``quality`` sits below ``steps`` in the import-layer ratchet, and a coverage
     check must stay disk-only instead of falling through to a source fetch.
-    ``None`` when the instrument catalog is absent — coverage cannot be proven,
-    which every caller treats as a rejection rather than an empty baseline.
+    ``None`` when the instrument catalog is absent or holds no SH/SZ rows after
+    placeholder filtering — coverage cannot be proven, which every caller treats
+    as a rejection rather than an empty baseline.
     """
     from cnequity.domain.symbols import is_subscription_placeholder
     from cnequity.storage.instrument_catalog import load_curated_instruments
@@ -102,7 +103,7 @@ def _sh_sz_universe(
         return None
     names = frame["name"].to_list() if "name" in frame.columns else [None] * frame.height
     symbols = frame["symbol"].to_list()
-    return sorted(
+    resolved = sorted(
         {
             str(symbol)
             for name, symbol in zip(names, symbols, strict=True)
@@ -111,6 +112,10 @@ def _sh_sz_universe(
             and not is_subscription_placeholder(name, symbol)
         }
     )
+    # 目录里没有 .SH/.SZ 条目（例如只剩北交所与认购占位行）时，空基线会让
+    # 覆盖校验空转：publish 签出无证明的收据、report 空泛地 verified=True。
+    # 与整个 instruments 目录缺失同样处理——覆盖无法被证明即拒绝。
+    return resolved or None
 
 
 def _covered_symbols(frame: pl.DataFrame) -> set[str]:

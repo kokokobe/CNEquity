@@ -1260,6 +1260,19 @@ def st_evidence_supported_window(
     }
 
 
+def _st_history_table_report(
+    config: Config,
+    symbols: list[str],
+    read_context: ReadContext | None,
+) -> dict[str, Any]:
+    """表级 ST 证据判定；延迟导入以避开 ``st_history`` → ``st_coverage`` 的反向依赖。"""
+    from cnequity.quality.st_history import st_history_evidence_report
+
+    return st_history_evidence_report(
+        config, symbols=list(symbols), read_context=read_context
+    )
+
+
 def st_evidence_coverage_report(
     config: Config,
     start: date | None = None,
@@ -1274,6 +1287,9 @@ def st_evidence_coverage_report(
     ``symbols`` narrows the evidence scope for a strict query that explicitly
     selected a subset of all-A names. The default remains the complete current
     all-A scope used by the lake-level research gate.
+
+    QMT-backed SH/SZ evidence is judged at the table level: a signed
+    ``st_history`` receipt, not a date-window receipt, satisfies the qmt group.
     """
     symbols = current_st_universe(
         config,
@@ -1304,9 +1320,20 @@ def st_evidence_coverage_report(
     }
 
     best_by_source: dict[str, dict[str, Any]] = {}
+    table_receipts: dict[str, dict[str, Any]] = {}
+    table_failures: dict[str, str] = {}
     receipt_integrity_failures: set[str] = set()
     for source, source_symbols in source_groups.items():
         if not source_symbols:
+            continue
+        if source == QMT_ST_SOURCE:
+            # 沪深 ST 是区间参考表 + 表级收据，与日期窗口无关：不再匹配逐窗收据，
+            # 一次表级判定即可。旧逐窗收据是不可变历史，留在盘上但不再被读取。
+            table = _st_history_table_report(config, source_symbols, read_context)
+            if table["verified"]:
+                table_receipts[source] = table["receipt"]
+            else:
+                table_failures[source] = str(table["reason"])
             continue
         candidates: list[dict[str, Any]] = []
         for receipt in _receipts(config):
@@ -1347,7 +1374,8 @@ def st_evidence_coverage_report(
             best_by_source[source] = best
 
     required_sources = {source for source, group in source_groups.items() if group}
-    missing_sources = required_sources - set(best_by_source)
+    verified_sources = set(best_by_source) | set(table_receipts)
+    missing_sources = required_sources - verified_sources
     receipts_complete = not missing_sources and bool(required_sources)
     if not receipts_complete:
         report = {
@@ -1370,27 +1398,46 @@ def st_evidence_coverage_report(
             # Unsupported exchanges are a source-capability blocker even when
             # there is no compatible receipt at all. Preserve that fact in the
             # reason so strict readers and the historical validity contract do
-            # not reduce BJ to a generic missing-cache message.
+            # not reduce BJ to a generic missing-cache message. 表级收据失败紧随
+            # 其后：missing/stale/drift 都是可直接行动的重导信号。
             "reason": (
                 "unsupported_exchange_symbols"
                 if unsupported_symbols
                 else (
-                    "receipt_data_drift"
-                    if receipt_integrity_failures
-                    else ("no_current_universe" if not symbols else "no_matching_complete_receipt")
+                    next(iter(table_failures.values()))
+                    if table_failures
+                    else (
+                        "receipt_data_drift"
+                        if receipt_integrity_failures
+                        else (
+                            "no_current_universe"
+                            if not symbols
+                            else "no_matching_complete_receipt"
+                        )
+                    )
                 )
             ),
             "source_coverage": {
                 source: {
                     "required_symbols": len(source_groups[source]),
-                    "verified": source in best_by_source,
+                    "verified": source in verified_sources,
                     "scope_id": (
                         best_by_source[source].get("scope", {}).get("scope_id")
                         if source in best_by_source
-                        else None
+                        else (
+                            table_receipts[source].get("rows_sha256")
+                            if source in table_receipts
+                            else None
+                        )
                     ),
                     "reason": (
-                        "receipt_data_drift" if source in receipt_integrity_failures else None
+                        table_failures[source]
+                        if source in table_failures
+                        else (
+                            "receipt_data_drift"
+                            if source in receipt_integrity_failures
+                            else None
+                        )
                     ),
                 }
                 for source in source_groups
@@ -1400,13 +1447,26 @@ def st_evidence_coverage_report(
         report.update(_pending_checkpoint_progress(config, start, end, source_groups["baostock"]))
         return report
     unsupported = bool(unsupported_symbols)
-    scopes = {source: receipt["scope"] for source, receipt in best_by_source.items()}
-    coverage_start = min(scope["start"] for scope in scopes.values())
-    coverage_end = max(scope["end"] for scope in scopes.values())
+    # 逐窗收据给出实际证据窗口；表级收据不随日期失效，其覆盖即请求窗口本身
+    # （没有请求窗口时不贡献区间，coverage_start/end 保持 None）。
+    windows: list[dict[str, str]] = []
+    scope_ids: dict[str, str] = {}
+    for source in sorted(verified_sources):
+        if source in best_by_source:
+            scope = best_by_source[source]["scope"]
+            windows.append({"start": scope["start"], "end": scope["end"]})
+            scope_ids[source] = str(scope["scope_id"])
+        else:
+            receipt = table_receipts[source]
+            scope_ids[source] = str(receipt.get("rows_sha256") or receipt.get("symbols_sha256"))
+            if start is not None and end is not None:
+                windows.append({"start": start.isoformat(), "end": end.isoformat()})
+    coverage_start = min(window["start"] for window in windows) if windows else None
+    coverage_end = max(window["end"] for window in windows) if windows else None
     scope_id = (
-        next(iter(scopes.values()))["scope_id"]
-        if len(scopes) == 1
-        else _canonical_hash({source: scope["scope_id"] for source, scope in scopes.items()})
+        next(iter(scope_ids.values()))
+        if len(scope_ids) == 1
+        else _canonical_hash(scope_ids)
     )
     return {
         "verified": not unsupported and receipts_complete,
@@ -1434,10 +1494,19 @@ def st_evidence_coverage_report(
             source: {
                 "required_symbols": len(source_groups[source]),
                 "verified": True,
-                "scope_id": receipt["scope"]["scope_id"],
-                "coverage_start": receipt["scope"]["start"],
-                "coverage_end": receipt["scope"]["end"],
+                "scope_id": scope_ids[source],
+                "coverage_start": (
+                    best_by_source[source]["scope"]["start"]
+                    if source in best_by_source
+                    else (start.isoformat() if start is not None else None)
+                ),
+                "coverage_end": (
+                    best_by_source[source]["scope"]["end"]
+                    if source in best_by_source
+                    else (end.isoformat() if end is not None else None)
+                ),
             }
-            for source, receipt in best_by_source.items()
+            for source in source_groups
+            if source in verified_sources
         },
     }
