@@ -235,8 +235,10 @@ def historical_universe_validity(
                 f"for the requested window ({st_evidence['reason']})"
             )
             remediation = (
-                "Run a full `cne backfill trading_status` for this window and current "
-                "all-A symbol scope; resolve every failed symbol."
+                "Re-import the ST interval table for the current all-A scope and "
+                "resolve every SH/SZ symbol: `scripts/run_st_history.py` (or "
+                "`cne backfill st_history`) imports the intervals and signs the "
+                "table receipt."
             )
         blockers.append(
             {

@@ -5,9 +5,10 @@
 落 staging，并报告区间数与代码数。
 
 Deliberately NOT wired into ``trading_status``：逐日 ``risk_warning`` 由
-``cnequity.quality.st_history.apply_st_history`` 在读取时合并，本步骤不再写
-逐日行。表级证据收据（``publish_st_history_receipt``）由脚本在 compact
-之后签发，不在步骤内。
+``cnequity.query.st_history.apply_st_history`` 在读取时合并，本步骤不再写
+逐日行。表级证据收据（``publish_st_history_receipt``）由 compact 的
+after_commit 钩子在提交后签发（``scripts/run_st_history.py`` 也会显式
+重签一次），不在步骤内。
 """
 
 from __future__ import annotations

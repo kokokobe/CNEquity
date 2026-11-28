@@ -13,6 +13,7 @@ Each hook is the code that used to sit inline, moved as is.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,6 +22,8 @@ from typing import Any
 import polars as pl
 
 from cnequity.config import Config
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,24 @@ def _confirm_derivative_receipts(config: Config, dataset: str) -> None:
     confirm_receipts(config, dataset)
 
 
+def _publish_st_history_receipt(config: Config, dataset: str) -> None:
+    """Sign the interval table once this run's ``st_history`` generation lands.
+
+    ``after_commit`` fires only for a dataset this run compacted from staging,
+    so a daily core run that imported no intervals signs nothing. The table can
+    still fail coverage (empty, a SH/SZ name short, instruments absent): that
+    is a ``ValueError``, and the gate reports it as missing/stale/drift — the
+    re-import signal. Failing the compact over an unsignable receipt would
+    only bury the rows that did land.
+    """
+    from cnequity.quality.st_history import publish_st_history_receipt
+
+    try:
+        publish_st_history_receipt(config)
+    except ValueError as exc:
+        logger.warning("st_history receipt not published: %s", exc)
+
+
 COMPACT_HOOKS: dict[str, CompactHooks] = {
     "daily_bars": CompactHooks(
         before_merge=_daily_bar_contracts,
@@ -125,6 +146,7 @@ COMPACT_HOOKS: dict[str, CompactHooks] = {
     ),
     "futures_bars": CompactHooks(after_commit=_confirm_derivative_receipts),
     "option_bars": CompactHooks(after_commit=_confirm_derivative_receipts),
+    "st_history": CompactHooks(after_commit=_publish_st_history_receipt),
 }
 
 _NO_HOOKS = CompactHooks()

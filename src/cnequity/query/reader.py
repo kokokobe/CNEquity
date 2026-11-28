@@ -1377,7 +1377,7 @@ def load(
             ]
             df = df.sort(sort_cols, nulls_last=True)
         if dataset == "trading_status" and not df.is_empty():
-            from cnequity.quality.st_history import apply_st_history
+            from cnequity.query.st_history import apply_st_history
 
             df = apply_st_history(df, cfg, read_context=read_context)
         return df
@@ -1435,7 +1435,7 @@ def scan(
         # The ST interval merge is eager (it reads a small side table), so the
         # frame is materialised here; the returned LazyFrame keeps the scan
         # contract callers expect.
-        from cnequity.quality.st_history import apply_st_history
+        from cnequity.query.st_history import apply_st_history
 
         df = frame.collect()
         if not df.is_empty():

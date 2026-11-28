@@ -1180,9 +1180,14 @@ def st_evidence_supported_window(
     reported as such, with the per-source intervals, because "BJ was observed
     last week and SH/SZ evidence stops a month ago" is a schedule problem the
     operator can fix, and "no window" alone is not.
+
+    QMT-backed SH/SZ evidence is a table-level receipt: it answers for the
+    current symbol scope for all time (no interval means not-ST), not for a
+    date window. Its reported span is therefore open on both ends and it does
+    not constrain the intersection.
     """
     symbols = current_st_universe(config, universe=universe)
-    by_source: dict[str, dict[str, str]] = {}
+    by_source: dict[str, dict[str, str | None]] = {}
     intervals: list[tuple[date, date]] = []
     # Finish the loop even after a source comes up empty. Returning at the
     # first gap threw away the intervals already in hand, and `bse` sorts
@@ -1202,6 +1207,23 @@ def st_evidence_supported_window(
                 missing = missing or {"missing_source": source}
                 continue
             best = window
+        elif source == QMT_ST_SOURCE:
+            group = st_evidence_source_symbols(symbols, source, config=config)
+            if not group:
+                continue
+            # 表级收据：一次判定当前沪深代码集，与日期窗口无关。通过即背书
+            # 全历史（无区间即非 ST），故两端开放、不参与交集；失败则按
+            # missing/stale/drift 报出，交给操作者重导。
+            table = _st_history_table_report(config, group, None)
+            if not table["verified"]:
+                missing = missing or {
+                    "missing_source": source,
+                    "missing_reason": table["reason"],
+                    "current_symbols": len(group),
+                }
+                continue
+            by_source[source] = {"start": None, "end": None}
+            continue
         else:
             group = st_evidence_source_symbols(symbols, source, config=config)
             if not group:

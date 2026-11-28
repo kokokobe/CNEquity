@@ -1,17 +1,16 @@
-"""``st_history``: ST interval reference table, table-level receipt and read-time merge.
+"""Receipt and report half of the ``st_history`` interval reference table.
 
-ST is an interval label, not a per-day fact. ``fill_null(False)`` on the daily
-snapshot was the only place the flag was answered, so the intervals are kept
-once and applied when read: a symbol is ST on ``D`` when one of its
-[left-closed, right-open) ranges covers ``D``. Coverage is proven once, per
-table, by a receipt that names the symbol set and hashes the row set — it does
-not expire when the calendar advances, only when the universe or the table
-changes.
+ST intervals and the read-time merge live in ``cnequity.query.st_history``
+(the query layer): a symbol is ST on ``D`` when one of its [left-closed,
+right-open) ranges covers ``D``. Coverage is proven once, per table, by a
+receipt that names the symbol set and hashes the row set — it does not expire
+when the calendar advances, only when the universe or the table changes.
 
-``apply_st_history`` is the read-time half: it ORs the interval coverage into
-``risk_warning``. An explicit ``False`` snapshot is still flipped to ``True``
-(the announcement outranks the board observation); those rows are counted,
-not hidden, by ``st_history_evidence_report``.
+This module signs that receipt and reports whether it still backs the current
+universe. It re-exports the read-path names (``apply_st_history``,
+``read_st_history``, ``st_history_rows_digest``) so callers that historically
+imported them from here keep working; the query exit imports them from the
+sibling module directly.
 """
 
 from __future__ import annotations
@@ -24,10 +23,12 @@ from typing import Any
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_by_primary_key
-from cnequity.quality.st_coverage import _atomic_json, _canonical_hash, symbol_scope_hash
-from cnequity.query.parquet_scan import collect_parquet_root, dataset_has_parquet
-from cnequity.storage.read_context import ReadContext, read_root
+from cnequity.quality.st_coverage import _atomic_json, symbol_scope_hash
+from cnequity.query.st_history import ST_HISTORY_DIGEST_COLUMNS
+from cnequity.query.st_history import apply_st_history as apply_st_history
+from cnequity.query.st_history import read_st_history as read_st_history
+from cnequity.query.st_history import st_history_rows_digest as st_history_rows_digest
+from cnequity.storage.read_context import ReadContext
 
 ST_HISTORY_CLAIM = "st_history"
 ST_HISTORY_SCHEMA_VERSION = 1
@@ -37,46 +38,9 @@ ST_HISTORY_UNIVERSE = "all_a_sh_sz"
 ST_HISTORY_CANARY = "000004.SZ"
 ST_HISTORY_REASONS = ("st_history_missing", "st_history_stale", "st_history_drift")
 
-_DIGEST_COLUMNS = ("symbol", "label", "start_date", "end_date")
-
-
-def _config(data_root: Config | str | Path) -> Config:
-    if isinstance(data_root, Config):
-        return data_root
-    return Config(data_root=Path(data_root).expanduser().resolve())
-
-
-def _read_curated(config: Config, read_context: ReadContext | None) -> pl.DataFrame | None:
-    """Curated interval table, deduped by primary key; ``None`` when it is absent."""
-    root = read_root(config, "st_history", read_context)
-    if not dataset_has_parquet(root, committed=False):
-        return None
-    try:
-        frame = collect_parquet_root(root, hive=False, committed=False)
-    except (FileNotFoundError, OSError):
-        return None
-    return dedupe_by_primary_key(frame, "st_history")
-
-
-def read_st_history(
-    data_root: Config | str | Path, *, read_context: ReadContext | None = None
-) -> pl.DataFrame | None:
-    """Read the curated ``st_history`` table; ``None`` when the dataset has no data."""
-    return _read_curated(_config(data_root), read_context)
-
-
-def st_history_rows_digest(frame: pl.DataFrame) -> str:
-    """Canonical row digest: the four interval columns, sorted, then hashed."""
-    rows = (
-        frame.select(list(_DIGEST_COLUMNS))
-        .with_columns(
-            pl.col("start_date").cast(pl.Utf8),
-            pl.col("end_date").cast(pl.Utf8),
-        )
-        .sort(list(_DIGEST_COLUMNS))
-        .to_dicts()
-    )
-    return _canonical_hash(rows)
+#: How many conflict-count answers to keep; a miss costs one full status scan.
+_CONFLICT_COUNT_CACHE_LIMIT = 8
+_conflict_count_cache: dict[tuple[str, str, str, tuple[str, ...] | None], int] = {}
 
 
 def _receipt_dir(config: Config) -> Path:
@@ -136,17 +100,19 @@ def publish_st_history_receipt(
     simply has no signed receipt until the importer re-runs; that absence is
     what ``st_history_drift`` reports.
     """
-    frame = _read_curated(config, read_context)
+    frame = read_st_history(config, read_context=read_context)
     if frame is None or frame.is_empty():
         raise ValueError("cannot publish st_history receipt: curated table is empty")
-    missing_columns = [name for name in _DIGEST_COLUMNS if name not in frame.columns]
+    missing_columns = [
+        name for name in ST_HISTORY_DIGEST_COLUMNS if name not in frame.columns
+    ]
     if missing_columns:
         raise ValueError(
             f"cannot publish st_history receipt: missing column(s) {missing_columns}"
         )
     rows_sha256 = st_history_rows_digest(frame)
     # 签发前再读一遍：curated 的 digest 必须与待签一致，中途被改写就拒签。
-    verify = _read_curated(config, read_context)
+    verify = read_st_history(config, read_context=read_context)
     if verify is None or st_history_rows_digest(verify) != rows_sha256:
         raise ValueError("curated st_history changed while publishing its receipt")
 
@@ -222,23 +188,47 @@ def _conflict_count(
     config: Config,
     frame: pl.DataFrame,
     read_context: ReadContext | None,
+    *,
+    symbols: list[str] | None = None,
 ) -> int:
-    """Rows the snapshot explicitly called normal that an interval says is ST."""
+    """Rows the snapshot explicitly called normal that an interval says is ST.
+
+    The join used to scan the whole ``trading_status`` table on every gate
+    call. It is now restricted to *symbols* when the caller has them (the qmt
+    branch always passes the SH/SZ subset), and the answer is cached on the
+    published table's identity, the interval row digest and that symbol set —
+    a cache hit costs no scan, a miss costs one per process per table state.
+    """
     from cnequity.storage.published import published
 
-    status = published(config, "trading_status", read_context).scan()
-    if status is None:
+    status = published(config, "trading_status", read_context)
+    status_scan = status.scan()
+    if status_scan is None:
         return 0
-    names = set(status.collect_schema().names())
+    names = set(status_scan.collect_schema().names())
     if not {"symbol", "trade_date", "risk_warning"} <= names:
         return 0
+
+    symbol_key = None if symbols is None else tuple(sorted(set(symbols)))
+    cache_key = (
+        str(status.root),
+        status.identity(),
+        st_history_rows_digest(frame),
+        symbol_key,
+    )
+    cached = _conflict_count_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     explicit_false = (
-        status.filter(
+        status_scan.filter(
             pl.col("risk_warning").is_not_null() & (pl.col("risk_warning") == False)  # noqa: E712
         )
         .select("symbol", "trade_date")
         .unique()
     )
+    if symbol_key is not None:
+        explicit_false = explicit_false.filter(pl.col("symbol").is_in(list(symbol_key)))
     intervals = frame.select("symbol", "start_date", "end_date").lazy()
     covered = (
         explicit_false.join(intervals, on="symbol", how="inner")
@@ -249,7 +239,11 @@ def _conflict_count(
         .select(pl.len())
         .collect()
     )
-    return int(covered.item())
+    count = int(covered.item())
+    if len(_conflict_count_cache) >= _CONFLICT_COUNT_CACHE_LIMIT:
+        _conflict_count_cache.clear()
+    _conflict_count_cache[cache_key] = count
+    return count
 
 
 def _empty_report(reason: str | None) -> dict[str, Any]:
@@ -270,7 +264,7 @@ def st_history_evidence_report(
     read_context: ReadContext | None = None,
 ) -> dict[str, Any]:
     """Whether a signed table still backs the current SH/SZ universe."""
-    frame = _read_curated(config, read_context)
+    frame = read_st_history(config, read_context=read_context)
     if frame is None or frame.is_empty():
         return _empty_report("st_history_missing")
     rows_sha256 = st_history_rows_digest(frame)
@@ -285,7 +279,7 @@ def st_history_evidence_report(
     else:
         required = _sh_sz_universe(config, read_context)
     stale = required is None or any(symbol not in covered for symbol in required)
-    conflict_count = _conflict_count(config, frame, read_context)
+    conflict_count = _conflict_count(config, frame, read_context, symbols=symbols)
     return {
         "verified": not stale,
         "reason": "st_history_stale" if stale else None,
@@ -294,38 +288,3 @@ def st_history_evidence_report(
         "conflict_count": conflict_count,
         "receipt": receipt,
     }
-
-
-def apply_st_history(
-    df: pl.DataFrame,
-    data_root: Config | str | Path,
-    *,
-    read_context: ReadContext | None = None,
-) -> pl.DataFrame:
-    """OR interval coverage into ``risk_warning``; other columns are untouched."""
-    if "symbol" not in df.columns or "trade_date" not in df.columns:
-        return df
-    frame = _read_curated(_config(data_root), read_context)
-    if frame is None or frame.is_empty():
-        return df
-
-    out = df
-    if "risk_warning" not in out.columns:
-        out = out.with_columns(pl.lit(False).cast(pl.Boolean).alias("risk_warning"))
-    intervals = frame.select("symbol", "start_date", "end_date")
-    covered = (
-        out.select("symbol", "trade_date")
-        .unique()
-        .join(intervals, on="symbol", how="inner")
-        .filter(pl.col("start_date") <= pl.col("trade_date"))
-        .filter(pl.col("end_date").is_null() | (pl.col("trade_date") < pl.col("end_date")))
-        .select("symbol", "trade_date")
-        .unique()
-        .with_columns(pl.lit(True).alias("__st_covered"))
-    )
-    out = out.join(covered, on=["symbol", "trade_date"], how="left")
-    return out.with_columns(
-        (
-            pl.col("risk_warning").fill_null(False) | pl.col("__st_covered").fill_null(False)
-        ).alias("risk_warning")
-    ).drop("__st_covered")

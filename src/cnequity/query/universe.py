@@ -20,6 +20,7 @@ from cnequity.query.parquet_scan import (
     collect_parquet_root,
     scan_parquet_root,
 )
+from cnequity.query.st_history import apply_st_history
 from cnequity.storage.read_context import ReadContext, read_root
 
 # Statuses a tradable-universe query drops. ST no longer lives in `status`, so
@@ -282,7 +283,7 @@ def apply_universe_filter(
                 committed=False,
             ),
             "trading_status",
-        )
+        ).collect()
     except FileNotFoundError:
         if strict:
             raise UniverseCoverageError(
@@ -290,9 +291,22 @@ def apply_universe_filter(
             ) from None
         return df.drop(["list_date", "delist_date"], strict=False)
 
+    # Interval-ST is not a per-day row: a name whose only ST evidence is a
+    # st_history range reads ``normal`` in the snapshot. Merge the intervals
+    # before the exclusion decision, or such a name stays in the tradable set
+    # the rest of the lake (and qplatform's read_universe) trusts. A read
+    # context pins the interval table only when the caller captured it; an
+    # older context (trading_status pinned, st_history not) reads current.
+    st_context = (
+        read_context
+        if read_context is not None and "st_history" in read_context.roots
+        else None
+    )
+    status = apply_st_history(status, config, read_context=st_context)
+
     if strict and not df.is_empty():
         requested = df.select(["symbol", date_col]).unique()
-        covered = status.select(["symbol", pl.col("trade_date").alias(date_col)]).unique().collect()
+        covered = status.select(["symbol", pl.col("trade_date").alias(date_col)]).unique()
         missing = requested.join(covered, on=["symbol", date_col], how="anti")
         if not missing.is_empty():
             missing_dates = sorted(missing[date_col].unique().to_list())
@@ -344,10 +358,9 @@ def apply_universe_filter(
 
     bad = (
         status.filter(
-            (~pl.col("is_trading")) | _excluded_status_expr(status.collect_schema().names())
+            (~pl.col("is_trading")) | _excluded_status_expr(status.columns)
         )
         .select(["symbol", pl.col("trade_date").alias(date_col)])
-        .collect()
     )
     if bad.is_empty():
         return df.drop(["list_date", "delist_date"], strict=False)

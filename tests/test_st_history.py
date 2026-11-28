@@ -1,4 +1,3 @@
-#encoding:utf-8
 """st_history 区间参考数据集：适配器取数与数据集注册测试。"""
 
 import json
@@ -661,3 +660,227 @@ def test_report_symbols_override_stale_when_symbol_not_covered(tmp_path):
 
     assert report["verified"] is False
     assert report["reason"] == "st_history_stale"
+
+
+# ---- 终审修复 C1：区间 ST 必须接入宇宙排除路径 ----
+
+
+UNIVERSE_DAY = d("19990428")
+
+
+def _universe_lake(tmp_path):
+    """最小宇宙湖：两只有效 A 股，一只仅凭 st_history 区间判 ST。"""
+    cfg = Config(data_root=tmp_path, sources={"qmt": True})
+    _write_curated(
+        tmp_path,
+        "instruments",
+        pl.DataFrame(
+            {
+                "symbol": ["000004.SZ", "600001.SH"],
+                "list_date": [d("19910129"), d("19970416")],
+                "delist_date": [None, None],
+            }
+        ),
+    )
+    # 快照说 normal（显式 False）；区间表说 000004.SZ 在 1999-04-27..2001-03-06 是 ST。
+    _write_curated(
+        tmp_path,
+        "st_history",
+        _st_frame(VALID_ST_ROWS),
+    )
+    _write_curated(
+        tmp_path,
+        "trading_status",
+        pl.DataFrame(
+            {
+                "symbol": ["000004.SZ", "600001.SH"],
+                "trade_date": [UNIVERSE_DAY, UNIVERSE_DAY],
+                "is_trading": [True, True],
+                "status": ["normal", "normal"],
+                "risk_warning": [False, False],
+                "source": ["tdx"] * 2,
+                "data_version": ["v1"] * 2,
+                "fetched_at": [FETCHED] * 2,
+            }
+        ),
+    )
+    return cfg
+
+
+def _bars_frame():
+    return pl.DataFrame(
+        {
+            "symbol": ["000004.SZ", "600001.SH"],
+            "trade_date": [UNIVERSE_DAY, UNIVERSE_DAY],
+            "close": [10.0, 11.0],
+        }
+    )
+
+
+def test_universe_filter_drops_symbol_st_only_through_interval(tmp_path):
+    from cnequity.query.universe import apply_universe_filter
+
+    cfg = _universe_lake(tmp_path)
+
+    out = apply_universe_filter(_bars_frame(), cfg, universe="all_a_sh_sz")
+
+    assert set(out["symbol"].to_list()) == {"600001.SH"}
+
+
+def test_universe_filter_strict_path_drops_interval_st(tmp_path):
+    from cnequity.query.universe import apply_universe_filter
+
+    cfg = _universe_lake(tmp_path)
+    st_history_mod.publish_st_history_receipt(cfg)
+
+    out = apply_universe_filter(_bars_frame(), cfg, universe="all_a_sh_sz", strict=True)
+
+    assert set(out["symbol"].to_list()) == {"600001.SH"}
+
+
+def test_load_trading_status_merges_before_the_universe_reads_it(tmp_path):
+    from cnequity.query import load
+
+    cfg = _universe_lake(tmp_path)
+
+    frame = load("trading_status", data_root=tmp_path)
+
+    risk = _risk_map(frame)
+    assert risk[("000004.SZ", UNIVERSE_DAY)] is True
+    assert risk[("600001.SH", UNIVERSE_DAY)] is False
+
+
+# ---- 终审修复 I4：未覆盖的 NULL 不得塌缩为 False ----
+
+
+def test_apply_st_history_preserves_uncovered_null_and_false(tmp_path):
+    _lake(tmp_path, st_rows=[VALID_ST_ROWS[0]])
+    df = pl.DataFrame(
+        {
+            "symbol": ["000004.SZ", "000004.SZ", "000004.SZ", "000004.SZ"],
+            "trade_date": [d("20010305"), d("20010306"), d("20010306"), d("20010305")],
+            "risk_warning": [False, False, None, None],
+        }
+    )
+    out = st_history_mod.apply_st_history(df, tmp_path)
+
+    pairs = list(zip(out["trade_date"].to_list(), out["risk_warning"].to_list(), strict=True))
+    assert pairs.count((d("20010305"), True)) == 2  # 显式 False / NULL + 覆盖 → True
+    assert pairs.count((d("20010306"), False)) == 1  # 显式 False + 未覆盖 → False
+    assert pairs.count((d("20010306"), None)) == 1  # NULL + 未覆盖 → NULL（ST 未知披露）
+    assert out["risk_warning"].null_count() == 1
+
+
+# ---- 终审修复 I5：就绪面改答表级收据 ----
+
+
+def test_supported_window_answers_qmt_from_table_receipt(tmp_path):
+    from cnequity.quality.st_coverage import st_evidence_supported_window
+
+    cfg = _qmt_lake(tmp_path)
+    st_history_mod.publish_st_history_receipt(cfg)
+
+    supported = st_evidence_supported_window(cfg, universe="all_a")
+
+    assert supported["missing_source"] is None
+    assert supported["by_source"]["qmt"] == {"start": None, "end": None}
+
+
+def test_supported_window_reports_missing_table_receipt_reason(tmp_path):
+    from cnequity.quality.st_coverage import st_evidence_supported_window
+
+    cfg = _qmt_lake(tmp_path)
+
+    supported = st_evidence_supported_window(cfg, universe="all_a")
+
+    assert supported["missing_source"] == "qmt"
+    assert supported["missing_reason"] == "st_history_missing"
+    assert supported["current_symbols"] == 2
+
+
+# ---- 终审修复 I7：conflict_count 限幅与缓存 ----
+
+
+def test_conflict_count_restricts_to_requested_symbols_and_caches(tmp_path):
+    cfg = _lake(
+        tmp_path,
+        st_rows=VALID_ST_ROWS,
+        instruments=["000004.SZ", "600001.SH"],
+        trading_status=pl.DataFrame(
+            {
+                "symbol": ["000004.SZ", "600001.SH"],
+                "trade_date": [d("19990427"), d("20220506")],
+                "risk_warning": [False, False],
+            }
+        ),
+    )
+    st_history_mod.publish_st_history_receipt(cfg)
+
+    both = st_history_mod.st_history_evidence_report(cfg)
+    one = st_history_mod.st_history_evidence_report(cfg, symbols=["600001.SH"])
+
+    assert both["conflict_count"] == 2
+    assert one["conflict_count"] == 1
+    # 两次调用都落进模块级缓存，缓存键按代码集区分。
+    assert any(key[-1] == ("600001.SH",) for key in st_history_mod._conflict_count_cache)
+    assert any(key[-1] is None for key in st_history_mod._conflict_count_cache)
+
+
+# ---- 终审修复 I3：compact 提交后为导入的区间表签发收据 ----
+
+
+def _instrument_row(symbol: str) -> dict:
+    return {
+        "symbol": symbol,
+        "name": symbol,
+        "exchange": symbol.rsplit(".", 1)[1],
+        "asset_type": "stock",
+        "list_date": d("19910129"),
+        "delist_date": None,
+        "prev_symbol": None,
+        "source": "tdx_protocol",
+        "data_version": "v1",
+        "fetched_at": FETCHED,
+    }
+
+
+def _stage_and_compact(cfg, rows, *, run_id="run-st-history", trade_date=date(2026, 11, 28)):
+    import cnequity.steps  # noqa: F401  (注册 compact 及其数据集)
+
+    from cnequity.orchestrator.manifest import Manifest
+    from cnequity.steps.finalize import step_compact
+    from cnequity.storage import StagingWriter
+
+    manifest = Manifest(cfg.manifest_path)
+    writer = StagingWriter(cfg.staging_root)
+    # 同一批次落 instruments 与 st_history：一次 catalog 事务提交两者，
+    # after_commit 钩子读得到签名所需的 instruments。
+    instruments = pl.DataFrame([_instrument_row("000004.SZ"), _instrument_row("600001.SH")])
+    manifest.start_batch(run_id, "instruments", "instruments", "instruments")
+    writer.write_batch("instruments", run_id, "instruments", instruments)
+    manifest.finish_batch(run_id, "instruments", "success", rows_written=instruments.height)
+    manifest.start_batch(run_id, "import", "st_history", "st_history")
+    writer.write_batch("st_history", run_id, "import-20261128", _st_frame(rows))
+    manifest.finish_batch(run_id, "import", "success", rows_written=len(rows))
+    return step_compact(cfg, trade_date, run_id, {})
+
+
+def test_compact_hook_signs_receipt_after_staged_import(tmp_path):
+    cfg = Config(data_root=tmp_path, sources={"qmt": True})
+
+    _stage_and_compact(cfg, VALID_ST_ROWS)
+
+    receipts = list((cfg.meta_root / "quality" / "coverage" / "st_history").glob("*.json"))
+    assert len(receipts) == 1
+    assert json.loads(receipts[0].read_text(encoding="utf-8"))["claim"] == "st_history"
+
+
+def test_compact_hook_tolerates_unpublishable_table(tmp_path):
+    cfg = Config(data_root=tmp_path, sources={"qmt": True})
+
+    # 只导入一只：覆盖不足，签发应当拒签但不让 compact 失败。
+    result = _stage_and_compact(cfg, [VALID_ST_ROWS[0]])
+
+    assert result.get("status", "success") != "failed"
+    receipts = list((cfg.meta_root / "quality" / "coverage" / "st_history").glob("*.json"))
+    assert receipts == []
