@@ -14,7 +14,7 @@ from cnequity.steps import (  # noqa: F401
     minute_resamples,
     newsboard,
     reference,
-    st_qmt,
+    st_history,
     research,
     rotation,
     structure,
