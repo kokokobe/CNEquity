@@ -338,7 +338,8 @@ def apply_universe_filter(
                 f"{requested[date_col].max().isoformat()} "
                 f"({evidence.get('reason') or 'no_matching_complete_receipt'}). "
                 "Current trading_status does not replace it. "
-                "Next: `cne backfill trading_status`"
+                "Next: re-import the ST interval table "
+                "(`scripts/run_st_history.py` or `cne backfill st_history`)"
             )
 
     bad = (
