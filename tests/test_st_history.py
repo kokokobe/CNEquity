@@ -1,15 +1,19 @@
 #encoding:utf-8
 """st_history 区间参考数据集：适配器取数与数据集注册测试。"""
 
+import json
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 import polars as pl
 import pytest
 
 from cnequity.adapters.qmt_st import QmtStSourceError, fetch_st_intervals
+from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.datasets import get_dataset
 from cnequity.domain.schemas import DATASET_SCHEMAS, FETCHED_AT_DTYPE
+from cnequity.quality import st_history as st_history_mod
 
 
 class FakeClient:
@@ -124,3 +128,274 @@ def test_st_history_primary_key_dedupes_by_symbol_label_start():
     }
     assert kept[("600001.SH", "st", d("20220506"))] is None
     assert kept[("600001.SH", "*st", d("20220506"))] is None
+
+
+def test_fetch_st_intervals_lowercases_star_label():
+    client = FakeClient(
+        {
+            "000004.SZ": {"ST": [["19990427", "20010306"]]},
+            "600001.SH": {"*ST": [["20220506", "20380119"]]},
+        }
+    )
+    frame = fetch_st_intervals(None, ["600001.SH"], client=client, canary=("000004.SZ",))
+    assert frame.height == 1
+    assert frame.to_dicts()[0]["label"] == "*st"
+
+
+# ---- Task 3：digest / 收据 / 证据报告 / 读时合并 ----
+
+ST_SCHEMA = {
+    "symbol": pl.Utf8,
+    "label": pl.Utf8,
+    "start_date": pl.Date,
+    "end_date": pl.Date,
+    "source": pl.Utf8,
+    "data_version": pl.Utf8,
+    "fetched_at": FETCHED_AT_DTYPE,
+}
+FETCHED = datetime(2026, 11, 28, tzinfo=timezone.utc)
+
+
+def _st_frame(rows, *, source="qmt", fetched_at=FETCHED):
+    """把 (symbol, label, start, end) 区间写成 st_history schema 的帧。"""
+    return pl.DataFrame(
+        [
+            {
+                "symbol": symbol,
+                "label": label,
+                "start_date": start,
+                "end_date": end,
+                "source": source,
+                "data_version": "v1",
+                "fetched_at": fetched_at,
+            }
+            for symbol, label, start, end in rows
+        ],
+        schema=ST_SCHEMA,
+    )
+
+
+def _write_curated(tmp_path, dataset, frame):
+    directory = tmp_path / "curated" / dataset
+    directory.mkdir(parents=True, exist_ok=True)
+    frame.write_parquet(directory / "part-merged.parquet")
+
+
+def _lake(tmp_path, *, st_rows=None, instruments=None, trading_status=None):
+    """造一个最小 curated 湖；未给出的数据集不落盘。"""
+    cfg = Config(data_root=tmp_path)
+    if st_rows is not None:
+        _write_curated(tmp_path, "st_history", _st_frame(st_rows))
+    if instruments is not None:
+        _write_curated(tmp_path, "instruments", pl.DataFrame({"symbol": instruments}))
+    if trading_status is not None:
+        _write_curated(tmp_path, "trading_status", trading_status)
+    return cfg
+
+
+VALID_ST_ROWS = [
+    ("000004.SZ", "st", d("19990427"), d("20010306")),
+    ("600001.SH", "*st", d("20220506"), None),
+]
+
+
+def test_st_history_rows_digest_is_order_and_provenance_independent():
+    forward = _st_frame(VALID_ST_ROWS)
+    backward = _st_frame(list(reversed(VALID_ST_ROWS)), source="backup", fetched_at=datetime(2020, 1, 1))
+    assert st_history_mod.st_history_rows_digest(forward) == st_history_mod.st_history_rows_digest(
+        backward
+    )
+    changed = _st_frame(
+        [
+            ("000004.SZ", "st", d("19990427"), d("20010307")),
+            ("600001.SH", "*st", d("20220506"), None),
+        ]
+    )
+    assert st_history_mod.st_history_rows_digest(changed) != st_history_mod.st_history_rows_digest(
+        forward
+    )
+
+
+def test_read_st_history_returns_none_when_table_missing(tmp_path):
+    _lake(tmp_path)
+    assert st_history_mod.read_st_history(tmp_path) is None
+
+
+def test_publish_rejects_incomplete_symbol_coverage(tmp_path):
+    _lake(
+        tmp_path,
+        st_rows=[VALID_ST_ROWS[0]],
+        instruments=["000004.SZ", "600001.SH"],
+    )
+    with pytest.raises(ValueError, match="missing"):
+        st_history_mod.publish_st_history_receipt(Config(data_root=tmp_path))
+
+
+def test_publish_rejects_empty_table(tmp_path):
+    cfg = _lake(tmp_path)
+    _write_curated(tmp_path, "st_history", _st_frame([]))
+    with pytest.raises(ValueError, match="empty"):
+        st_history_mod.publish_st_history_receipt(cfg)
+
+
+def test_publish_writes_receipt_with_spec_fields(tmp_path):
+    cfg = _lake(
+        tmp_path,
+        st_rows=VALID_ST_ROWS,
+        instruments=["000004.SZ", "600001.SH"],
+    )
+    path = st_history_mod.publish_st_history_receipt(cfg)
+
+    assert path.is_file()
+    assert path.parent == cfg.meta_root / "quality" / "coverage" / "st_history"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["claim"] == "st_history"
+    assert payload["schema_version"] == 1
+    assert payload["source"] == "qmt"
+    assert payload["universe"] == "all_a_sh_sz"
+    assert payload["symbols_count"] == 2
+    assert payload["intervals_count"] == 2
+    assert payload["max_confirmed_end"] == "2001-03-06"
+    assert payload["rows_sha256"] == st_history_mod.st_history_rows_digest(
+        st_history_mod.read_st_history(tmp_path)
+    )
+    assert path.name == f"{payload['rows_sha256']}.json"
+    datetime.fromisoformat(payload["imported_at"])  # 可解析的 UTC ISO
+
+
+def test_report_verified_with_counts_and_receipt(tmp_path):
+    cfg = _lake(
+        tmp_path,
+        st_rows=VALID_ST_ROWS,
+        instruments=["000004.SZ", "600001.SH"],
+        trading_status=pl.DataFrame(
+            {
+                "symbol": ["000004.SZ"],
+                "trade_date": [d("19990427")],
+                "risk_warning": [False],
+            }
+        ),
+    )
+    st_history_mod.publish_st_history_receipt(cfg)
+    report = st_history_mod.st_history_evidence_report(cfg)
+
+    assert report["verified"] is True
+    assert report["reason"] is None
+    assert report["symbols_count"] == 2
+    assert report["intervals_count"] == 2
+    # 快照显式 False 且区间覆盖 → 冲突披露（区间仍胜出）
+    assert report["conflict_count"] == 1
+    assert report["receipt"]["claim"] == "st_history"
+
+
+def test_report_missing_when_table_absent(tmp_path):
+    cfg = _lake(tmp_path)
+    report = st_history_mod.st_history_evidence_report(cfg)
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_missing"
+    assert report["receipt"] is None
+
+
+def test_report_missing_when_receipt_absent(tmp_path):
+    cfg = _lake(tmp_path, st_rows=VALID_ST_ROWS, instruments=["000004.SZ", "600001.SH"])
+    report = st_history_mod.st_history_evidence_report(cfg)
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_missing"
+
+
+def test_report_stale_when_instruments_grew_after_signing(tmp_path):
+    cfg = _lake(
+        tmp_path,
+        st_rows=VALID_ST_ROWS,
+        instruments=["000004.SZ", "600001.SH"],
+    )
+    st_history_mod.publish_st_history_receipt(cfg)
+    # 新股进入 instruments，但 st_history 未重导/未重签
+    _write_curated(
+        tmp_path, "instruments", pl.DataFrame({"symbol": ["000004.SZ", "600001.SH", "600002.SH"]})
+    )
+    report = st_history_mod.st_history_evidence_report(cfg)
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_stale"
+
+
+def test_report_drift_when_table_changed_after_signing(tmp_path):
+    cfg = _lake(
+        tmp_path,
+        st_rows=VALID_ST_ROWS,
+        instruments=["000004.SZ", "600001.SH"],
+    )
+    st_history_mod.publish_st_history_receipt(cfg)
+    _write_curated(
+        tmp_path,
+        "st_history",
+        _st_frame(
+            [
+                ("000004.SZ", "st", d("19990427"), d("20010307")),
+                ("600001.SH", "*st", d("20220506"), None),
+            ]
+        ),
+    )
+    report = st_history_mod.st_history_evidence_report(cfg)
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_drift"
+
+
+def test_apply_st_history_uses_right_open_intervals(tmp_path):
+    _lake(tmp_path, st_rows=[VALID_ST_ROWS[0]])
+    df = pl.DataFrame(
+        {
+            "symbol": ["000004.SZ", "000004.SZ", "000004.SZ"],
+            "trade_date": [d("20010305"), d("20010306"), d("19990427")],
+            "status": ["normal"] * 3,
+            "risk_warning": [None, False, True],
+            "source": ["tdx"] * 3,
+        }
+    )
+    out = st_history_mod.apply_st_history(df, tmp_path)
+
+    assert out.columns == df.columns
+    rows = out.sort("trade_date").to_dicts()
+    # [1999-04-27, 2001-03-06)：2001-03-05 覆盖 → True；2001-03-06 右开 → 保持 False
+    assert rows[0]["risk_warning"] is True  # 1999-04-27
+    assert rows[1]["risk_warning"] is True  # 2001-03-05（显式 NULL 被区间翻 True）
+    assert rows[2]["risk_warning"] is False  # 2001-03-06
+    assert rows[1]["status"] == "normal"
+    assert rows[1]["source"] == "tdx"
+
+
+def test_apply_st_history_flips_explicit_false_and_adds_missing_column(tmp_path):
+    _lake(tmp_path, st_rows=[VALID_ST_ROWS[0]])
+    df = pl.DataFrame(
+        {
+            "symbol": ["000004.SZ", "000004.SZ"],
+            "trade_date": [d("20010305"), d("20010306")],
+            "status": ["normal", "normal"],
+            "risk_warning": [False, False],
+        }
+    )
+    out = st_history_mod.apply_st_history(df, tmp_path)
+    assert out.sort("trade_date")["risk_warning"].to_list() == [True, False]
+
+    bare = pl.DataFrame(
+        {
+            "symbol": ["000004.SZ", "000004.SZ"],
+            "trade_date": [d("20010305"), d("20010306")],
+            "status": ["normal", "normal"],
+        }
+    )
+    filled = st_history_mod.apply_st_history(bare, tmp_path)
+    assert "risk_warning" in filled.columns
+    assert filled.sort("trade_date")["risk_warning"].to_list() == [True, False]
+
+
+def test_apply_st_history_returns_frame_unchanged_when_table_missing(tmp_path):
+    _lake(tmp_path)
+    df = pl.DataFrame(
+        {
+            "symbol": ["000004.SZ"],
+            "trade_date": [d("20010305")],
+            "risk_warning": [False],
+        }
+    )
+    assert st_history_mod.apply_st_history(df, tmp_path).equals(df)
