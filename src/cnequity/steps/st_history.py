@@ -37,6 +37,8 @@ def step_st_history(config, trade_date: date, run_id: str, context: dict) -> dic
             "rows_written": 0,
             "status": "skipped",
             "reason": "qmt ST source disabled",
+            "checked_symbols": [],
+            "checked_symbols_count": 0,
         }
 
     # 覆盖面基准与收据校验同源：instruments 里 .SH/.SZ 结尾的全集。
@@ -46,6 +48,8 @@ def step_st_history(config, trade_date: date, run_id: str, context: dict) -> dic
             "rows_written": 0,
             "status": "skipped",
             "reason": "no SH/SZ symbols in scope",
+            "checked_symbols": [],
+            "checked_symbols_count": 0,
         }
 
     try:
@@ -57,6 +61,8 @@ def step_st_history(config, trade_date: date, run_id: str, context: dict) -> dic
             "status": "failed",
             "reason": str(exc),
             "error_code": "QMT_ST_SOURCE_UNAVAILABLE",
+            "checked_symbols": [],
+            "checked_symbols_count": 0,
         }
 
     if frame.is_empty():
@@ -65,6 +71,8 @@ def step_st_history(config, trade_date: date, run_id: str, context: dict) -> dic
             "status": "failed",
             "reason": "no ST evidence rows produced",
             "error_code": "QMT_ST_EVIDENCE_EMPTY",
+            "checked_symbols": [],
+            "checked_symbols_count": 0,
         }
 
     frame = with_provenance(frame, source=ST_QMT_SOURCE, data_version="v1")
@@ -72,7 +80,13 @@ def step_st_history(config, trade_date: date, run_id: str, context: dict) -> dic
         "st_history", run_id, f"import-{trade_date:%Y%m%d}", frame
     )
     # fetch_st_intervals 对终端错误直接抛错，不逐 symbol 隔离，因此到此没有
-    # 未解决条目；字段保留是步骤契约。
+    # 未解决条目；字段保留是步骤契约。实际查询集 = 本步输入域（已过滤沪深），
+    # "从未 ST" 的标的空返回也算已查询，不得由收据另行推导。
+    checked_symbols = sorted(set(symbols))
+    if getattr(config, "meta_root", None) is not None:
+        from cnequity.quality.st_history import record_checked_symbols
+
+        record_checked_symbols(config, run_id, checked_symbols)
     unresolved: list[str] = []
     return {
         "rows_written": frame.height,
@@ -81,4 +95,6 @@ def step_st_history(config, trade_date: date, run_id: str, context: dict) -> dic
         "symbols_count": frame["symbol"].n_unique(),
         "unresolved": unresolved,
         "receipt_published": False,
+        "checked_symbols": checked_symbols,
+        "checked_symbols_count": len(checked_symbols),
     }

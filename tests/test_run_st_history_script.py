@@ -122,3 +122,37 @@ def test_failed_job_returns_nonzero_even_with_receipt(tmp_path, monkeypatch, scr
     code = script.main(["--config", cfg_path])
 
     assert code == 1
+
+
+def test_checked_symbols_from_job_result_reach_publish(tmp_path, monkeypatch, script, capsys):
+    """导入步骤回报的 checked_symbols 必须原样传给收据签发。"""
+    cfg_path = _write_config(tmp_path)
+
+    def fake_run_job(self, job_name, trade_date=None, **kwargs):
+        return {
+            "run_id": "run-1",
+            "status": "success",
+            "results": [
+                {
+                    "step": "st_history",
+                    "status": "success",
+                    "checked_symbols": ["000004.SZ", "600001.SH"],
+                    "checked_symbols_count": 2,
+                },
+                {"step": "compact", "status": "success"},
+            ],
+        }
+
+    monkeypatch.setattr(JobEngine, "run_job", fake_run_job)
+    seen: dict = {}
+
+    def fake_publish(cfg, *, checked_symbols=None):
+        seen["checked_symbols"] = checked_symbols
+        return tmp_path / "receipt.json"
+
+    monkeypatch.setattr(script, "publish_st_history_receipt", fake_publish)
+
+    code = script.main(["--config", cfg_path])
+
+    assert code == 0
+    assert seen["checked_symbols"] == ["000004.SZ", "600001.SH"]

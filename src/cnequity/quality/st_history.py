@@ -23,6 +23,7 @@ from typing import Any
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.meta_layout import SOURCE_CACHE
 from cnequity.quality.st_coverage import _atomic_json, symbol_scope_hash
 from cnequity.query.st_history import ST_HISTORY_DIGEST_COLUMNS
 from cnequity.query.st_history import apply_st_history as apply_st_history
@@ -37,6 +38,11 @@ ST_HISTORY_UNIVERSE = "all_a_sh_sz"
 #: 沿用适配器已钉死的 canary：该标的必然有 ST 历史，空返回即终端的 ST 数据未下载。
 ST_HISTORY_CANARY = "000004.SZ"
 ST_HISTORY_REASONS = ("st_history_missing", "st_history_stale", "st_history_drift")
+
+#: 每次导入实际查询过的代码集，按 run_id 落盘供 compact 钩子与重签读取。
+#: 收据只承载它，而不是"表内有行的代码"——从未 ST 的标的合法地没有行。
+ST_HISTORY_CHECKED_DIR = SOURCE_CACHE / "st_history_checked"
+_ST_HISTORY_CHECKED_KEEP = 5
 
 #: How many conflict-count answers to keep; a miss costs one full status scan.
 _CONFLICT_COUNT_CACHE_LIMIT = 8
@@ -91,10 +97,104 @@ def _max_confirmed_end(frame: pl.DataFrame) -> str | None:
     return end.isoformat() if end is not None else None
 
 
+def st_history_checked_path(config: Config, run_id: str) -> Path:
+    """Where the import run records the symbol set it actually queried."""
+    return config.meta_root / ST_HISTORY_CHECKED_DIR / f"{run_id}.json"
+
+
+def record_checked_symbols(
+    config: Config, run_id: str, symbols: list[str]
+) -> Path:
+    """Persist one run's queried symbol set; keeps only the newest few records.
+
+    ``run_id`` is unique, so this file is never a re-derived baseline: it is
+    the import's own input scope, written in the same process that queried it.
+    """
+    checked = sorted({str(symbol) for symbol in symbols})
+    path = st_history_checked_path(config, run_id)
+    _atomic_json(
+        path,
+        {
+            "run_id": run_id,
+            "checked_symbols": checked,
+            "checked_symbols_count": len(checked),
+        },
+    )
+    _prune_checked_records(path.parent)
+    return path
+
+
+def read_checked_symbols(config: Config, run_id: str) -> list[str] | None:
+    """The queried symbol set recorded for *run_id*, ``None`` when absent."""
+    path = st_history_checked_path(config, run_id)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    values = payload.get("checked_symbols")
+    if not isinstance(values, list):
+        return None
+    return [str(value) for value in values]
+
+
+def _prune_checked_records(directory: Path) -> None:
+    files = [path for path in directory.glob("*.json") if path.is_file()]
+    if len(files) <= _ST_HISTORY_CHECKED_KEEP:
+        return
+    files.sort(key=lambda path: (path.stat().st_mtime_ns, path.name))
+    for stale in files[: len(files) - _ST_HISTORY_CHECKED_KEEP]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
+def _prior_checked_symbols(config: Config, rows_sha256: str) -> list[str] | None:
+    """Checked set of the receipt signing this table, else the newest one.
+
+    Used by the re-sign path when the caller lacks the import's run record: a
+    receipt printed by the checked-set-aware importer carries the queried set,
+    so re-signing keeps detecting new listings without a re-import.
+    """
+    directory = _receipt_dir(config)
+    if not directory.exists():
+        return None
+    candidates: list[dict[str, Any]] = []
+    for path in directory.glob("*.json"):
+        payload = _load_receipt(path)
+        if payload is None:
+            continue
+        values = payload.get("checked_symbols")
+        if isinstance(values, list) and values:
+            candidates.append(payload)
+    if not candidates:
+        return None
+    for payload in candidates:
+        if payload.get("rows_sha256") == rows_sha256:
+            return sorted({str(value) for value in payload["checked_symbols"]})
+    newest = max(candidates, key=lambda payload: str(payload.get("imported_at") or ""))
+    return sorted({str(value) for value in newest["checked_symbols"]})
+
+
 def publish_st_history_receipt(
-    config: Config, *, read_context: ReadContext | None = None
+    config: Config,
+    *,
+    checked_symbols: list[str] | None = None,
+    read_context: ReadContext | None = None,
 ) -> Path:
     """Sign the curated table. Refuses when it is empty, incomplete or unstable.
+
+    *checked_symbols* is the symbol set the import actually queried — symbols
+    that answered "never ST" are checked, not missing, and never need a row.
+    With it the receipt certifies ``checked ⊇ instruments`` (a short answer is
+    the new-listing/stale signal) and ``table rows ⊆ checked`` (no rogue row).
+    Without it (re-sign) the set is reused from a prior receipt so the gate
+    keeps detecting growth; only a lake with no checked-set receipt at all
+    falls back to the table's own symbols.
 
     The receipt is immutable and named by the row digest, so a changed table
     simply has no signed receipt until the importer re-runs; that absence is
@@ -120,10 +220,24 @@ def publish_st_history_receipt(
     required = _sh_sz_universe(config, read_context)
     if required is None:
         raise ValueError("cannot publish st_history receipt: instruments are missing")
-    missing = [symbol for symbol in required if symbol not in covered]
+    if checked_symbols is not None:
+        checked = sorted({str(symbol) for symbol in checked_symbols})
+    else:
+        checked = _prior_checked_symbols(config, rows_sha256)
+        if checked is None:
+            # 旧收据没有 checked 清单：只能按表内有行的代码兜底（历史行为）。
+            checked = sorted(covered)
+    checked_set = set(checked)
+
+    missing = [symbol for symbol in required if symbol not in checked_set]
     if missing:
         raise ValueError(
             f"st_history is missing {len(missing)} SH/SZ instrument(s) from instruments"
+        )
+    rogue = sorted(covered - checked_set)
+    if rogue:
+        raise ValueError(
+            f"st_history has {len(rogue)} row symbol(s) outside the checked symbol set"
         )
     if ST_HISTORY_CANARY not in covered:
         raise ValueError(f"st_history has no record for canary {ST_HISTORY_CANARY}")
@@ -133,8 +247,9 @@ def publish_st_history_receipt(
         "schema_version": ST_HISTORY_SCHEMA_VERSION,
         "source": ST_HISTORY_SOURCE,
         "universe": ST_HISTORY_UNIVERSE,
-        "symbols_sha256": symbol_scope_hash(sorted(covered)),
-        "symbols_count": len(covered),
+        "symbols_sha256": symbol_scope_hash(checked),
+        "symbols_count": len(checked),
+        "checked_symbols": checked,
         "intervals_count": frame.height,
         "rows_sha256": rows_sha256,
         "max_confirmed_end": _max_confirmed_end(frame),
@@ -274,11 +389,21 @@ def st_history_evidence_report(
         return _empty_report("st_history_drift" if _any_receipt(config) else "st_history_missing")
 
     covered = _covered_symbols(frame)
+    # 收据 certify 的是"导入实际查询过的代码集"；退市让基线缩小不算 stale，
+    # 新股不在清单里才算。旧收据没有该字段时退回表内代码（历史语义）。
+    receipt_checked = receipt.get("checked_symbols")
+    if isinstance(receipt_checked, list) and receipt_checked:
+        checked = {str(symbol) for symbol in receipt_checked}
+    else:
+        checked = covered
+    if covered - checked:
+        # 表里有代码超出收据的已查询集合：收据与表不再互相背书，按 drift 处理。
+        return _empty_report("st_history_drift")
     if symbols is not None:
         required: list[str] | None = list(symbols)
     else:
         required = _sh_sz_universe(config, read_context)
-    stale = required is None or any(symbol not in covered for symbol in required)
+    stale = required is None or any(symbol not in checked for symbol in required)
     conflict_count = _conflict_count(config, frame, read_context, symbols=symbols)
     return {
         "verified": not stale,

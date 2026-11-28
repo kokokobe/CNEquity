@@ -63,8 +63,17 @@ def main(argv: list[str] | None = None) -> int:
             backfill=True,
         )
     )
+    # 收据必须认证本次导入实际查询过的代码集（从未 ST 的标的空返回也算已查询）。
+    checked_symbols = None
+    for row in result.get("results") or []:
+        if row.get("step") == "st_history" and "checked_symbols" in row:
+            checked_symbols = row["checked_symbols"]
+            break
+    sign_kwargs = {}
+    if checked_symbols is not None:
+        sign_kwargs["checked_symbols"] = checked_symbols
     try:
-        receipt = publish_st_history_receipt(cfg)
+        receipt = publish_st_history_receipt(cfg, **sign_kwargs)
     except ValueError as exc:
         print(json.dumps({"st_receipt_error": str(exc)}, ensure_ascii=False))
         return 1

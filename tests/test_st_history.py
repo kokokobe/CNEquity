@@ -662,6 +662,113 @@ def test_report_symbols_override_stale_when_symbol_not_covered(tmp_path):
     assert report["reason"] == "st_history_stale"
 
 
+# ---- 真湖验收缺陷：收据承载"已查询代码集"，从未 ST 不占行 ----
+
+NEVER_ST_BASELINE = ["000004.SZ", "600001.SH", "600002.SH", "600003.SH"]
+
+
+def test_publish_certifies_checked_set_though_never_st_symbols_have_no_rows(tmp_path):
+    """表内只有曾经 ST 的区间行；checked 覆盖基线即应签收（无占位行）。"""
+    cfg = _lake(tmp_path, st_rows=VALID_ST_ROWS, instruments=NEVER_ST_BASELINE)
+
+    path = st_history_mod.publish_st_history_receipt(
+        cfg, checked_symbols=list(NEVER_ST_BASELINE)
+    )
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["symbols_count"] == len(NEVER_ST_BASELINE)
+    assert payload["symbols_sha256"] == symbol_scope_hash(NEVER_ST_BASELINE)
+    assert payload["checked_symbols"] == sorted(NEVER_ST_BASELINE)
+    # 表内行仍只有两只曾经 ST 的标的
+    assert payload["intervals_count"] == 2
+
+
+def test_publish_rejects_checked_set_missing_a_baseline_symbol(tmp_path):
+    cfg = _lake(tmp_path, st_rows=VALID_ST_ROWS, instruments=NEVER_ST_BASELINE)
+
+    with pytest.raises(ValueError, match="missing 1"):
+        st_history_mod.publish_st_history_receipt(
+            cfg, checked_symbols=["000004.SZ", "600001.SH", "600002.SH"]
+        )
+
+
+def test_publish_rejects_row_symbol_outside_checked_set(tmp_path):
+    rogue = VALID_ST_ROWS + [("600009.SH", "st", d("20200101"), None)]
+    cfg = _lake(
+        tmp_path, st_rows=rogue, instruments=["000004.SZ", "600001.SH", "600002.SH"]
+    )
+
+    with pytest.raises(ValueError, match="outside the checked"):
+        st_history_mod.publish_st_history_receipt(
+            cfg, checked_symbols=["000004.SZ", "600001.SH", "600002.SH"]
+        )
+
+
+def test_publish_resign_reuses_prior_receipt_checked_symbols(tmp_path):
+    """无 checked_symbols 的重签复用上一份收据清单，仍能识别新股。"""
+    cfg = _lake(
+        tmp_path, st_rows=VALID_ST_ROWS, instruments=["000004.SZ", "600001.SH"]
+    )
+    first = st_history_mod.publish_st_history_receipt(
+        cfg, checked_symbols=["000004.SZ", "600001.SH"]
+    )
+    checked = json.loads(first.read_text(encoding="utf-8"))["checked_symbols"]
+
+    second = st_history_mod.publish_st_history_receipt(cfg)
+
+    payload = json.loads(second.read_text(encoding="utf-8"))
+    assert payload["checked_symbols"] == checked
+
+    # 新股进入基线：重签无 checked_symbols 也必须拒签（复用旧清单不含新股）。
+    _write_curated(
+        tmp_path,
+        "instruments",
+        pl.DataFrame({"symbol": ["000004.SZ", "600001.SH", "600002.SH"]}),
+    )
+    with pytest.raises(ValueError, match="missing 1"):
+        st_history_mod.publish_st_history_receipt(cfg)
+
+
+def test_report_verified_when_instruments_retired_after_signing(tmp_path):
+    """退市让基线缩小：checked 仍 ⊇ 基线，不得误判 stale。"""
+    cfg = _lake(
+        tmp_path,
+        st_rows=VALID_ST_ROWS,
+        instruments=["000004.SZ", "600001.SH", "600002.SH"],
+    )
+    st_history_mod.publish_st_history_receipt(
+        cfg, checked_symbols=["000004.SZ", "600001.SH", "600002.SH"]
+    )
+    _write_curated(
+        tmp_path, "instruments", pl.DataFrame({"symbol": ["000004.SZ", "600001.SH"]})
+    )
+
+    report = st_history_mod.st_history_evidence_report(cfg)
+
+    assert report["verified"] is True
+    assert report["reason"] is None
+
+
+def test_report_drift_when_table_rows_outside_receipt_checked_set(tmp_path):
+    """表内行不在收据已查询集合内（篡改过的收据）→ drift。"""
+    cfg = _lake(
+        tmp_path, st_rows=VALID_ST_ROWS, instruments=["000004.SZ", "600001.SH"]
+    )
+    path = st_history_mod.publish_st_history_receipt(
+        cfg, checked_symbols=["000004.SZ", "600001.SH"]
+    )
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["checked_symbols"] = ["000002.SZ"]
+    payload["symbols_count"] = 1
+    payload["symbols_sha256"] = symbol_scope_hash(["000002.SZ"])
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    report = st_history_mod.st_history_evidence_report(cfg)
+
+    assert report["verified"] is False
+    assert report["reason"] == "st_history_drift"
+
+
 # ---- 终审修复 C1：区间 ST 必须接入宇宙排除路径 ----
 
 

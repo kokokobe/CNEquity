@@ -728,7 +728,7 @@ def _compact_datasets(
         revision = catalog_revisions.get(ds)
         after_commit = hooks_for(ds).after_commit
         if after_commit is not None:
-            after_commit(config, ds)
+            after_commit(config, ds, run_id)
         if revision is not None:
             committed_revisions[ds] = {
                 "revision": revision.revision,

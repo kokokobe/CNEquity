@@ -42,8 +42,8 @@ class CompactHooks:
     before_merge: Callable[..., BeforeMerge] | None = None
     #: ``(config, merged_files) -> None``, after the mutable candidate is written.
     after_merge: Callable[[Config, list[Path]], None] | None = None
-    #: ``(config, dataset) -> None``, after the dataset's revision is committed.
-    after_commit: Callable[[Config, str], None] | None = None
+    #: ``(config, dataset, run_id) -> None``, after the dataset's revision is committed.
+    after_commit: Callable[[Config, str, str], None] | None = None
 
 
 def _daily_bar_contracts(
@@ -115,26 +115,32 @@ def _retire_daily_bar_previews(config: Config, merged_files: list[Path]) -> None
     retire_preview_symbols(config, [str(symbol) for symbol in published_symbols])
 
 
-def _confirm_derivative_receipts(config: Config, dataset: str) -> None:
+def _confirm_derivative_receipts(config: Config, dataset: str, _run_id: str) -> None:
     from cnequity.storage.derivative_evidence import confirm_receipts
 
     confirm_receipts(config, dataset)
 
 
-def _publish_st_history_receipt(config: Config, dataset: str) -> None:
+def _publish_st_history_receipt(config: Config, dataset: str, run_id: str) -> None:
     """Sign the interval table once this run's ``st_history`` generation lands.
 
     ``after_commit`` fires only for a dataset this run compacted from staging,
-    so a daily core run that imported no intervals signs nothing. The table can
-    still fail coverage (empty, a SH/SZ name short, instruments absent): that
-    is a ``ValueError``, and the gate reports it as missing/stale/drift — the
+    so a daily core run that imported no intervals signs nothing. The receipt
+    must certify the symbol set the import actually queried (never-ST symbols
+    answered empty, they are not missing), so the step's run-scoped
+    ``st_history_checked`` record is handed in by ``run_id``; a missing record
+    falls back to the re-sign path (prior receipt's list). The table can still
+    fail coverage (empty, a SH/SZ name short, instruments absent): that is a
+    ``ValueError``, and the gate reports it as missing/stale/drift — the
     re-import signal. Failing the compact over an unsignable receipt would
     only bury the rows that did land.
     """
     from cnequity.quality.st_history import publish_st_history_receipt
+    from cnequity.quality.st_history import read_checked_symbols
 
+    checked = read_checked_symbols(config, run_id)
     try:
-        publish_st_history_receipt(config)
+        publish_st_history_receipt(config, checked_symbols=checked)
     except ValueError as exc:
         logger.warning("st_history receipt not published: %s", exc)
 
