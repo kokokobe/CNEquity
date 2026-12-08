@@ -12,7 +12,7 @@ from cnequity.storage.repairs.live_delist_stamps import (
     repair_bars_after_stamp,
     repair_live_delist_stamps,
 )
-from cnequity.storage.revisions import RevisionStore
+from tests.catalog_seed import publish_rows
 
 D_STAMP = date(2026, 10, 24)
 D_STAMP_LATE = date(2026, 10, 25)
@@ -26,13 +26,11 @@ DEAD = "000002.SZ"
 
 
 def _commit(cfg, dataset):
-    return RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).commit(
-        dataset,
-        run_id="seed",
-        changed_files=sorted((cfg.curated_root / dataset).rglob("*.parquet")),
-        schema_version=1,
-        contract_fingerprint="contract",
-    )
+    files = sorted((cfg.curated_root / dataset).rglob("*.parquet"))
+    if not files:
+        return None
+    frame = pl.concat([pl.read_parquet(path) for path in files], how="diagonal_relaxed")
+    return publish_rows(cfg, dataset, frame, run_id="seed")
 
 
 def _bar(symbol, day, volume=100, source="qmt_bridge"):
@@ -70,11 +68,7 @@ def lake(tmp_path):
             "data_version": ["v1", "v1", "v1", "v1"],
             "fetched_at": [FETCHED] * 4,
         },
-        schema_overrides={
-            "list_date": pl.Date,
-            "delist_date": pl.Date,
-            "fetched_at": pl.Datetime("us", "UTC"),
-        },
+        schema=DATASET_SCHEMAS["instruments"],
     ).write_parquet(inst / "part.parquet")
     _commit(cfg, "instruments")
     bars = [
@@ -91,7 +85,12 @@ def lake(tmp_path):
 
 
 def _tree(root: Path):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    # catalog.sqlite(-shm/-wal) 是读取时 SQLite 自己的 WAL 噪声，不是数据写入。
+    return {
+        str(p.relative_to(root)): p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_file() and "catalog.sqlite" not in p.name
+    }
 
 
 def _fetched(symbols, start, end):
@@ -145,9 +144,9 @@ def test_apply_writes_only_new_keys_for_names_carrying_a_stamp(lake):
     assert report["applied"] is True
     assert called and called[0][0] == [LIVE, LIVE_LATE]
     assert called[0][1] == D_STAMP and called[0][2] == D_FILL
-    written = pl.read_parquet(
-        sorted((lake.curated_root / "daily_bars").rglob("*.parquet"))
-    )
+    from cnequity.query import load
+
+    written = load("daily_bars", config=lake)
     fresh = written.filter(pl.col("source") == "eastmoney")
     assert sorted(set(fresh["symbol"].to_list())) == [LIVE, LIVE_LATE]
     assert set(fresh["trade_date"].to_list()) == {date(2026, 10, 26), D_FILL}
@@ -165,7 +164,9 @@ def test_a_later_print_withdraws_the_stamp_and_an_unproven_one_keeps_it(lake):
     )
 
     # Only the name with a bar after its stamp is cleared.
-    rows = pl.read_parquet(sorted((lake.curated_root / "instruments").rglob("*.parquet")))
+    from cnequity.query import load
+
+    rows = load("instruments", config=lake)
     stamp = dict(zip(rows["symbol"], rows["delist_date"], strict=True))
     report = repair_live_delist_stamps(lake)
     assert report["rows"] == 2
@@ -173,7 +174,7 @@ def test_a_later_print_withdraws_the_stamp_and_an_unproven_one_keeps_it(lake):
 
     applied = repair_live_delist_stamps(lake, apply=True)
     assert applied["applied"] is True
-    rows = pl.read_parquet(sorted((lake.curated_root / "instruments").rglob("*.parquet")))
+    rows = load("instruments", config=lake)
     stamp_after = dict(zip(rows["symbol"], rows["delist_date"], strict=True))
     assert stamp_after[LIVE] is None
     assert stamp_after[LIVE_LATE] is None

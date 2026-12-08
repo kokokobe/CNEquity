@@ -37,8 +37,8 @@ from pathlib import Path
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.query.parquet_scan import scan_parquet_root
+from cnequity.meta_layout import lake_dir
+from equitylake_core.lock import lake_mutation_lock
 from cnequity.storage.repairs.publish import publish_repair
 from cnequity.storage.revisions import RevisionStore
 
@@ -118,7 +118,7 @@ def repair_phantom_bars(
     if fetch_qmt is None:
         fetch_qmt = _default_qmt
 
-    with lake_mutation_lock(config.meta_root) if apply else contextlib.nullcontext():
+    with lake_mutation_lock(lake_dir(config.meta_root)) if apply else contextlib.nullcontext():
         from cnequity.storage.read_context import ReadContext
 
         store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)

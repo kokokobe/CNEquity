@@ -31,13 +31,24 @@ import polars as pl
 
 from cnequity.domain.contracts import contract_fingerprint, dataset_contract
 from cnequity.domain.schemas import with_provenance
-from cnequity.file_lock import lake_mutation_lock
+from cnequity.meta_layout import lake_dir
+from equitylake_core.lock import lake_mutation_lock
 from cnequity.quality.publication import check_repair_publication
+from cnequity.domain.schemas import DATASET_SCHEMAS
 from cnequity.query.parquet_scan import scan_dataset
 from cnequity.storage.repairs.publish import publish_staged
 from cnequity.storage.parquet import StagingWriter, compact_dataset
 from cnequity.storage.read_context import ReadContext
 from cnequity.storage.revisions import RevisionStore
+
+
+def _to_contract(frame: pl.DataFrame, dataset: str) -> pl.DataFrame:
+    """Cast the columns this repair rewrites back to the dataset's contract dtypes."""
+    schema = DATASET_SCHEMAS.get(dataset) or {}
+    keep = [(name, dtype) for name, dtype in schema.items() if name in frame.columns]
+    if not keep:
+        return frame
+    return frame.select([pl.col(name).cast(dtype) for name, dtype in keep])
 
 SOURCE = "eastmoney"
 _BAR_COLUMNS = ("symbol", "trade_date", "open", "high", "low", "close", "volume", "amount")
@@ -140,7 +151,7 @@ def repair_bars_after_stamp(
             frames = [frame for frame in frames if frame is not None and not frame.is_empty()]
             return pl.concat(frames) if frames else pl.DataFrame()
 
-    with lake_mutation_lock(config.meta_root):
+    with lake_mutation_lock(lake_dir(config.meta_root)):
         context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
         targets = stamped_symbols(config, context, start=start, end=end, symbols=symbols)
         names = sorted(targets["symbol"].to_list())
@@ -191,7 +202,7 @@ def repair_bars_after_stamp(
             config,
             store,
             "daily_bars",
-            rows,
+            _to_contract(rows, "daily_bars"),
             run_id=run_id,
             metadata={
                 "reason": "bars_after_unproven_delist_stamp",
@@ -244,7 +255,7 @@ def repair_live_delist_stamps(config, *, apply: bool = False, sample: int = 15) 
     }
     if not apply or not clears:
         return report
-    with lake_mutation_lock(config.meta_root):
+    with lake_mutation_lock(lake_dir(config.meta_root)):
         context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
         stamps = stamped_symbols(config, context)
         printed = last_printed(config, context, sorted(stamps["symbol"].to_list()))
@@ -272,7 +283,7 @@ def repair_live_delist_stamps(config, *, apply: bool = False, sample: int = 15) 
             config,
             store,
             "instruments",
-            rows,
+            _to_contract(rows, "instruments"),
             run_id=run_id,
             metadata={
                 "reason": "delist_stamp_contradicted_by_bar",
