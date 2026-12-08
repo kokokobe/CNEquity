@@ -233,3 +233,271 @@ def test_a_source_plans_the_gaps_and_gather_sorts_the_answers():
     assert got.rows["day"].to_list() == ["2026-11-18"]
     assert got.empty == [("2026-11-19", "")]
     assert [failure.request.key for failure in got.failed] == ["2026-11-20"]
+
+
+def test_a_policy_can_bring_its_own_transport():
+    wire = Wire(Response(200, b"own"))
+    fetcher = Fetcher(
+        {"vendor": Policy("vendor", transport=wire.transport)},
+        transport=lambda url, h, t: pytest.fail("the fetcher's own transport was used"),
+    )
+    assert fetcher.fetch(REQUEST) == b"own"
+    assert len(wire.sent) == 1
+
+
+def test_a_body_the_check_refuses_is_asked_again_then_fails():
+    from equitylake_core.source import Retry
+
+    def busy(body):
+        if body == b"busy":
+            raise Retry("server busy")
+
+    wire = Wire(Response(200, b"busy"), Response(200, b"ok"))
+    assert wire.fetcher(Policy("vendor")).fetch(REQUEST, check=busy) == b"ok"
+    assert wire.slept == [2.0]
+
+    wire = Wire(*(Response(200, b"busy") for _ in range(2)))
+    with pytest.raises(FetchError, match="retry: server busy") as caught:
+        wire.fetcher(Policy("vendor", attempts=2)).fetch(REQUEST, check=busy)
+    assert caught.value.status == 200
+
+
+def test_gather_walks_every_page_and_a_failed_page_fails_its_request():
+    import json
+
+    import polars as pl
+
+    from equitylake_core.source import Retry, gather
+
+    class Paged:
+        def plan(self, gaps):
+            return [
+                Request("vendor", f"{p}:1", f"https://example.test/{p}/1", cells=((p, ""),))
+                for p in gaps["period"].to_list()
+            ]
+
+        def following(self, request, body, earlier):
+            page = json.loads(body)
+            if page.get("busy"):
+                raise Retry("busy")
+            if len(earlier) + 1 >= page["pages"]:
+                return None
+            n = len(earlier) + 2
+            day = request.key.split(":")[0]
+            return Request("vendor", f"{day}:{n}", f"https://example.test/{day}/{n}")
+
+        def parse(self, request, body):
+            rows = json.loads(body)["rows"]
+            return pl.DataFrame(rows, schema={"v": pl.Int64})
+
+    def page(pages, *rows):
+        return Response(
+            200, json.dumps({"pages": pages, "rows": [{"v": v} for v in rows]}).encode()
+        )
+
+    answers = {
+        "https://example.test/a/1": [page(2, 1)],
+        "https://example.test/a/2": [Response(200, b'{"busy": true}'), page(2, 2)],
+        "https://example.test/b/1": [page(1)],
+        "https://example.test/c/1": [page(2, 3)],
+        "https://example.test/c/2": [Response(404, b"")],
+    }
+    fetcher = Fetcher(
+        {"vendor": Policy("vendor", attempts=2)},
+        transport=lambda url, h, t: answers[url].pop(0),
+        sleep=lambda s: None,
+    )
+    got = gather(fetcher, Paged(), pl.DataFrame({"period": ["a", "b", "c"], "entity": [""] * 3}))
+    assert got.rows["v"].to_list() == [1, 2]
+    assert got.empty == [("b", "")]
+    assert [f.request.key for f in got.failed] == ["c:2"]
+
+
+def test_any_object_with_put_is_an_archive():
+    kept = []
+
+    class Mine:
+        def put(self, source, key, url, params, status, body):
+            kept.append((source, key, status, body))
+
+    wire = Wire(Response(500, b"no"), Response(200, b"ok"))
+    wire.fetcher(Policy("vendor"), archive=Mine()).fetch(REQUEST)
+    assert kept == [
+        ("vendor", "bars/2024-01-02", 500, b"no"),
+        ("vendor", "bars/2024-01-02", 200, b"ok"),
+    ]
+
+
+def test_a_request_with_a_body_is_posted_and_one_without_is_not():
+    seen = []
+
+    def transport(url, headers, timeout, body=None):
+        seen.append((url, body))
+        return Response(200, b"ok")
+
+    fetcher = Fetcher({"s": Policy("s")}, transport=transport, sleep=lambda _s: None)
+    fetcher.fetch(Request("s", "get", "https://example.test/a"))
+    fetcher.fetch(Request("s", "post/1", "https://example.test/b", body=b"[1]"))
+    assert seen == [("https://example.test/a", None), ("https://example.test/b", b"[1]")]
+
+
+def test_an_answer_the_source_cannot_read_fails_only_its_request():
+    import polars as pl
+
+    from equitylake_core.source import gather
+
+    class Picky:
+        def plan(self, gaps):
+            return [Request("vendor", p, f"https://example.test/{p}") for p in gaps["period"]]
+
+        def parse(self, request, body):
+            if body == b"garbled":
+                raise FetchError(request, "unreadable")
+            return pl.DataFrame({"v": [1]})
+
+    bodies = {"https://example.test/a": b"ok", "https://example.test/b": b"garbled"}
+    fetcher = Fetcher(
+        {"vendor": Policy("vendor")}, transport=lambda url, h, t: Response(200, bodies[url])
+    )
+    got = gather(fetcher, Picky(), pl.DataFrame({"period": ["a", "b"], "entity": ["", ""]}))
+    assert got.rows.height == 1
+    assert [str(f) for f in got.failed] == ["vendor b: unreadable"]
+
+
+def test_a_fresh_archived_answer_is_used_instead_of_asking_again(tmp_path):
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+
+    archive = RawArchive(tmp_path / "raw")
+    request = replace(REQUEST, reuse_within=3600.0)
+    wire = Wire(Response(200, b"first"))
+    fetcher = wire.fetcher(Policy("vendor"), archive=archive)
+    assert fetcher.fetch(request) == b"first"
+    assert fetcher.fetch(request) == b"first"
+    assert len(wire.sent) == 1 and fetcher.reused == {"vendor": 1}
+
+    # Too old, a refusal, or a body the check refuses: ask the source.
+    old = datetime.now(timezone.utc) - timedelta(hours=2)
+    archive.put("vendor", "stale", "u", {}, 200, b"old", fetched_at=old)
+    assert archive.fresh("vendor", "stale", 3600) is None
+    archive.put("vendor", "refused", "u", {}, 503, b"busy")
+    assert archive.fresh("vendor", "refused", 3600) is None
+
+    from equitylake_core.source import Retry
+
+    def busy(body):
+        if body == b"first":
+            raise Retry("not an answer")
+
+    wire = Wire(Response(200, b"second"))
+    again = wire.fetcher(Policy("vendor"), archive=archive)
+    assert again.fetch(request, check=busy) == b"second"
+    assert again.reused == {}
+
+
+def test_a_request_without_reuse_always_asks():
+    class Keeps:
+        def put(self, *args):
+            return None
+
+        def fresh(self, source, key, max_age):
+            raise AssertionError("not asked")
+
+    wire = Wire(Response(200, b"ok"))
+    assert wire.fetcher(Policy("vendor"), archive=Keeps()).fetch(REQUEST) == b"ok"
+
+
+def test_a_driven_source_fans_out_and_returns_only_the_pages_it_keeps():
+    import json
+
+    import polars as pl
+
+    from equitylake_core.source import gather
+
+    class Splitting:
+        """Asks the whole day; a total over 2 is asked again in two halves."""
+
+        def plan(self, gaps):
+            return [Request("vendor", "day", "https://example.test/all", cells=(("d", ""),))]
+
+        def answer(self, fetcher, request):
+            body = fetcher.fetch(request)
+            if json.loads(body)["total"] <= 2:
+                return [(request, body)]
+            halves = [replace_url(request, part) for part in ("a", "b")]
+            return [(half, fetcher.fetch(half)) for half in halves]
+
+        def parse(self, request, body):
+            return pl.DataFrame({"id": json.loads(body)["ids"]}, schema={"id": pl.String})
+
+    def replace_url(request, part):
+        from dataclasses import replace
+
+        return replace(request, key=f"day:{part}", url=f"https://example.test/{part}")
+
+    bodies = {
+        "https://example.test/all": b'{"total": 3, "ids": ["1", "2"]}',
+        "https://example.test/a": b'{"total": 2, "ids": ["1", "2"]}',
+        "https://example.test/b": b'{"total": 1, "ids": ["3"]}',
+    }
+    sent = []
+
+    def transport(url, headers, timeout):
+        sent.append(url)
+        return Response(200, bodies[url])
+
+    fetcher = Fetcher({"vendor": Policy("vendor")}, transport=transport)
+    got = gather(fetcher, Splitting(), pl.DataFrame({"period": ["d"], "entity": [""]}))
+    assert sorted(got.rows["id"].to_list()) == ["1", "2", "3"]
+    assert fetcher.requests == {"vendor": 3} and len(sent) == 3
+
+
+def test_a_driven_source_that_cannot_answer_fails_only_its_request():
+    import polars as pl
+
+    from equitylake_core.source import gather
+
+    class Refusing:
+        def plan(self, gaps):
+            return [
+                Request("vendor", p, f"https://example.test/{p}", cells=((p, ""),))
+                for p in gaps["period"].to_list()
+            ]
+
+        def answer(self, fetcher, request):
+            if request.key == "bad":
+                raise FetchError(request, "the split did not add up")
+            return [(request, fetcher.fetch(request))]
+
+        def parse(self, request, body):
+            return pl.DataFrame()
+
+    fetcher = Fetcher({"vendor": Policy("vendor")}, transport=lambda url, h, t: Response(200, b""))
+    got = gather(fetcher, Refusing(), pl.DataFrame({"period": ["bad", "ok"], "entity": ["", ""]}))
+    assert [f.request.key for f in got.failed] == ["bad"]
+    assert got.empty == [("ok", "")]
+
+
+def test_a_replay_answers_each_key_in_capture_order_and_repeats_the_last():
+    from equitylake_core.source import ReplayFetcher, Retry
+
+    replay = ReplayFetcher({"bars/2024-01-02": [b"first", b"second"]})
+    assert replay.fetch(REQUEST) == b"first"
+    assert replay.fetch(REQUEST) == b"second"
+    assert replay.fetch(REQUEST) == b"second"
+    assert replay.requests == {"vendor": 3}
+
+    def wants_second(body):
+        if body != b"second":
+            raise Retry("not yet")
+
+    again = ReplayFetcher({"bars/2024-01-02": [b"first", b"second"]})
+    assert again.fetch(REQUEST, check=wants_second) == b"second"
+
+    def never(body):
+        raise Retry("never")
+
+    with pytest.raises(FetchError, match="retry: never"):
+        ReplayFetcher({"bars/2024-01-02": [b"x"]}).fetch(REQUEST, check=never)
+    with pytest.raises(FetchError, match="no saved answer"):
+        ReplayFetcher({}).fetch(REQUEST)

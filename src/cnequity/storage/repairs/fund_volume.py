@@ -7,8 +7,7 @@ from uuid import uuid4
 import httpx
 import polars as pl
 
-from cnequity.adapters.exchange.etf_profiles import _get_official_response
-from cnequity.adapters.exchange.fund_volume import (
+from cnequity.datasets.daily_bars.fund_volume import (
     PARAMS,
     PEER_URL,
     fund_dayk_url,
@@ -16,6 +15,7 @@ from cnequity.adapters.exchange.fund_volume import (
     parse_fund_peer,
     parse_sse_fund_dayk,
 )
+from cnequity.datasets.etf_profiles.exchange import _get_official_response
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.schemas import data_version_for, with_provenance
 from cnequity.query.parquet_scan import scan_parquet_root
@@ -118,21 +118,20 @@ def _cached_peer(config, archive, path, params, symbol):
         if not _peer_identity(receipt, params):
             raise ValueError("fund peer archive request identity differs")
         return receipt, parse_fund_peer(archive.read(receipt), symbol)
-    root = config.meta_root / "raw" / DATASET / "source=eastmoney"
     compatible = []
-    metadata_paths = (
-        path
-        for directory in sorted(root.glob("captured_date=*"), reverse=True)
-        for path in directory.glob("*.json")
+    # Newest days first, through the archive (which also reads packed days).
+    observations = sorted(
+        archive.sidecars(DATASET, "eastmoney"),
+        key=lambda item: item[0].rsplit("/", 2)[-2],
+        reverse=True,
     )
-    for count, metadata in enumerate(metadata_paths):
+    for count, (_path, receipt) in enumerate(observations):
         if count >= 512:
             break
         try:
-            receipt = json.loads(metadata.read_text())
             if _peer_identity(receipt, params):
                 compatible.append(receipt)
-        except (OSError, ValueError, AttributeError):
+        except (ValueError, AttributeError):
             continue
     for receipt in sorted(compatible, key=lambda r: r.get("captured_at", ""), reverse=True):
         try:
@@ -168,13 +167,13 @@ def repair_fund_volume(config, *, apply=False, refresh_sources=False, max_symbol
             try:
                 url = fund_dayk_url(symbol)
                 if refresh_sources:
-                    response = _get_official_response(
+                    _sent, content = _get_official_response(
                         config, client, url, params=PARAMS, referer="https://etf.sse.com.cn/"
                     )
-                    parse_sse_fund_dayk(response.content, symbol)
+                    parse_sse_fund_dayk(content, symbol)
                     receipt = archive.archive(
                         DATASET,
-                        response.content,
+                        content,
                         source="exchange",
                         run_id=run_id,
                         url=url,
@@ -216,7 +215,7 @@ def repair_fund_volume(config, *, apply=False, refresh_sources=False, max_symbol
                             and refresh_sources
                             and config.sources.get("eastmoney", True)
                         ):
-                            from cnequity.adapters.eastmoney.em_auth import EastMoneyClient
+                            from cnequity.sources.eastmoney_client import EastMoneyClient
 
                             with EastMoneyClient(config=config) as peer_client:
                                 response = peer_client.get(PEER_URL, params=params)

@@ -76,6 +76,25 @@ def raw_external(config_path: str, dataset: str, source: str, root: Path, format
     )
 
 
+@storage.command("raw-pack")
+@config_option
+@click.option(
+    "--apply",
+    is_flag=True,
+    help=N_("Pack the days and delete their loose files once checked; without it, only report."),
+)
+def raw_pack(config_path: str, apply: bool):
+    """Pack raw-archive days older than [raw_archive].pack_after_days into two Parquet files each."""
+    from cnequity.storage.raw_pack import pack_raw_archive
+
+    cfg = _cfg(config_path)
+    attach_log_file(cfg, "storage-raw-pack")
+    result = pack_raw_archive(cfg, apply=apply)
+    _emit(result)
+    if result["failed"]:
+        raise SystemExit(1)
+
+
 @storage.command("inspect")
 @config_option
 @click.option("--keep", type=click.IntRange(min=0), default=None, help=_KEEP_HELP)
@@ -338,8 +357,8 @@ def release(config_path: str, object_ids: tuple[str, ...], note: str):
 @click.option("--keep", type=click.IntRange(min=0), default=None, help=_KEEP_HELP)
 @click.option("--phase", type=click.Choice(["mark", "purge"]), default=None, hidden=True)
 def plan(config_path: str, keep: int | None, phase: str | None):
-    """Preview which generations retention would delete now; deletes nothing."""
-    from cnequity.storage.revisions import preview_revision_retention
+    """Preview which historical revisions retention would expire now; deletes nothing."""
+    from cnequity.storage.catalog_bridge import catalog_retention
 
     if phase is not None:
         click.echo(
@@ -347,15 +366,11 @@ def plan(config_path: str, keep: int | None, phase: str | None):
             err=True,
         )
     keep = _keep(config_path, keep)
-    preview = preview_revision_retention(_cfg(config_path).meta_root, keep=keep)
+    preview = catalog_retention(_cfg(config_path), apply=False, keep=keep) if keep else None
     _emit(
         {
             "keep": keep,
-            "candidate_ids": [
-                f"revision/{item.dataset}/{rid}"
-                for item in preview
-                for rid in item.candidate_revision_ids
-            ],
-            "logical_bytes_selected": sum(item.logical_bytes_selected for item in preview),
+            "snapshots_expired": preview["snapshots_expired"] if preview else 0,
+            "snapshots_kept": preview["snapshots_kept"] if preview else 0,
         }
     )

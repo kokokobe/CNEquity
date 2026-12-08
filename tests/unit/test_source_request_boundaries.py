@@ -48,15 +48,18 @@ def _run_four(function):
 
 
 def test_nbs_curl_calls_hold_the_nbs_lease(monkeypatch, tmp_path):
-    from cnequity.adapters.nbs import pmi_release
+    from cnequity.datasets.macro_indicators import nbs_pmi as pmi_release
 
     tracker = _Tracker()
     index = '<a href="./202607/t20260731_1964253.html">2026年7月中国采购经理指数运行情况</a>'
     release = "<p>制造业采购经理指数（PMI）为49.2%</p>"
 
     class Response:
+        status_code = 200
+
         def __init__(self, url):
             self.text = index if url == pmi_release.RELEASE_INDEX else release
+            self.content = self.text.encode()
             self.encoding = None
 
         def raise_for_status(self):
@@ -75,32 +78,25 @@ def test_nbs_curl_calls_hold_the_nbs_lease(monkeypatch, tmp_path):
     assert tracker.peak <= 1
 
 
-def test_pboc_text_calls_hold_the_pboc_lease(monkeypatch, tmp_path):
-    from cnequity.adapters.pboc import _tables
+def test_pboc_requests_hold_the_pboc_lease(monkeypatch, tmp_path):
+    from curl_cffi import requests as cr
+
+    from cnequity.sources import pboc
+    from equitylake_core.source import Fetcher, Request
 
     tracker = _Tracker()
-
-    class Response:
-        text = "pbc"
-        encoding = None
-
-        def raise_for_status(self):
-            return None
-
-    class Client:
-        def get(self, _url, **_kwargs):
-            return tracker.call(Response())
-
-    monkeypatch.setattr(_tables, "client", lambda: Client())
+    reply = SimpleNamespace(status_code=200, content=b"pbc")
+    monkeypatch.setattr(cr, "get", lambda _url, **_kwargs: tracker.call(reply))
     cfg = _config(tmp_path, "pboc", limit=1)
-    out = _run_four(lambda _index: _tables.get_text("https://pbc.test", config=cfg))
+    fetcher = Fetcher({pboc.SOURCE: pboc.policy(cfg)})
+    out = _run_four(lambda i: fetcher.fetch(Request(pboc.SOURCE, f"k{i}", "https://pbc.test")))
 
-    assert out == ["pbc"] * 4
+    assert out == [b"pbc"] * 4
     assert tracker.peak <= 1
 
 
 def test_sina_bar_calls_hold_the_sina_bars_lease(tmp_path):
-    from cnequity.adapters.sina import bars
+    from cnequity.datasets.daily_bars import sina as bars
 
     tracker = _Tracker()
 
@@ -132,7 +128,7 @@ def test_sina_bar_calls_hold_the_sina_bars_lease(tmp_path):
 
 
 def test_baostock_injected_deadline_calls_hold_the_baostock_lease(tmp_path):
-    from cnequity.adapters.baostock._session import fetch_per_symbol
+    from cnequity.sources.baostock.session import fetch_per_symbol
 
     tracker = _Tracker()
 

@@ -133,7 +133,6 @@ class Chain:
         monkeypatch.setattr(bars.gapfill, "_gapfill_complete_symbols_via_exchange", exchange)
         monkeypatch.setattr(bars.gapfill, "_gapfill_fund_keys_via_exchange_dayk", dayk)
         monkeypatch.setattr(bars.sina_bars, "fetch_bars_via_sina", sina)
-        monkeypatch.setattr("cnequity.adapters.eastmoney.bars.fetch_daily_bars", eastmoney)
         monkeypatch.setattr(bars.gapfill, "_gapfill_missing_keys_via_ths", ths)
         monkeypatch.setattr(bars.gapfill, "_gapfill_missing_keys_via_baostock", baostock)
         monkeypatch.setattr(bars.gapfill, "_learn_suspensions_from_baostock", suspensions)
@@ -173,13 +172,13 @@ SCENARIOS = {
             "exchange": [(A, D1), (A, D2)],
             "exchange_dayk": [(B, D1)],
             "sina": [(B, D2)],
-            "eastmoney": [(C, D1)],
-            "ths": [],
+            "ths": [(C, D1)],
             "baostock": [(C, D2)],
         },
         complete=[A],
     ),
-    # Partial mode skips Sina; EastMoney is switched off; THS and baostock finish.
+    # Partial mode skips Sina; THS and baostock finish. EastMoney (push2) is not
+    # in the chain, switched on or off.
     "partial_mode_eastmoney_off": dict(
         plan={"ths": [(A, D1), (A, D2), (B, D1)], "baostock": [(B, D2), (C, D1), (C, D2)]},
         require_complete=False,

@@ -185,14 +185,10 @@ def _owed_datasets(cfg) -> list[str]:
 
 
 def _notify(title: str, message: str) -> None:
-    """A desktop notification on macOS; nothing elsewhere."""
-    if sys.platform != "darwin":
-        return
-    script = f"display notification {json.dumps(message)} with title {json.dumps(title)}"
-    try:
-        subprocess.run(["osascript", "-e", script], capture_output=True, timeout=10, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    """A desktop notification where the machine can show one; nothing elsewhere."""
+    from cnequity.notify import desktop_notify
+
+    desktop_notify(title, message)
 
 
 def _run_due_full_audit(cfg, config_path: str, today) -> int | None:
@@ -238,7 +234,9 @@ def _run_due_full_audit(cfg, config_path: str, today) -> int | None:
     ),
 )
 @click.option(
-    "--notify", is_flag=True, help=N_("On problems, also show a desktop notification (macOS).")
+    "--notify",
+    is_flag=True,
+    help=N_("On problems, also show a desktop notification (macOS, Linux desktops, Windows)."),
 )
 @click.option("--full-audit-only", is_flag=True, help=N_("Run only the due weekly full audit."))
 def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only: bool):
@@ -248,7 +246,8 @@ def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only
     Checks daily group results, retries outstanding keys, runs the audit and freshness
     gate, probes sources, and checks run evidence. If a catalog exists, maintenance
     applies retention and can delete expired snapshots and files. It also writes
-    and rotates metadata backups, previews routine cleanup, and fails when free
+    and rotates metadata backups, packs raw-archive days older than
+    [raw_archive].pack_after_days, previews routine cleanup, and fails when free
     disk space is below [storage.free_space].warn_gb.
     The timer schedules the weekly whole-lake audit separately. Use --full-audit-only
     to run just the audit when it is due.
@@ -344,6 +343,11 @@ def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only
     except (OSError, ValueError) as exc:
         click.echo(_("Metadata backup failed: {exc}").format(exc=exc), err=True)
         problems.append(_("Metadata backup"))
+
+    if cfg.raw_archive_pack_after_days and _maintenance_check(
+        N_("Raw archive packing"), _cne("storage", "raw-pack", "--apply", "--config", path)
+    ):
+        notes.append(_("Raw archive packing"))
 
     if _maintenance_check(
         N_("Expiry preview"), _cne("run", "clean", "--dry-run", "--config", path)

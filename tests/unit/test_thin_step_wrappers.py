@@ -11,7 +11,11 @@ from tests.coverage_fakes import covered
 import cnequity.steps  # noqa: F401
 from cnequity.config import Config
 from cnequity.run_scope import set_backfill
-from cnequity.steps import commodity, macro_risk, newsboard, research, rotation
+from cnequity.steps import economic_calendar as calendar_step
+from cnequity.steps import hot_rank as rotation
+from cnequity.steps import macro_risk, research, sector_fund_flow
+from cnequity.steps import market_holidays as holidays_step
+from cnequity.steps import news_headlines as newsboard
 from cnequity.steps.common import SnapshotBackfillError
 
 
@@ -120,7 +124,7 @@ def test_snapshot_steps_reject_backfill(cfg, monkeypatch):
     with pytest.raises(SnapshotBackfillError, match="analyst_consensus"):
         research.step_analyst_consensus(cfg, date(2024, 6, 28), "r-consensus", {})
     with pytest.raises(SnapshotBackfillError, match="market_holidays"):
-        newsboard.step_market_holidays(cfg, date(2024, 6, 28), "r-holidays", {})
+        holidays_step.step_market_holidays(cfg, date(2024, 6, 28), "r-holidays", {})
     assert calls == {"consensus": 0}
 
 
@@ -216,7 +220,7 @@ def test_newsboard_and_commodity(cfg, monkeypatch):
         newsboard.step_flash_news_wire(cfg, date(2024, 6, 28), "r", {})
     cfg.sources["jin10"] = False
     with pytest.raises(RuntimeError, match="disabled"):
-        newsboard.step_economic_calendar(cfg, date(2024, 6, 28), "r", {})
+        calendar_step.step_economic_calendar(cfg, date(2024, 6, 28), "r", {})
 
 
 def test_flash_news_wire_uses_the_shared_news_fetch(cfg, monkeypatch):
@@ -239,103 +243,11 @@ def test_flash_news_wire_uses_the_shared_news_fetch(cfg, monkeypatch):
 
 def test_rotation_snapshot_steps_reject_empty_feeds(cfg, monkeypatch):
     monkeypatch.setattr(rotation, "fetch_hot_rank", lambda *a, **k: pl.DataFrame())
-    monkeypatch.setattr(rotation, "fetch_sector_fund_flow", lambda *a, **k: pl.DataFrame())
 
     with pytest.raises(RuntimeError, match="hot_rank: no rows returned"):
         rotation.step_hot_rank(cfg, date(2024, 6, 28), "r-hot-empty", {})
-    with pytest.raises(RuntimeError, match="sector_fund_flow: no rows returned"):
-        rotation.step_sector_fund_flow(cfg, date(2024, 6, 28), "r-flow-empty", {})
 
 
-def test_sector_fund_flow_rejects_missing_board_category(cfg, monkeypatch):
-    monkeypatch.setattr(
-        rotation,
-        "fetch_sector_fund_flow",
-        lambda *a, **k: pl.DataFrame(
-            {
-                "sector_code": ["BK0001"],
-                "board_type": ["concept"],
-                "trade_date": [date(2024, 6, 28)],
-            }
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match=r"missing board type\(s\): industry"):
-        rotation.step_sector_fund_flow(cfg, date(2024, 6, 28), "r-flow-partial", {})
-
-
-def test_sector_fund_flow_rejects_thin_board_category(cfg, monkeypatch):
-    monkeypatch.setattr(
-        rotation,
-        "fetch_sector_fund_flow",
-        lambda *a, **k: pl.DataFrame(
-            {
-                "sector_code": [f"HY{i:04d}" for i in range(49)]
-                + [f"BK{i:04d}" for i in range(100)],
-                "board_type": ["industry"] * 49 + ["concept"] * 100,
-                "trade_date": [date(2024, 6, 28)] * 149,
-            }
-        ),
-    )
-
-    with pytest.raises(RuntimeError, match=r"industry=49 \(minimum 50\)"):
-        rotation.step_sector_fund_flow(cfg, date(2024, 6, 28), "r-flow-thin", {})
-    cfg.sources["eastmoney"] = True
-    cfg.sources["sina"] = False
-    # eastmoney still on → commodity ok path
-    covered(monkeypatch, "commodity_bars", date(2024, 6, 27))
-    monkeypatch.setattr(
-        commodity,
-        "fetch_commodity_bars",
-        lambda d, config=None, strict=False: pl.DataFrame(
-            {
-                "symbol": ["AU0.SHF"],
-                "name": ["黄金主连"],
-                "exchange": ["SHF"],
-                "trade_date": [d],
-                "open": [1.0],
-                "high": [1.0],
-                "low": [1.0],
-                "close": [1.0],
-                "volume": [1],
-                "amount": [1.0],
-                "open_interest": [1.0],
-            }
-        ),
-    )
-    assert commodity.step_commodity_bars(cfg, date(2024, 6, 28), "r", {})["rows_written"] == 1
-
-    monkeypatch.setattr(commodity, "fetch_commodity_bars", lambda *a, **k: pl.DataFrame())
-    with pytest.raises(RuntimeError, match="commodity_bars: no rows returned"):
-        commodity.step_commodity_bars(cfg, date(2024, 6, 28), "r-empty", {})
-
-    cfg.sources["eastmoney"] = False
-    with pytest.raises(RuntimeError, match="both eastmoney and sina"):
-        commodity.step_commodity_bars(cfg, date(2024, 6, 28), "r", {})
-
-    cfg.sources["eastmoney"] = True
-    monkeypatch.setattr(
-        newsboard,
-        "fetch_economic_calendar",
-        lambda d, config=None: pl.DataFrame(
-            {
-                "event_id": ["e1"],
-                "event_date": [d],
-                "event_time": ["10:00"],
-                "country": ["CN"],
-                "indicator": ["CPI"],
-                "importance": [1],
-                "forecast": [1.0],
-                "previous": [1.0],
-                "actual": [1.0],
-                "unit": ["%"],
-            }
-        ),
-    )
-    assert newsboard.step_economic_calendar(cfg, date(2024, 6, 28), "r", {})["rows_written"] == 1
-
-    with pytest.raises(RuntimeError, match="no rows"):
-        monkeypatch.setattr(
-            newsboard, "fetch_economic_calendar", lambda d, config=None: pl.DataFrame()
-        )
-        newsboard.step_economic_calendar(cfg, date(2024, 6, 28), "r", {})
+def test_sector_fund_flow_has_no_daily_source(cfg):
+    with pytest.raises(RuntimeError, match="no daily source since push2 was removed"):
+        sector_fund_flow.step_sector_fund_flow(cfg, date(2024, 6, 28), "r-flow", {})

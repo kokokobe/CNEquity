@@ -53,7 +53,7 @@ def test_zero_interval_still_honors_explicit_cooldown(tmp_path, monkeypatch):
 
 
 def test_pacing_happens_after_capacity_is_acquired(tmp_path, monkeypatch):
-    from cnequity.adapters.throttle import SourceRateLimiters
+    from cnequity.sources.throttle import SourceRateLimiters
 
     cfg = Config(data_root=tmp_path)
     limiters = SourceRateLimiters(cfg)
@@ -109,14 +109,14 @@ def test_extra_request_events_are_scoped_and_reported(tmp_path):
     from cnequity.diagnostics.source_limits import build_source_limits
 
     cfg = Config(data_root=tmp_path / "lake")
-    record_request_event(cfg, "eastmoney_push2", "fallback")
-    record_request_event(cfg, "eastmoney_push2", "retry")
-    assert build_source_limits(cfg)["sources"]["eastmoney_push2"]["request_events_today"] == {
+    record_request_event(cfg, "eastmoney_dc", "fallback")
+    record_request_event(cfg, "eastmoney_dc", "retry")
+    assert build_source_limits(cfg)["sources"]["eastmoney_dc"]["request_events_today"] == {
         "retry": 1,
         "fallback": 1,
     }
     with pytest.raises(ValueError, match="unknown request event"):
-        record_request_event(cfg, "eastmoney_push2", "ordinary")
+        record_request_event(cfg, "eastmoney_dc", "ordinary")
 
 
 def test_optional_response_meter_failure_does_not_hide_refusal(tmp_path, monkeypatch):
@@ -167,14 +167,16 @@ def test_auth_refusal_does_not_block_other_credentials(tmp_path, status, headers
 
 
 def test_public_ths_401_cools_other_public_ths_lanes(tmp_path, monkeypatch):
-    from cnequity.adapters.ths import boards, corporate_actions, fund_flow
+    from cnequity.datasets.corporate_actions import ths as corporate_actions
+    from cnequity.datasets.sector_bars import ths as boards
+    from cnequity.sources import ths, ths_funds
 
     cfg = Config(data_root=tmp_path, source_intervals={"ths": 0, "ths_pages": 0})
     calls = []
     monkeypatch.setattr(
-        boards.httpx,
+        httpx.Client,
         "get",
-        lambda *args, **kwargs: calls.append(1) or httpx.Response(401),
+        lambda self, url, **kwargs: calls.append(url) or httpx.Response(401),
     )
     with pytest.raises(boards.ThsError, match="401"):
         boards._get("https://q.10jqka.com.cn/thshy/", config=cfg)
@@ -183,10 +185,9 @@ def test_public_ths_401_cools_other_public_ths_lanes(tmp_path, monkeypatch):
         boards._get("https://d.10jqka.com.cn/v6/line/bk_881121/01/last.js", config=cfg)
     with pytest.raises(SourceCoolingDown):
         corporate_actions._fetch_page("920001", config=cfg)
-    monkeypatch.setattr(fund_flow, "hexin_v", lambda _cfg: "token")
-    with httpx.Client(transport=httpx.MockTransport(lambda _req: pytest.fail("network"))) as client:
-        with pytest.raises(SourceCoolingDown):
-            fund_flow._get_page(client, "stock", 1, cfg)
+    monkeypatch.setattr("cnequity.sources.ths_hexin.hexin_v", lambda _cfg: "token")
+    with pytest.raises(SourceCoolingDown):
+        ths_funds._get_page(ths.fetcher(cfg), "stock", 1, cfg)
     assert len(calls) == 1
 
 
@@ -376,12 +377,12 @@ def test_generic_backfill_plan_is_offline_and_does_not_create_lake(tmp_path, mon
 def test_source_limits_reports_shared_budget_without_creating_a_lake(tmp_path, monkeypatch):
     shared = tmp_path / "egress"
     monkeypatch.setenv("CNE_RATE_LIMIT_ROOT", str(shared))
-    cfg = Config(data_root=tmp_path / "lake", eastmoney_push2_daily_budget=4)
+    cfg = Config(data_root=tmp_path / "lake", eastmoney_datacenter_daily_budget=4)
     monkeypatch.setattr("cnequity.cli.quality_cmds._cfg", lambda _: cfg)
     report = CliRunner().invoke(cli, ["sources", "limits"])
     assert report.exit_code == 0, report.output
     payload = json.loads(report.output)
-    assert payload["eastmoney"]["push2"]["budget_remaining"] == 4
+    assert payload["eastmoney"]["datacenter"]["budget_remaining"] == 4
     assert payload["sources"]["tdx_protocol"]["enabled"] is True
     assert payload["latest_run_metrics"] is None
     assert not cfg.data_root.exists()
@@ -524,7 +525,7 @@ def test_explicit_source_switch_is_enforced_at_request_boundary(tmp_path, disabl
 
 
 def test_actual_cninfo_http_refusal_is_not_retried(tmp_path):
-    from cnequity.adapters.cninfo.announcements import post_with_retry
+    from cnequity.datasets.announcement_index.cninfo_query import post_with_retry
 
     calls = []
 
@@ -544,7 +545,7 @@ def test_actual_cninfo_http_refusal_is_not_retried(tmp_path):
 def test_interrupted_dump_keeps_existing_file_and_cleans_temporary(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from cnequity.adapters.ths_official.corporate_actions import download_adjustment_factor_dump
+    from cnequity.datasets.corporate_actions.ths_official import download_adjustment_factor_dump
 
     target = tmp_path / "dump.parquet"
     target.write_bytes(b"previous complete dump")

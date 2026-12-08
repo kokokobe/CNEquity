@@ -5,7 +5,6 @@ from datetime import date
 import polars as pl
 import pytest
 
-import cnequity.adapters.eastmoney.instruments as em_instruments
 import cnequity.steps.reference as reference
 from cnequity.config import Config
 from cnequity.storage.state import StateStore
@@ -45,10 +44,9 @@ def lake(tmp_path, monkeypatch):
         asked.append(1)
         return _rows({"600519.SH": date(2001, 8, 27)})
 
-    import cnequity.adapters.baostock.instruments as bs_instruments
+    import cnequity.datasets.instruments.baostock as bs_instruments
 
     monkeypatch.setattr(bs_instruments, "fetch_instrument_basics", _basics)
-    monkeypatch.setattr(em_instruments, "fetch_list_date_map", lambda **_: {})
     written: dict = {}
 
     def _capture(config, run_id, dataset, df):
@@ -92,7 +90,7 @@ def test_the_undated_answer_expires(lake):
 
 def test_a_failed_vendor_round_is_not_remembered(lake, monkeypatch):
     cfg, _snapshot, _asked, _written = lake
-    import cnequity.adapters.baostock.instruments as bs_instruments
+    import cnequity.datasets.instruments.baostock as bs_instruments
 
     def _down(**_kwargs):
         raise RuntimeError("baostock down")
@@ -107,3 +105,29 @@ def test_nothing_undated_means_no_vendor_round(lake, monkeypatch):
     del snapshot["159999.SZ"]
     _run(cfg)
     assert asked == []
+
+
+def test_exchange_fund_lists_date_funds_in_any_scope(lake, monkeypatch):
+    """The exchanges' own fund lists date funds even when funds are not ingested."""
+    from dataclasses import replace
+
+    cfg, snapshot, _asked, written = lake
+    cfg = replace(cfg, sources={**cfg.sources, "exchange": True, "eastmoney": True})
+    assert cfg.ingest_listed_funds is False
+    frame = _rows(snapshot).with_columns(
+        pl.when(pl.col("symbol") == "159999.SZ")
+        .then(pl.lit("etf"))
+        .otherwise(pl.col("asset_type"))
+        .alias("asset_type")
+    )
+    monkeypatch.setattr(reference, "fetch_instruments", lambda **_: frame)
+    monkeypatch.setattr(reference, "_merge_bse_instruments", lambda _c, df, _d: df)
+    monkeypatch.setattr(reference, "_merge_untdxable_instruments", lambda _c, df: df)
+    monkeypatch.setattr(reference, "_require_beijing_instrument_scope", lambda *_a: None)
+    monkeypatch.setattr(
+        "cnequity.datasets.instruments.exchange_funds.fetch_exchange_fund_listings",
+        lambda *_a, **_k: ({"159999.SZ": date(2020, 3, 2)}, []),
+    )
+    _run(cfg)
+    dated = dict(written["df"].select("symbol", "list_date").iter_rows())
+    assert dated["159999.SZ"] == date(2020, 3, 2)

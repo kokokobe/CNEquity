@@ -4,34 +4,29 @@ earnings_disclosure_schedule."""
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import logging
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 
 import polars as pl
 
-from cnequity.adapters.baostock.corporate_actions import fetch_corporate_actions_baostock
-from cnequity.adapters.cninfo.announcements import (
-    CNINFO_SOURCE_REVISION,
-    fetch_announcement_index,
-    fetch_announcement_index_range,
-)
-from cnequity.adapters.eastmoney.corporate_actions import fetch_corporate_actions_eastmoney
-from cnequity.adapters.eastmoney.earnings_disclosure import (
-    _backfill_report_dates,
-    fetch_earnings_disclosure_schedule,
-)
-from cnequity.adapters.qmt_bridge import fetch_corporate_actions_qmt
-from cnequity.adapters.tdx_protocol.client import (
+from cnequity.sources.qmt_bridge import fetch_corporate_actions_qmt
+from cnequity.config import Config
+from cnequity.datasets.announcement_index.source import archive_for as announcement_archive
+from cnequity.datasets.announcement_index.source import fetch_days as fetch_announcement_days
+from cnequity.datasets.corporate_actions.baostock import fetch_corporate_actions_baostock
+from cnequity.datasets.corporate_actions.eastmoney import fetch_corporate_actions_eastmoney
+from cnequity.datasets.corporate_actions.source import (
     CORPORATE_ACTIONS_BACKFILL_START,
     fetch_corporate_actions,
 )
-from cnequity.adapters.ths.corporate_actions import fetch_corporate_actions_ths
-from cnequity.config import Config
+from cnequity.datasets.corporate_actions.ths import fetch_corporate_actions_ths
+from cnequity.datasets.earnings_disclosure_schedule.source import (
+    _backfill_report_dates,
+    fetch_earnings_disclosure_schedule,
+)
 from cnequity.domain.datasets import get_dataset
 from cnequity.domain.schemas import with_provenance
 from cnequity.domain.symbols import filter_ingest_universe
@@ -63,7 +58,6 @@ _CANONICAL_BACKFILL = "tdx_protocol"
 _CANONICAL_DAILY = "eastmoney"
 _CORPORATE_ACTIONS_CHUNK_TASK = "corporate_actions_chunk"
 _MIN_EARNINGS_SCHEDULE_SYMBOLS_PER_PERIOD = 100
-_CNINFO_CHECKPOINT_TTL_DAYS = 7
 
 
 def _corporate_actions_chunk_id(symbols: list[str]) -> str:
@@ -81,46 +75,6 @@ def _corporate_actions_chunk_id(symbols: list[str]) -> str:
 
 
 logger = logging.getLogger(__name__)
-
-
-def _cninfo_checkpoint(config: Config, dataset: str, start: date, end: date):
-    """Stable, range-scoped checkpoint path for a resumable CNINFO fetch."""
-    return (
-        config.meta_root / "checkpoints" / dataset / f"{start.isoformat()}_{end.isoformat()}.json"
-    )
-
-
-def prune_expired_cninfo_checkpoints(config: Config) -> int:
-    """Delete CNINFO checkpoints no run can use any more; return how many.
-
-    A completed slice is reused only within the checkpoint TTL (and only on an
-    explicit resume), and a running slice is resumed only within it, so a file
-    last written before the TTL is dead weight: these ledgers hold every
-    normalized page and had reached 7.2 GB. Nothing is pruned when the TTL is
-    disabled, since then any checkpoint may still be resumed. Temp files an
-    interrupted write left behind go with them.
-    """
-    ttl = getattr(config, "cninfo_checkpoint_ttl_days", _CNINFO_CHECKPOINT_TTL_DAYS)
-    root = getattr(config, "meta_root", None)
-    if ttl is None or root is None:
-        return 0
-    base = root / "checkpoints"
-    if not base.is_dir():
-        return 0
-    # One day of margin past the TTL: an update stamped inside the payload can
-    # trail the file's mtime by the length of one write.
-    cutoff = time.time() - (int(ttl) + 1) * 86400
-    removed = 0
-    for path in base.glob("*/*"):
-        try:
-            if path.is_file() and path.stat().st_mtime < cutoff:
-                path.unlink()
-                removed += 1
-        except FileNotFoundError:
-            continue
-    if removed:
-        logger.info("cninfo: removed %d checkpoint file(s) past their %d-day TTL", removed, ttl)
-    return removed
 
 
 def _record_cninfo_metrics(
@@ -141,66 +95,24 @@ def _record_cninfo_metrics(
         logger.warning("%s: unable to persist CNINFO metrics: %s", dataset, exc)
 
 
-def _cninfo_checkpoint_options(
-    config: Config, dataset: str, start: date, end: date | None = None
-) -> dict:
-    """Resolve the production checkpoint policy for one CNINFO feed.
+def _announcement_day(config: Config, day: date, archive, metrics: dict) -> pl.DataFrame:
+    """One day of ``announcement_index``; the fetcher's counts add up in *metrics*.
 
-    Running checkpoints are useful only when they are tied to the provider
-    contract and bounded in age.  Keep the defaults here (rather than relying
-    on adapter call defaults) so production step calls cannot accidentally
-    omit the source revision/TTL when a new adapter is introduced.
+    A day that could not be read completely raises, as a source failure the
+    step reports and the next plan asks again.
     """
-    ttl = getattr(config, "cninfo_checkpoint_ttl_days", _CNINFO_CHECKPOINT_TTL_DAYS)
-    if ttl is not None:
-        ttl = int(ttl)
-        if ttl < 0:
-            raise ValueError("cninfo_checkpoint_ttl_days must be >= 0")
-    configured_revision = getattr(config, "cninfo_source_revision", None)
-    options = {
-        "checkpoint_ttl_days": ttl,
-        "source_revision": str(configured_revision or CNINFO_SOURCE_REVISION),
-        # A normal run refreshes completed slices so same-date corrections are
-        # observed; an explicit config override can opt into a resume cache.
-        "refresh": bool(getattr(config, "cninfo_checkpoint_refresh", True)),
-    }
-    if getattr(config, "meta_root", None) is not None:
-        options["checkpoint_path"] = _cninfo_checkpoint(config, dataset, start, end or start)
-    return options
-
-
-def _fetch_cninfo_single(
-    fetcher,
-    day: date,
-    config: Config,
-    metrics: dict,
-    *,
-    dataset: str = "announcement_index",
-) -> pl.DataFrame:
-    """Call a CNINFO adapter with metrics while keeping lightweight test doubles compatible."""
-    try:
-        parameters = inspect.signature(fetcher).parameters
-    except (TypeError, ValueError):
-        parameters = {}
-    accepts_var_kwargs = any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-    )
-    options = {
-        **_cninfo_checkpoint_options(config, dataset, day),
-        "config": config,
-        "metrics": metrics,
-    }
-    label = "announcement" if dataset == "announcement_index" else "regulatory"
-    options.update(
-        {
-            "run_id": metrics.get("run_id"),
-            "request_scope": f"range:{label}:{day.isoformat()}:{day.isoformat()}",
-        }
-    )
-    kwargs = {
-        key: value for key, value in options.items() if accepts_var_kwargs or key in parameters
-    }
-    return fetcher(day, **kwargs)
+    rows, failed, fetcher = fetch_announcement_days([day], config=config, archive=archive)
+    for name, counts in (
+        ("requests", fetcher.requests),
+        ("bytes", fetcher.bytes),
+        ("reused", fetcher.reused),
+    ):
+        metrics[name] = int(metrics.get(name, 0)) + sum(counts.values())
+    metrics["days"] = int(metrics.get("days", 0)) + 1
+    if failed:
+        metrics.setdefault("failed_days", []).append(day.isoformat())
+        raise SourceUnavailableError(f"announcement_index: {failed[0]}")
+    return rows
 
 
 def _cninfo_range_backfill(
@@ -208,7 +120,6 @@ def _cninfo_range_backfill(
     trade_date: date,
     run_id: str,
     dataset: str,
-    fetch_range,
     *,
     date_col: str,
     floor: date,
@@ -216,13 +127,9 @@ def _cninfo_range_backfill(
 ) -> dict:
     """Walk a CNINFO window one calendar day at a time, publishing each day.
 
-    CNINFO's pagination is not a durable cursor: broad ``seDate`` requests
-    have returned the same page again at a deep offset (and occasionally
-    failed at a much shallower one).  The registry therefore bounds each run
-    to a small calendar chunk, and inside it every day is its own request:
-    its own source capture, receipt and checkpoint identity, the same shape
-    the daily step uses.  The adapter's recursive split remains the last line
-    of defence for an unusually busy day.
+    The registry bounds each run to a small calendar chunk, and inside it
+    every day is its own request with its own source capture and receipt, the
+    shape the daily step uses.
 
     A day is staged as soon as its walk completes, so an interrupted backfill
     loses at most the day in flight: the next run recovers the staged days
@@ -266,53 +173,21 @@ def _cninfo_range_backfill(
     overall_status = "success"
     all_findings: list[dict] = []
     all_metrics: list[dict] = []
-    label = "announcement" if dataset == "announcement_index" else "regulatory"
 
     def day_scope(day: date) -> str:
-        return f"range:{label}:{day.isoformat()}:{day.isoformat()}"
+        return f"backfill:{day.isoformat()}"
 
     def run_slice(start: date, end: date) -> dict:
         """Fetch and stage one bounded window, one calendar day per request."""
 
         def fetch_one(day: date) -> pl.DataFrame:
-            metrics: dict = {
-                "run_id": run_id,
-                "slice_start": day.isoformat(),
-                "slice_end": day.isoformat(),
-            }
-            # Register before fetching so a failing later day participates in
-            # the run-level retry total as well as successful earlier days.
+            metrics: dict = {"run_id": run_id, "day": day.isoformat()}
             all_metrics.append(metrics)
-            # Keep the source observation tied to this run even when a
-            # lightweight range adapter accepts an explicit run_id instead of
-            # reading it from the metrics object. Signature filtering
-            # preserves narrow offline doubles for archive-disabled tests.
-            options = {
-                "config": config,
-                "metrics": metrics,
-                "run_id": run_id,
-                "request_scope": day_scope(day),
-            }
-            options.update(_cninfo_checkpoint_options(config, dataset, day, day))
+            archive = announcement_archive(config, run_id, day_scope(day))
             try:
-                parameters = inspect.signature(fetch_range).parameters
-            except (TypeError, ValueError):
-                parameters = {}
-            accepts_var_kwargs = any(
-                parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-            )
-            if not accepts_var_kwargs:
-                options = {key: value for key, value in options.items() if key in parameters}
-            try:
-                frame = fetch_range(day, day, **options)
-            except Exception:
-                # The adapter persists its page checkpoint before propagating
-                # a transport/contract failure. Preserve the matching metrics
-                # as well so the next run can identify the day that failed.
-                metrics["status"] = "failed"
+                frame = _announcement_day(config, day, archive, metrics)
+            finally:
                 _record_cninfo_metrics(config, run_id, dataset, metrics, batch_id=batch_id)
-                raise
-            _record_cninfo_metrics(config, run_id, dataset, metrics, batch_id=batch_id)
             if frame.is_empty() or date_col not in frame.columns:
                 return pl.DataFrame()
             return frame.filter(pl.col(date_col) == day)
@@ -327,10 +202,9 @@ def _cninfo_range_backfill(
                     f"{dataset}: a CNINFO publish must cover one day, got {len(days)}"
                 )
             day = days[0]
-            # CNINFO range adapters archive each POST response before returning
-            # their normalized frame. Verification happens immediately before
-            # the writer boundary; a missing/captureless receipt therefore
-            # leaves no staging artifact to be mistaken for success.
+            # Verification happens immediately before the writer boundary; a
+            # missing receipt leaves no staging artifact to be mistaken for
+            # success.
             evidence = (
                 verify_raw_archive(
                     config,
@@ -385,9 +259,7 @@ def _cninfo_range_backfill(
             "slices": all_metrics,
             "slice_count": len(all_metrics),
             "requests": sum(int(item.get("requests", 0) or 0) for item in all_metrics),
-            "retries": sum(int(item.get("retries", 0) or 0) for item in all_metrics),
-            "pages": sum(int(item.get("pages", 0) or 0) for item in all_metrics),
-            "split_reasons": sum(int(item.get("split_reasons", 0) or 0) for item in all_metrics),
+            "bytes": sum(int(item.get("bytes", 0) or 0) for item in all_metrics),
         }
 
     try:
@@ -639,7 +511,6 @@ def _heal_unrecorded_ex_events(config: Config, trade_date: date, run_id: str, ra
 
 
 #: Quotes per TDX request (the protocol's batch limit).
-_QUOTE_BATCH = 80
 
 
 def _previous_closes(config: Config, trade_date: date, symbols: list[str]) -> dict[str, float]:
@@ -704,7 +575,7 @@ def _drop_stored_splits(config: Config, tdx: pl.DataFrame) -> pl.DataFrame:
 
 
 def detect_ex_symbols(
-    config: Config, trade_date: date, symbols: list[str], *, client=None
+    config: Config, trade_date: date, symbols: list[str], *, session=None
 ) -> set[str]:
     """Symbols whose exchange previous close for *trade_date* is not their last close.
 
@@ -716,12 +587,12 @@ def detect_ex_symbols(
     dividend under half a tick; the EastMoney window and the weekly sweep
     catch those. Only meaningful while *trade_date* is the current session.
     """
-    from cnequity.adapters.tdx_protocol._wire.helper import get_security_coefficient
-    from cnequity.adapters.tdx_protocol.client import _quotes_client
     from cnequity.domain.symbols import parse_symbol
+    from cnequity.sources import tdx_quotes
+    from cnequity.sources.tdx_protocol._wire.helper import get_security_coefficient
 
     previous = _previous_closes(config, trade_date, symbols)
-    pairs = []
+    by_code: dict[tuple[int, str], str] = {}
     for symbol in symbols:
         if symbol not in previous:
             continue
@@ -730,30 +601,21 @@ def detect_ex_symbols(
         except ValueError:
             continue
         if info.exchange in ("SH", "SZ"):
-            pairs.append((1 if info.exchange == "SH" else 0, info.code, symbol))
-    owns = client is None
-    client = client or _quotes_client(config)
+            by_code[(1 if info.exchange == "SH" else 0, info.code)] = symbol
     found: set[str] = set()
-    try:
-        for start in range(0, len(pairs), _QUOTE_BATCH):
-            batch = pairs[start : start + _QUOTE_BATCH]
-            by_code = {(market, code): symbol for market, code, symbol in batch}
-            for quote in client.security_quotes([(m, c) for m, c, _ in batch]):
-                symbol = by_code.get((quote.get("market"), quote.get("code")))
-                raw = quote.get("last_close_raw")
-                if symbol is None or not raw:
-                    continue
-                try:
-                    tick = get_security_coefficient(quote["market"], quote["code"])
-                except NotImplementedError:
-                    # A code range the wire helper cannot price; the weekly
-                    # sweep still reaches it.
-                    continue
-                if abs(raw * tick - previous[symbol]) >= tick / 2:
-                    found.add(symbol)
-    finally:
-        if owns:
-            client.close()
+    for quote in tdx_quotes.ask(list(by_code), config=config, session=session):
+        symbol = by_code.get((quote.get("market"), quote.get("code")))
+        raw = quote.get("last_close_raw")
+        if symbol is None or not raw:
+            continue
+        try:
+            tick = get_security_coefficient(quote["market"], quote["code"])
+        except NotImplementedError:
+            # A code range the wire helper cannot price; the weekly sweep
+            # still reaches it.
+            continue
+        if abs(raw * tick - previous[symbol]) >= tick / 2:
+            found.add(symbol)
     return found
 
 
@@ -2062,48 +1924,37 @@ def step_earnings_disclosure_schedule(
 def step_announcement_index(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     if not config.sources.get("cninfo", True):
         raise SourceUnavailableError("announcement_index: cninfo source disabled in config")
-    prune_expired_cninfo_checkpoints(config)
     if backfill_of(config).active:
         return _cninfo_range_backfill(
             config,
             trade_date,
             run_id,
             "announcement_index",
-            fetch_announcement_index_range,
             date_col="announce_date",
             floor=date(2010, 1, 1),
             batch_id=context.get("_batch_id"),
         )
+    scope = f"daily:{trade_date.isoformat()}"
+    archive = announcement_archive(config, run_id, scope)
     metrics: dict = {"run_id": run_id}
     result = run_incremental_fetched(
         config,
         trade_date,
         run_id,
         "announcement_index",
-        lambda d: _fetch_cninfo_single(
-            fetch_announcement_index,
-            d,
-            config,
-            metrics,
-            dataset="announcement_index",
-        ),
+        lambda d: _announcement_day(config, d, archive, metrics),
         source="cninfo",
         date_col="announce_date",
-        raw_archive_evidence_factory=lambda: verify_raw_archive(
-            config,
-            "announcement_index",
-            run_id,
-            source="cninfo",
-            request_scope=f"range:announcement:{trade_date.isoformat()}:{trade_date.isoformat()}",
+        raw_archive_evidence_factory=(
+            None
+            if archive is None
+            else lambda: verify_raw_archive(
+                config, "announcement_index", run_id, source="cninfo", request_scope=scope
+            )
         ),
     )
-    if len(metrics) > 1:
-        _record_cninfo_metrics(
-            config,
-            run_id,
-            "announcement_index",
-            metrics,
-            batch_id=context.get("_batch_id"),
-        )
+    _record_cninfo_metrics(
+        config, run_id, "announcement_index", metrics, batch_id=context.get("_batch_id")
+    )
     result["metrics"] = metrics
     return result

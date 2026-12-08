@@ -207,7 +207,7 @@ class DatasetSpec:
         Set it to the last session with real values, not the first without.
         ``northbound_flows`` is 2024-08-16: the exchanges stopped publishing
         daily northbound net flow after that, and every row from 2024-08-19 on
-        carries a null amount (see adapters/eastmoney/capital.py).
+        carries a null amount (see datasets/northbound_flows/eastmoney.py).
     """
 
     name: str
@@ -1498,7 +1498,7 @@ _SPECS = [
         # this is not `intraday_frequency`.
         row_grain="tick",
     ),
-    # Domestic commodity futures main-continuous (东财主连) + narrow offshore
+    # Domestic commodity futures main-continuous (Sina 主连) + narrow offshore
     # gold (Sina COMEX ``GC0.CMX``); not A-share equity.
     DatasetSpec(
         "commodity_bars",
@@ -1517,7 +1517,9 @@ _SPECS = [
         partition_col="trade_date",
         partition_granularity="year",
         fetch_semantics="by_date",
-        backfill_source="eastmoney_kline+sina_global",
+        # v2 drops the EastMoney K-line backfill (push2his). Columns unchanged.
+        schema_version=2,
+        backfill_source="sina_kline+sina_global",
         required=False,
         max_staleness_days=2,
     ),
@@ -1742,7 +1744,11 @@ _SPECS = [
         "financial_statement_items",
         support="core",
         unit_contract={"item_value": "source_native"},
-        backfill_source_overrides=("tdx_fin",),
+        # v2: `consolidation`, `vintage_kind`, `evidence` (null on older rows);
+        # items are those of domain/financial_items.
+        schema_version=2,
+        # `--source eastmoney_f10` runs only the F10 periods (fill what the lake lacks).
+        backfill_source_overrides=("tdx_fin", "eastmoney_f10"),
         backfill_refetch="scope",
         backfill_symbols_in_window=True,
         primary_source="qmt_bridge",
@@ -1767,7 +1773,7 @@ _SPECS = [
         reconstructed_sources=(
             ("eastmoney", "daily:", "eastmoney_backfill"),
             # A package's older periods may hold restated values (see
-            # adapters/tdx_fin/packages.py); one capture yields both labels.
+            # datasets/financial_statement_items/tdx_fin.py); one capture yields both labels.
             ("tdx_fin", "tdx_fin:", "tdx_fin_backfill"),
         ),
         # Daily ingestion is keyed by NOTICE_DATE while storage is keyed by
@@ -1966,8 +1972,9 @@ _SPECS = [
         backfill_parallel_dates=True,
         # Margin trading opened on 2010-03-31; no source has a day before it.
         history_floor_date=date(2010, 3, 31),
-        # v2 records month partitions. Columns and the primary key are unchanged.
-        schema_version=2,
+        # v2 records month partitions. v3 sets the history floor above.
+        # Columns and the primary key are unchanged.
+        schema_version=3,
         session_rows=True,
         partial_rows=True,
         primary_source="exchange",
@@ -2182,7 +2189,7 @@ _SPECS = [
         partition_col="trade_date",
         partition_granularity="month",
         fetch_semantics="snapshot",
-        # 同花顺 per-year board-kline files (adapters/ths/boards.sweep_board_bars),
+        # 同花顺 per-year board-kline files (datasets/sector_bars/ths.sweep_board_bars),
         # not EastMoney: the source was migrated to a single 同花顺 base to end the
         # mixed-source basis breaks, and this label had not followed.
         backfill_source="ths",

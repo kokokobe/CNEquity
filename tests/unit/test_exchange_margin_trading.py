@@ -15,8 +15,8 @@ import polars as pl
 import pytest
 from tests.coverage_fakes import covered
 
-from cnequity.adapters.exchange import margin_trading as em
 from cnequity.config import Config
+from cnequity.datasets.margin_trading import exchange as em
 from cnequity.query.parquet_scan import root_parquet_files
 from cnequity.run_scope import set_backfill
 from cnequity.steps.capital import _fetch_margin_via_exchange, _margin_source
@@ -219,7 +219,7 @@ def _cfg(tmp_path, **kw) -> Config:
 
 def test_a_half_published_session_retains_rows_and_records_the_gap(tmp_path, monkeypatch):
     """Command scope retains SH facts; strict callers reject incomplete coverage."""
-    import cnequity.adapters.exchange.margin_trading as adapter
+    import cnequity.datasets.margin_trading.exchange as adapter
     from cnequity.orchestrator.outcomes import SourceUnavailableError
     from cnequity.orchestrator.source_gaps import source_gap_scope
 
@@ -241,7 +241,7 @@ def test_a_half_published_session_retains_rows_and_records_the_gap(tmp_path, mon
 
 
 def test_a_fully_published_session_is_returned(tmp_path, monkeypatch):
-    import cnequity.adapters.exchange.margin_trading as adapter
+    import cnequity.datasets.margin_trading.exchange as adapter
 
     rows = adapter._finish(
         [
@@ -298,11 +298,14 @@ def test_partial_exchange_publishes_and_the_retry_fetches_the_missing_exchange(
 
     monkeypatch.setattr(em, "fetch_exchange_margin_trading", fetch)
     if source == "eastmoney":
+        # The fake below returns rows without wire pages; archiving is covered
+        # in test_margin_trading_source.py.
+        cfg.raw_archive_enabled = False
         monkeypatch.setattr(
             "cnequity.steps.capital.fetch_margin_trading", lambda day, **kwargs: fetch(day).rows
         )
         monkeypatch.setattr(
-            "cnequity.adapters.eastmoney.em_auth.EastMoneyClient",
+            "cnequity.sources.eastmoney_client.EastMoneyClient",
             lambda **kwargs: type("Client", (), {"close": lambda self: None})(),
         )
     if job == "daily":
@@ -352,7 +355,7 @@ def test_the_vendor_path_stays_selectable(tmp_path):
 
 def test_the_backfill_stamps_the_selected_source(tmp_path, monkeypatch):
     """Provenance follows the fetcher; a lake must never mislabel who wrote it."""
-    import cnequity.adapters.exchange.margin_trading as adapter
+    import cnequity.datasets.margin_trading.exchange as adapter
     from cnequity.steps.capital import _backfill_margin_trading
 
     cfg = _cfg(tmp_path)
@@ -413,7 +416,7 @@ def test_the_grace_window_follows_the_publisher(tmp_path, monkeypatch):
 
 def test_complete_session_covers_every_exchange_the_adapter_asks(monkeypatch):
     """Completeness comes from the adapter's own exchange list, not a caller literal."""
-    import cnequity.adapters.exchange.margin_trading as adapter
+    import cnequity.datasets.margin_trading.exchange as adapter
 
     row = {"symbol": "600000.SH", "trade_date": TD, "margin_balance": 1.0}
     for exchange in adapter.EXCHANGES:

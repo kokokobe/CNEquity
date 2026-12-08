@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from cnequity.adapters.qmt_st import (
+from cnequity.sources.qmt_st import (
     QmtStSourceError,
     ST_QMT_SOURCE,
     fetch_st_rows,

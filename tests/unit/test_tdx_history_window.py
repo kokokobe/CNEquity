@@ -3,12 +3,12 @@
 from datetime import date, datetime, timedelta
 
 import pytest
+from tests.tdx_fakes import daily_walk as fetch_bars_paginated
+from tests.tdx_fakes import minute_walk as fetch_minute_bars_paginated
 
-from cnequity.adapters.tdx_protocol.bars import TdxBarsPaginationError, fetch_bars_paginated
-from cnequity.adapters.tdx_protocol.minute_bars import (
-    TdxMinuteBarsError,
-    fetch_minute_bars_paginated,
-)
+from equitylake_core.source import FetchError as TdxMinuteBarsError
+
+TdxBarsPaginationError = TdxMinuteBarsError
 
 
 class OffsetServer:
@@ -53,11 +53,8 @@ class OffsetServer:
                 page[-1]["vol"] += 1
         return page
 
-    def index(self, **kwargs):
-        return self.bars(**kwargs)
 
-
-@pytest.fixture(params=["daily", "index", "minute"])
+@pytest.fixture(params=["daily", "minute"])
 def history(request, monkeypatch):
     kind = request.param
     server = OffsetServer(kind)
@@ -65,14 +62,12 @@ def history(request, monkeypatch):
     # the real wire page size, with multiple pages per date window.
     page_size = 3 if kind != "minute" else 800
     if kind != "minute":
-        monkeypatch.setattr("cnequity.adapters.tdx_protocol.bars._PAGE_SIZE", page_size)
+        monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.PAGE_SIZE", page_size)
 
     def fetch(start, end, **kwargs):
         if kind == "minute":
             return fetch_minute_bars_paginated(server, "600519.SH", start, end, **kwargs)
-        return fetch_bars_paginated(
-            server, "600519.SH", start, end, is_index=kind == "index", **kwargs
-        )
+        return fetch_bars_paginated(server, "600519.SH", start, end, **kwargs)
 
     return server, fetch, page_size
 
@@ -91,7 +86,7 @@ def test_seek_returns_exact_window_and_reuses_probes(history):
     assert offsets.count(0) == 2  # one final timestamp-only consistency check
     assert len(offsets[1:-1]) == len(set(offsets[1:-1]))
     assert rows[0]["volume"] == (500 if server.kind == "daily" else 5)
-    assert all(("market" in args) == (server.kind != "index") for _, args in server.calls)
+    assert all("market" in args for _, args in server.calls)
 
 
 @pytest.mark.parametrize("window", ["tip", "whole", "older", "short_tail", "gap"])
@@ -116,7 +111,7 @@ def test_seek_matches_sequential_for_boundaries(history, window):
 def test_seek_errors_do_not_return_a_partial_window(history):
     server, fetch, size = history
     server.fail_at = 4 * size
-    with pytest.raises((TdxBarsPaginationError, TdxMinuteBarsError), match=f"start={4 * size}"):
+    with pytest.raises((TdxBarsPaginationError, TdxMinuteBarsError), match=f"(start=|:){4 * size}"):
         fetch(date(2026, 1, 1), date(2026, 1, 3), backfill=True)
 
 
@@ -181,7 +176,7 @@ def test_seek_rejects_out_of_order_history(monkeypatch):
 
 
 def test_history_depth_cannot_wrap_the_wire_offset():
-    from cnequity.adapters.tdx_protocol.history_window import window_pages
+    from cnequity.sources.tdx_protocol.history_window import window_pages
 
     calls = []
 
@@ -209,13 +204,17 @@ def test_history_depth_cannot_wrap_the_wire_offset():
     assert max(calls) == 64800
 
 
-def test_daily_seek_accounts_and_paces_every_actual_request(monkeypatch):
+def test_daily_seek_accounts_and_paces_every_actual_request(monkeypatch, tmp_path):
     from contextlib import contextmanager
 
-    from cnequity.adapters.tdx_protocol import bars
+    from tests.tdx_fakes import install_bars_client
+
+    from cnequity.datasets.daily_bars import tdx as daily
+    from cnequity.domain import rate_limit
 
     server = OffsetServer("daily")
-    monkeypatch.setattr(bars, "_PAGE_SIZE", 3)
+    monkeypatch.setattr(daily, "PAGE_SIZE", 3)
+    install_bars_client(monkeypatch, lambda config: server)
     paced, slots, heartbeats = [], [], []
 
     @contextmanager
@@ -223,18 +222,18 @@ def test_daily_seek_accounts_and_paces_every_actual_request(monkeypatch):
         slots.append(spec)
         yield
 
-    monkeypatch.setattr(bars, "source_request_slot_spec", slot)
-    monkeypatch.setattr(bars, "wait_spec", paced.append)
+    monkeypatch.setattr(rate_limit, "source_request_slot_spec", slot)
+    monkeypatch.setattr(rate_limit, "wait_spec", paced.append)
     metrics = {}
-    rows = fetch_bars_paginated(
-        server,
-        "600519.SH",
+    frame = daily.fetch_daily_bars(
+        ["600519.SH"],
         date(2026, 1, 1),
         date(2026, 1, 3),
         backfill=True,
         metrics=metrics,
-        on_page=lambda: heartbeats.append(1),
+        on_heartbeat=lambda: heartbeats.append(1),
     )
     assert metrics["requests"] == metrics["pages"] == len(server.calls) == len(paced) == len(slots)
-    assert len(heartbeats) == len(server.calls) - 1
-    assert metrics["rows_read"] == len(rows)
+    # One heartbeat before the symbol, then one per page after the first.
+    assert len(heartbeats) == len(server.calls)
+    assert metrics["rows_read"] == frame.height

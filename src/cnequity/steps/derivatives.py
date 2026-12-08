@@ -13,44 +13,44 @@ from datetime import date
 
 import polars as pl
 
-from cnequity.adapters.futures_exchange import (
+from cnequity.config import Config
+from cnequity.datasets.derivatives import (
     members,
 )
-from cnequity.adapters.futures_exchange.common import (
-    SOURCE,
-    FuturesDayUnavailable,
-    FuturesSourceBlocked,
-)
-from cnequity.adapters.futures_exchange.registry import (
+from cnequity.datasets.derivatives.registry import (
     DCE_OFFICIAL as DCE_OFFICIAL,
 )
-from cnequity.adapters.futures_exchange.registry import (
+from cnequity.datasets.derivatives.registry import (
     READERS as READERS,
 )
-from cnequity.adapters.futures_exchange.registry import (
+from cnequity.datasets.derivatives.registry import (
     ExchangeReader as ExchangeReader,
 )
-from cnequity.adapters.futures_exchange.registry import (
+from cnequity.datasets.derivatives.registry import (
     Kind as Kind,
 )
-from cnequity.adapters.futures_exchange.registry import (
+from cnequity.datasets.derivatives.registry import (
     earliest_session as earliest_session,
 )
-from cnequity.adapters.futures_exchange.registry import (
+from cnequity.datasets.derivatives.registry import (
     enabled_exchanges as enabled_exchanges,
 )
-from cnequity.adapters.futures_exchange.registry import (
+from cnequity.datasets.derivatives.registry import (
     expected_exchanges as expected_exchanges,
 )
-from cnequity.adapters.futures_exchange.registry import (
+from cnequity.datasets.derivatives.registry import (
     reader as reader,
 )
-from cnequity.config import Config
 from cnequity.domain.datasets import is_dataset_enabled
 from cnequity.domain.derivatives import PUBLISHED_FUTURES_ANOMALIES
 from cnequity.orchestrator.outcomes import SourceUnavailableError, error_kind
 from cnequity.orchestrator.registry import register_step
 from cnequity.run_scope import backfill_of, run_flags_of, set_backfill
+from cnequity.sources.futures_exchange import (
+    SOURCE,
+    FuturesDayUnavailable,
+    FuturesSourceBlocked,
+)
 from cnequity.steps.common import walk_day_backfill
 from cnequity.steps.http_common import run_incremental_fetched, write_fetched
 
@@ -356,16 +356,16 @@ def step_option_bars(config: Config, trade_date: date, run_id: str, context: dic
 
 def _backfill_etf_options(config: Config, trade_date: date, run_id: str) -> dict:
     """SSE/SZSE ETF option bars and contracts from Tushare (optional token)."""
-    from cnequity.adapters.tushare.client import tushare_enabled
-    from cnequity.adapters.tushare.etf_options import (
+    from cnequity.datasets.tushare.etf_options import (
         ETF_OPTIONS_FLOOR,
         fetch_contracts,
         fetch_day,
     )
-    from cnequity.adapters.tushare.etf_options import (
+    from cnequity.datasets.tushare.etf_options import (
         SOURCE as TUSHARE,
     )
     from cnequity.orchestrator.outcomes import SourceUnavailableError
+    from cnequity.sources.tushare import tushare_enabled
     from cnequity.steps.common import walk_day_backfill
 
     if not tushare_enabled(config):
@@ -391,7 +391,7 @@ def _backfill_etf_options(config: Config, trade_date: date, run_id: str) -> dict
 
 def _etf_option_days(config: Config, days: list[date]) -> set[date]:
     """Sessions that already hold SSE/SZSE option rows (resume point)."""
-    from cnequity.adapters.tushare.etf_options import ETF_OPTION_EXCHANGES
+    from cnequity.datasets.tushare.etf_options import ETF_OPTION_EXCHANGES
 
     bars = _scan_bars(config, "option_bars")
     if bars is None or not days:
@@ -469,7 +469,7 @@ def _reference(config: Config, bars: pl.LazyFrame, findings: list[dict], dataset
             kwargs = {"kind": reference_kind} if active.separate_kinds else {}
             frame = active.fetch_reference(day, config=config, **kwargs)
         except Exception as exc:  # noqa: BLE001 — observed dates still stand
-            from cnequity.adapters.futures_exchange.common import FuturesSourceBlocked
+            from cnequity.sources.futures_exchange import FuturesSourceBlocked
 
             if error_kind(exc) not in {
                 "source_transient",
@@ -531,7 +531,7 @@ def _run_contracts(config: Config, run_id: str, dataset: str) -> dict:
     if bars is None:
         return {"rows_read": 0, "rows_written": 0, "note": "no bars observed yet"}
     if kind == "option":
-        from cnequity.adapters.tushare.etf_options import ETF_OPTION_EXCHANGES
+        from cnequity.datasets.tushare.etf_options import ETF_OPTION_EXCHANGES
 
         # ETF option contracts come from the exchanges' own list (via Tushare),
         # not from parsing futures-style codes; their rows are left as written.
@@ -611,7 +611,7 @@ def step_futures_minute_bars(config: Config, trade_date: date, run_id: str, cont
     """The latest window of 1m bars for the configured futures contracts."""
     from datetime import timedelta
 
-    from cnequity.adapters.sina.futures_minute import fetch_minute_bars
+    from cnequity.datasets.futures_minute_bars.sina import fetch_minute_bars
     from cnequity.steps.common import list_trading_dates
 
     dataset = "futures_minute_bars"

@@ -112,7 +112,7 @@ def daily_bars(
     end: str | None,
 ) -> pl.DataFrame:
     """Unadjusted daily bars, straight off the quote protocol."""
-    from cnequity.adapters.tdx_protocol.client import fetch_daily_bars
+    from cnequity.datasets.daily_bars.tdx import fetch_daily_bars
 
     start_d, end_d = window(start, end)
     _guard(symbols, start_d, end_d)
@@ -133,7 +133,7 @@ def instruments(config: Config) -> pl.DataFrame:
     That absence is the survivorship gap this project exists to close, which is
     why the caller labels the result rather than presenting it as the universe.
     """
-    from cnequity.adapters.tdx_protocol.client import fetch_instruments
+    from cnequity.datasets.instruments.tdx import fetch_instruments
 
     return fetch_instruments(
         rate_limit=config.tdx_rate_limit_spec(),

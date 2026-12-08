@@ -48,6 +48,10 @@ OPTIONAL_COLUMNS = frozenset(
         "l3_code",
         "l3_name",
         "float_a_shares",
+        # financial_statement_items schema v2; rows written before it.
+        "consolidation",
+        "vintage_kind",
+        "evidence",
         # economic_calendar rows written before 2026-10-30 carry no Jin10 id.
         "indicator_code",
         # Jin10 calendar and events rows written before 2026-10-31.
@@ -118,7 +122,7 @@ RESAMPLED_MINUTE_BARS_SCHEMA = {
 
 # Transaction records (分笔). Not tick data — A-share Level-1 is a 3-second
 # snapshot, so one row aggregates however many real trades landed in one frame
-# (6–33 on average, measured). See adapters/tdx_protocol/trade_ticks.py.
+# (6–33 on average, measured). See sources/tdx_protocol/trade_ticks.py.
 TRADE_TICKS_SCHEMA = {
     "symbol": pl.Utf8,
     "trade_date": pl.Date,
@@ -148,7 +152,7 @@ TRADE_TICKS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
-# Domestic commodity futures main-continuous daily bars (东财主连).
+# Domestic commodity futures main-continuous daily bars (Sina 主连).
 # symbol = {ROOT}0.{EXCH} e.g. AU0.SHF / I0.DCE — not A-share .SH/.SZ.
 COMMODITY_BARS_SCHEMA = {
     "symbol": pl.Utf8,
@@ -325,8 +329,8 @@ OPTION_GREEKS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
-# One-minute futures bars for a chosen set of contracts (adapters/sina/
-# futures_minute.py). bar_time is the closing minute, Beijing wall clock; a
+# One-minute futures bars for a chosen set of contracts (datasets/futures_minute_bars/
+# sina.py). bar_time is the closing minute, Beijing wall clock; a
 # night-session bar belongs to the next trading day, so here — unlike the
 # equity minute bars — trade_date is not bar_time.date().
 FUTURES_MINUTE_BARS_SCHEMA = {
@@ -449,9 +453,15 @@ FINANCIAL_STATEMENT_ITEMS_SCHEMA = {
     "symbol": pl.Utf8,
     "report_period": pl.Utf8,
     "statement_type": pl.Utf8,
+    # One of domain/financial_items.ITEMS.
     "item_code": pl.Utf8,
     "item_value": pl.Float64,
     "announce_date": pl.Date,
+    # Schema v2 (domain/financial_statements): null on rows written before it,
+    # which are consolidated figures whose evidence follows from `source`.
+    "consolidation": pl.Utf8,
+    "vintage_kind": pl.Utf8,
+    "evidence": pl.Int8,
     "source": pl.Utf8,
     "data_version": pl.Utf8,
     "fetched_at": FETCHED_AT_DTYPE,
@@ -1275,7 +1285,7 @@ SECTOR_BARS_SCHEMA = {
     "fetched_at": FETCHED_AT_DTYPE,
 }
 
-# 同花顺 money flow (adapters/ths/fund_flow.py): a different measure from
+# 同花顺 money flow (sources/ths_funds.py): a different measure from
 # EastMoney's — total inflow / outflow / net, no main-force split — so its own
 # tables. Fetched only on days push2 cannot deliver `fund_flow`.
 FUND_FLOW_THS_SCHEMA = {
@@ -1962,6 +1972,11 @@ def validate_dataframe(
             raise SchemaValidationError("unit_split cannot carry stock distribution terms")
         df = df.with_columns(factor.fill_null(1.0).alias("split_factor"))
 
+    if dataset == "financial_statement_items":
+        from cnequity.domain.financial_statements import validate_items
+
+        validate_items(df)
+
     if dataset == "valuation_metrics":
         from cnequity.domain.valuation import MV_BASES
 
@@ -2153,3 +2168,22 @@ def frame_from_rows(rows: list[dict], dataset: str) -> pl.DataFrame:
     present = {key for row in rows for key in row}
     overrides = {col: dtype for col, dtype in schema.items() if col in present}
     return pl.DataFrame(rows, schema_overrides=overrides, infer_schema_length=None)
+
+
+def normalize_with_source(
+    df: pl.DataFrame,
+    source: str,
+    *,
+    dataset: str | None = None,
+) -> pl.DataFrame:
+    """Stamp provenance. *dataset* selects the version — daily_bars is on v2
+    (volume in 股); everything else defaults to v1.
+
+    *source* is required on purpose. It used to default to ``"tdx_protocol"``,
+    which labeled `trading_status` rows with a vendor that serves no status
+    feed: the step called this without a source, and the default answered for
+    it. A caller that has to name the vendor cannot make
+    that mistake silently, and one sitting in this module is the likeliest to
+    make it — the trading-status fallback forwards straight to EastMoney.
+    """
+    return with_provenance(df, source=source, data_version=data_version_for(dataset or ""))

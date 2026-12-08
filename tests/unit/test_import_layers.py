@@ -61,8 +61,12 @@ _RANKS: dict[str, int] = {
     # Which init phase a step belongs to; imports only outcomes.
     "cnequity.orchestrator.init_phases": 30,
     "cnequity.storage.raw_archive": 25,
+    "cnequity.storage.raw_pack": 25,
     # Vendor clients.
-    "cnequity.adapters": 30,
+    # Stage 4: vendors and datasets on the core source protocol, the same
+    # height as the adapters they replace.
+    "cnequity.sources": 30,
+    "cnequity.datasets": 30,
     # The step SPI every step and helper is written against.
     "cnequity.orchestrator.registry": 35,
     "cnequity.orchestrator.source_gaps": 35,

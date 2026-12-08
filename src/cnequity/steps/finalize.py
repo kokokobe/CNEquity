@@ -265,7 +265,7 @@ def _settle_published_datasets(
     # Coverage is the planner's, read off the published rows and the ledger:
     # a quarantined day has no published row, so it is simply a gap.
     if "sector_bars" in datasets and "sector_bars" in fully_selected:
-        from cnequity.steps.rotation import commit_sector_bars_staged
+        from cnequity.steps.sector_bars import commit_sector_bars_staged
 
         commit_sector_bars_staged(config, run_id)
 
@@ -337,10 +337,10 @@ def step_compact(config: Config, trade_date: date, run_id: str, context: dict) -
 
 
 def _compact_run(config: Config, trade_date: date, run_id: str, context: dict, plan) -> dict:
-    from cnequity.storage.catalog_migration import require_catalog_lake
+    from cnequity.storage.lake_record import require_writable_lake
     from cnequity.storage.lake_write import LakeWrite
 
-    require_catalog_lake(config)
+    require_writable_lake(config)
     lake_write = LakeWrite(config, run_id)
     try:
         if plan is not None:

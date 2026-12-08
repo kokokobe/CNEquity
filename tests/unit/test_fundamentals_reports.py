@@ -5,8 +5,8 @@ from datetime import date
 import polars as pl
 import pytest
 
-from cnequity.adapters.eastmoney import fundamentals as fundamentals_module
-from cnequity.adapters.eastmoney.fundamentals import (
+from cnequity.datasets.financial_statement_items import eastmoney_legacy as fundamentals_module
+from cnequity.datasets.financial_statement_items.eastmoney_legacy import (
     _ANNOUNCE_SOURCE,
     _REPORTS,
     STATEMENT_TYPES,
@@ -30,6 +30,8 @@ class FakeDatacenterClient:
         self.urls.append(url)
 
         class Resp:
+            status_code = 200
+
             def __init__(self, data):
                 self._data = data
 
@@ -38,6 +40,12 @@ class FakeDatacenterClient:
 
             def json(self):
                 return {"success": True, "result": {"data": self._data}}
+
+            @property
+            def content(self):
+                import json
+
+                return json.dumps(self.json()).encode()
 
         for key, rows in self.batches.items():
             if key in url:
@@ -280,8 +288,16 @@ def test_daily_reconstruction_publishes_with_exact_wire_archive(tmp_path, monkey
 
     from cnequity.config import Config
     from cnequity.domain.pit import classify_pit_rows
+    from cnequity.steps import fundamentals
     from cnequity.steps.fundamentals import step_financial_statement_items
     from cnequity.storage.raw_archive import captured_records
+
+    # The F10 statements that follow the old path are not what this tests.
+    monkeypatch.setattr(
+        fundamentals,
+        "_f10_daily",
+        lambda *a, **k: {"rows_read": 0, "rows_written": 0, "f10_findings": []},
+    )
 
     class WireClient:
         def get(self, url, **kwargs):
@@ -414,7 +430,7 @@ def test_backfill_retains_an_earlier_committed_lico_date(tmp_path, monkeypatch):
 
 def test_backfill_rejects_rows_from_another_report_period(monkeypatch):
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.fundamentals._report_period_dates",
+        "cnequity.datasets.financial_statement_items.eastmoney_legacy._report_period_dates",
         lambda *args, **kwargs: ["2024-03-31"],
     )
     client = FakeDatacenterClient(

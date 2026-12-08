@@ -106,13 +106,13 @@ def test_bse_is_primary_for_a_current_single_session(tmp_path, monkeypatch):
     monkeypatch.setattr("cnequity.steps.bars.staging.list_trading_dates", lambda *args: [day])
     monkeypatch.setattr("cnequity.steps.bars.tip_fetch.list_trading_dates", lambda *args: [day])
     monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *args, **kwargs: bse
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *args, **kwargs: bse
     )
 
     def no_sina(*args, **kwargs):
         raise AssertionError("Sina should not be called when BSE covers the BJ tip")
 
-    monkeypatch.setattr("cnequity.adapters.sina.bars.fetch_daily_bars_sina", no_sina)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.sina.fetch_daily_bars_sina", no_sina)
     result = fetch_bars_via_sina(
         cfg,
         ["920000.BJ"],
@@ -147,10 +147,10 @@ def test_bse_rows_are_counted_with_sina_residuals(tmp_path, monkeypatch):
     monkeypatch.setattr("cnequity.steps.bars.staging.list_trading_dates", lambda *args: [day])
     monkeypatch.setattr("cnequity.steps.bars.tip_fetch.list_trading_dates", lambda *args: [day])
     monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *args, **kwargs: bse
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *args, **kwargs: bse
     )
     monkeypatch.setattr(
-        "cnequity.adapters.sina.bars.fetch_daily_bars_sina",
+        "cnequity.datasets.daily_bars.sina.fetch_daily_bars_sina",
         lambda symbol, **kwargs: _bars(symbol, [day]),
     )
 
@@ -175,9 +175,7 @@ def test_bse_tip_amount_requires_exact_sina_ohlcv(tmp_path, monkeypatch):
     )
     day = date(2026, 8, 21)
     bse = _bars("920000.BJ", [day]).with_columns(pl.lit(1234.5).alias("amount"))
-    monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *a, **k: bse
-    )
+    monkeypatch.setattr("cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *a, **k: bse)
 
     result = fetch_bars_via_sina(
         cfg,
@@ -207,9 +205,7 @@ def test_bse_tip_mismatch_keeps_sina_amount_null(tmp_path, monkeypatch):
         pl.lit(2.0).alias("close"),
         pl.lit(1234.5).alias("amount"),
     )
-    monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *a, **k: bse
-    )
+    monkeypatch.setattr("cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *a, **k: bse)
 
     result = fetch_bars_via_sina(
         cfg,
@@ -256,9 +252,7 @@ def test_bse_curated_repair_does_not_call_sina(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "cnequity.steps.bars.index_history.load_symbols", lambda config: ["920000.BJ"]
     )
-    monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes", lambda *a, **k: bse
-    )
+    monkeypatch.setattr("cnequity.datasets.daily_bars.bse.fetch_daily_quotes", lambda *a, **k: bse)
 
     result = repair_bse_tip_amounts_from_curated(cfg, day, "run-repair", ["920000.BJ"])
 
@@ -284,7 +278,7 @@ def test_bse_curated_repair_does_not_claim_success_when_bse_is_unavailable(tmp_p
         "cnequity.steps.bars.index_history.load_symbols", lambda config: ["920000.BJ"]
     )
     monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes",
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("BSE down")),
     )
 
@@ -508,7 +502,7 @@ def _board(symbols_to_names: dict[str, str]):
 
 
 def _patch_board(monkeypatch, result):
-    import cnequity.adapters.bse.instruments as bse_instruments
+    import cnequity.datasets.instruments.bse as bse_instruments
 
     def _fetch(trade_date, *, client=None, config=None):
         if isinstance(result, Exception):
@@ -621,13 +615,13 @@ def test_recovered_beijing_names_are_enriched_not_stranded(tmp_path, monkeypatch
     placeholder. Enriching before the merge therefore discovered sixteen names
     and then guaranteed none of them would ever be fetched.
     """
-    import cnequity.adapters.eastmoney.instruments as em_instruments
+    import cnequity.datasets.instruments.list_dates as em_instruments
     import cnequity.steps.reference as reference
 
     cfg = Config(data_root=tmp_path / "data", sources={"bse": True, "eastmoney": True})
     _patch_board(monkeypatch, _board({"920038.BJ": "森合高科"}))
     monkeypatch.setattr(
-        em_instruments, "fetch_list_date_map", lambda **_: {"920038.BJ": date(2026, 8, 5)}
+        em_instruments, "_baostock_list_dates", lambda *_a, **_k: {"920038.BJ": date(2026, 8, 5)}
     )
     monkeypatch.setattr(
         reference, "fetch_instruments", lambda **_: _live_instruments(["600519.SH"])

@@ -492,7 +492,7 @@ Primary key `(symbol, bar_time)`, partitioned daily. Sina keeps only the most re
 
 #### commodity_bars
 
-Daily bars of domestic commodity futures **main continuous** contracts (EastMoney main continuous) + a narrow set of overseas markets (Sina COMEX gold ``GC0.CMX``).
+Daily bars of domestic commodity futures **main continuous** contracts (Sina main continuous; rows before 2026-08 came from EastMoney) + a narrow set of overseas markets (Sina COMEX gold ``GC0.CMX``).
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -504,8 +504,8 @@ Daily bars of domestic commodity futures **main continuous** contracts (EastMone
 | high | float64 |  |
 | low | float64 |  |
 | close | float64 |  |
-| volume | int64 | Lots (EastMoney basis; often 0 for Sina overseas data) |
-| amount | float64 | Turnover (nullable for overseas) |
+| volume | int64 | Lots (often 0 for Sina overseas data) |
+| amount | float64 | Turnover (Sina serves none, so null; only EastMoney rows before 2026-08 carry it) |
 | open_interest | float64 | Nullable |
 | source | string | Provenance (`eastmoney` / `sina`) |
 | data_version | string | Provenance (`eastmoney` / `sina`) |
@@ -585,14 +585,17 @@ Point-in-time (PIT) queries **must** filter `announce_date <= as_of` on the read
 | symbol | string |  |
 | report_period | string | e.g. ``2024Q1`` |
 | statement_type | string | income / balance / cashflow / indicator |
-| item_code | string | See the table below |
+| item_code | string | Every item is in [Financial statement items](financial-items.md); the original 30 are below |
 | item_value | float64 | Amounts in CNY; ratios as percentages; per-share items in CNY/share |
-| announce_date | date | **PIT axis**: first disclosure date (from the earnings report `RPT_LICO_FN_CPD`) |
+| announce_date | date | **PIT axis**: first disclosure date (from the earnings report `RPT_LICO_FN_CPD`; F10 rows use `NOTICE_DATE`). When F10 shows a changed figure, the new vintage is dated the day it was observed |
+| consolidation | string | `consolidated` or `parent` statements; only consolidated statements are collected. Null on rows written before schema v2, which are all consolidated |
+| vintage_kind | string | What made this a vintage: `original` first disclosure, `correction` a correction announcement, `restated_comparative` a later report's restated prior-period figure, `observed_change` a change we observed with no announcement behind it, `reconstructed` a vendor backfill. Null on rows written before schema v2 |
+| evidence | int8 | Evidence level: 3 parsed from the original filing, 2 collected daily (exact observation time), 1 vendor backfill (first-disclosure date, possibly restated value), 0 derived. `pit_mode="strict"` rejects 1 and 0; when null, the level follows from `source` as before v2 |
 | source | string |  |
 | data_version | string |  |
 | fetched_at | timestamp |  |
 
-**item_code overview** (by `statement_type`):
+**The original 30 item_codes** (by `statement_type`; EastMoney's F10 statements add about 470 more each day, see [Financial statement items](financial-items.md)):
 
 | statement_type | item_code |
 |----------------|-----------|
@@ -632,7 +635,7 @@ Definition notes:
 
 #### fund_flow_ths
 
-THS per-stock fund flow, written only when push2 cannot provide `fund_flow` (`steps/ths_fallback.py`).
+THS per-stock fund flow, written when EastMoney cannot provide `fund_flow` (`steps/fund_flow_ths.py`).
 
 | Column | Type | Description |
 |--------|------|-------|
@@ -697,12 +700,12 @@ The exchange sources collect Shanghai and Shenzhen separately. When one exchange
 |--------|------|-------|
 | symbol | string |  |
 | trade_date | date |  |
-| pe_ttm | float64 | Trailing-twelve-month P/E (TTM); null for EastMoney push2 rows |
+| pe_ttm | float64 | Trailing-twelve-month P/E (TTM); null for historical EastMoney push2 rows |
 | pb | float64 |  |
 | ps_ttm | float64 |  |
 | total_mv | float64 | CNY; for the basis, see `total_mv_basis` |
 | float_mv | float64 | CNY; for the basis, see `float_mv_basis` |
-| pe_dynamic | float64 | Dynamic P/E (latest period annualized, push2 `f9`); a different basis from `pe_ttm`, do not mix them |
+| pe_dynamic | float64 | Dynamic P/E (latest period annualized, `f9` of historical push2 rows); a different basis from `pe_ttm`, do not mix them |
 | total_mv_basis | string | `vendor_reported`, `close_x_share_structure` (close × total shares in effect that day) or `close_x_year_end_shares_estimate` (close × total shares at the previous year end, an estimate); nullable in old rows |
 | float_mv_basis | string | `vendor_reported`, `close_x_turn_implied_shares` (close × float shares implied by turnover rate), `close_x_turn_implied_shares_repaired` (converted from the old average-trade-price basis by close/average price) or `vwap_x_turn_implied_shares` (old average-trade-price basis, with no consistent quotes to convert); nullable in old rows |
 | shares_as_of | date | Effective or statistics date of the share count used to compute total market value; null for vendor-reported values |
@@ -1057,7 +1060,7 @@ Cached JSON: ``meta/on_demand/stock_news/{symbol}.json``; fetched via ``cne quer
 
 #### sector_fund_flow_ths
 
-THS industry and concept sector fund flow, written only when push2 cannot provide `sector_fund_flow`; the sector classification is THS's own and does not map to EastMoney sector codes.
+THS industry and concept sector fund flow, the daily source since `sector_fund_flow` stopped its daily update; the sector classification is THS's own and does not map to EastMoney sector codes.
 
 | Column | Type | Description |
 |--------|------|-------|

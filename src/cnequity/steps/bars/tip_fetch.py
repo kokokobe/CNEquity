@@ -26,7 +26,7 @@ def _fetch_tip_via_exchange(
     not replace auction-based daily bars from TDX/Sina/THS. Keeping those SZ
     symbols uncovered lets the regular quote path fetch compatible quantities.
     """
-    from cnequity.adapters.exchange.daily_quotes import fetch_exchange_daily_quotes
+    from cnequity.datasets.daily_bars.exchange import fetch_exchange_daily_quotes
     from cnequity.domain.schemas import data_version_for, with_provenance
     from cnequity.storage import StagingWriter
 
@@ -97,7 +97,6 @@ def _fetch_tip_via_tdx_quotes(
     did not trade or did not come back stays with the sweep.
     """
     from cnequity.domain.market_time import last_closed_session
-    from cnequity.domain.rate_limit import wait_spec
     from cnequity.domain.schemas import data_version_for, with_provenance
     from cnequity.storage import StagingWriter
 
@@ -106,16 +105,10 @@ def _fetch_tip_via_tdx_quotes(
         return empty
     if last_closed_session() != trade_date:
         return empty
-    from cnequity.adapters.tdx_protocol.client import _connect_with_retry
-    from cnequity.adapters.tdx_protocol.quotes import quote_bars
+    from cnequity.datasets.daily_bars.quotes import quote_bars
 
-    spec = config.tdx_rate_limit_spec()
     try:
-        client = _connect_with_retry(config)
-        try:
-            rows = quote_bars(client, symbols, trade_date, pace=lambda: wait_spec(spec))
-        finally:
-            client.close()
+        rows = quote_bars(symbols, trade_date, config=config)
     except Exception as exc:  # noqa: BLE001 — the per-symbol sweep still owns these
         logger.warning(
             "TDX quote tip unavailable (%s: %s); per-symbol sweep", type(exc).__name__, exc
@@ -279,7 +272,7 @@ def _fetch_bj_tip_via_bse(
     is not `trade_date`, so this can never stamp today's prices onto an older
     session. Anything it does not return stays with the Sina backstop.
     """
-    from cnequity.adapters.bse.daily_quotes import fetch_daily_quotes
+    from cnequity.datasets.daily_bars.bse import fetch_daily_quotes
     from cnequity.domain.schemas import data_version_for, with_provenance
     from cnequity.storage import StagingWriter
 

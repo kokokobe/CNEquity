@@ -17,7 +17,7 @@ from pathlib import Path
 import polars as pl
 
 from cnequity._lazy import lazy_attribute
-from cnequity.adapters.cninfo.reviewed_holder_notices import _a_share_record_date
+from cnequity.datasets.payment_dates.cninfo_reviewed_holders import _a_share_record_date
 from cnequity.domain.cash_entitlements import HOLDER_CLASSES
 from cnequity.quality.decision_gaps import (
     _code_sha256,
@@ -34,15 +34,13 @@ PdfReader = lazy_attribute("pypdf", "PdfReader")
 def _legacy_record_date(meta_root: Path, entry: dict) -> date:
     """Migrate v1 holder evidence from its verified original PDF, never by T-1."""
     digest = entry["source_sha256"]
-    paths = sorted(
-        (meta_root / "raw" / "corporate_actions" / "source=cninfo").glob(
-            f"captured_date=*/{digest}.*.json"
-        )
-    )
     archive = RawPayloadArchive(meta_root)
     found: set[date] = set()
-    for path in paths:
-        raw = archive.read(archive.record(path.resolve()))
+    # Through the archive, which also finds sidecars of packed days.
+    for path, _sidecar in archive.sidecars(
+        "corporate_actions", "cninfo", name_glob=f"{digest}.*.json"
+    ):
+        raw = archive.read(archive.record(path))
         if not raw.startswith(b"%PDF"):
             continue
         if hashlib.sha256(raw).hexdigest() != digest:

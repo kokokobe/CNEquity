@@ -23,16 +23,16 @@ INTERVAL = 0.1
 
 
 def test_minimal_config_keeps_source_pacing_and_explicit_override(tmp_path):
-    from cnequity.adapters.throttle import SourceRateLimiters
     from cnequity.config import load_config
     from cnequity.diagnostics.source_limits import effective_source_policy
+    from cnequity.sources.throttle import SourceRateLimiters
 
     cfg = Config(data_root=tmp_path / "lake")
     assert cfg.tdx_rate_limit_spec().min_interval == 0.1
     limiters = SourceRateLimiters(cfg)
     for source, interval in {
         "cninfo": 1.0,
-        "eastmoney_push2": 4.0,
+        "eastmoney_dc": 1.0,
         "ths_pages": 3.0,
         "baostock": 1.0,
     }.items():
@@ -43,7 +43,7 @@ def test_minimal_config_keeps_source_pacing_and_explicit_override(tmp_path):
         )
     for source, family, cap in (
         ("cninfo", "cninfo", 2),
-        ("eastmoney_push2", "eastmoney_push2", 1),
+        ("eastmoney_dc", "eastmoney_dc", 2),
         ("ths_pages", "ths", 1),
         ("baostock", "baostock", 1),
     ):
@@ -62,8 +62,8 @@ def test_minimal_config_keeps_source_pacing_and_explicit_override(tmp_path):
 
 @pytest.mark.parametrize(("alias_interval", "expected"), [(0.0, 0.1), (0.25, 0.25)])
 def test_tdx_wire_and_request_lanes_use_stricter_interval(tmp_path, alias_interval, expected):
-    from cnequity.adapters.throttle import SourceRateLimiters
     from cnequity.diagnostics.source_limits import effective_source_policy
+    from cnequity.sources.throttle import SourceRateLimiters
 
     cfg = Config(
         data_root=tmp_path / "lake",

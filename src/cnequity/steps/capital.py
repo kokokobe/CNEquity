@@ -14,18 +14,24 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from cnequity.adapters.eastmoney.capital import (
+from cnequity.config import Config
+from cnequity.datasets.block_trades.eastmoney import fetch_block_trades
+from cnequity.datasets.dragon_tiger.eastmoney import fetch_dragon_tiger
+from cnequity.datasets.fund_flow.eastmoney_datacenter import (
+    fetch_fund_flow_datacenter as fetch_fund_flow,
+)
+from cnequity.datasets.margin_trading.source import archive_for, fetch_margin_trading
+from cnequity.datasets.northbound_flows.eastmoney import (
     NORTHBOUND_HISTORY_START,
     NORTHBOUND_LAST_PUBLISHED,
-    _quarter_end_dates,
-    fetch_block_trades,
-    fetch_dragon_tiger,
-    fetch_fund_flow,
-    fetch_margin_trading,
     fetch_northbound_flows_range,
+)
+from cnequity.datasets.northbound_holdings.eastmoney import (
     fetch_northbound_holdings,
 )
-from cnequity.config import Config
+from cnequity.datasets.northbound_holdings.eastmoney import (
+    quarter_end_dates as _quarter_end_dates,
+)
 from cnequity.domain.market_time import shanghai_now
 from cnequity.orchestrator.outcomes import SourcePayloadError, SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
@@ -104,7 +110,7 @@ def _run_capital_step(
 @register_step("fund_flow", group="capital", depends_on=["instruments"])
 def step_fund_flow(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     if backfill_of(config).active:
-        from cnequity.adapters.tushare.client import tushare_enabled
+        from cnequity.sources.tushare import tushare_enabled
 
         if tushare_enabled(config):
             return _backfill_fund_flow_tushare(config, trade_date, run_id)
@@ -113,9 +119,9 @@ def step_fund_flow(config: Config, trade_date: date, run_id: str, context: dict)
             config, trade_date, run_id, "fund_flow", fetch_fund_flow, allow_empty=False
         )
     except Exception:
-        # Neither push2 nor (when paused) 千股千评 answered; keep 同花顺's
-        # (different) measure of the day in its own table.
-        from cnequity.steps.ths_fallback import stage_ths_fallback
+        # 千股千评 did not answer; keep 同花顺's (different) measure of the
+        # day in its own table.
+        from cnequity.steps.fund_flow_ths import stage_ths_fallback
 
         stage_ths_fallback(config, trade_date, run_id, "fund_flow_ths")
         raise
@@ -127,8 +133,8 @@ def _backfill_fund_flow_tushare(config: Config, trade_date: date, run_id: str) -
     Codes outside ``instruments`` (B shares) are left out; on the 千股千评
     fallback the lake lacks about 800 stocks a day, many of them recent listings.
     """
-    from cnequity.adapters.tushare.fund_flow import MONEYFLOW_DC_FLOOR
-    from cnequity.adapters.tushare.fund_flow import fetch_fund_flow as fetch_tushare
+    from cnequity.datasets.tushare.fund_flow import MONEYFLOW_DC_FLOOR
+    from cnequity.datasets.tushare.fund_flow import fetch_fund_flow as fetch_tushare
     from cnequity.steps.common import load_symbols
     from cnequity.steps.tushare_fill import backfill_missing_keys
 
@@ -150,12 +156,12 @@ def _backfill_fund_flow_tushare(config: Config, trade_date: date, run_id: str) -
 )
 def step_fund_flow_tushare(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     """Tushare ``moneyflow``; no default schedule runs this. Skipped without a token."""
-    from cnequity.adapters.tushare.client import tushare_enabled
-    from cnequity.adapters.tushare.fund_flow_measure import (
+    from cnequity.datasets.tushare.fund_flow_measure import (
         FUND_FLOW_TUSHARE_FLOOR,
         SOURCE,
         fetch_fund_flow_measure,
     )
+    from cnequity.sources.tushare import tushare_enabled
     from cnequity.steps.common import load_symbols, walk_day_backfill
 
     if not tushare_enabled(config):
@@ -393,7 +399,7 @@ def _margin_source(config: Config) -> str:
 
 def _fetch_margin_via_exchange(day: date, *, config: Config) -> pl.DataFrame:
     """Official margin detail, retaining available rows and tracking missing publishers."""
-    from cnequity.adapters.exchange.margin_trading import fetch_exchange_margin_trading
+    from cnequity.datasets.margin_trading.exchange import fetch_exchange_margin_trading
 
     result = fetch_exchange_margin_trading(day, config=config)
     if result.missing and not result.rows.is_empty():
@@ -408,11 +414,15 @@ def _fetch_margin_via_exchange(day: date, *, config: Config) -> pl.DataFrame:
     return result.rows
 
 
-def _margin_fetcher(source: str):
-    """``(day, *, config) -> frame`` for the selected publisher."""
+def _margin_fetcher(source: str, archive=None):
+    """``(day, *, config) -> frame`` for the selected publisher.
+
+    The EastMoney path is on the core source protocol
+    (``cnequity.datasets.margin_trading``) and keeps its pages in *archive*.
+    """
     if source == "exchange":
         return _fetch_margin_via_exchange
-    return lambda day, *, config: fetch_margin_trading(day, config=config)
+    return lambda day, *, config: fetch_margin_trading(day, config=config, archive=archive)
 
 
 def _existing_margin_dates(
@@ -555,8 +565,8 @@ def _backfill_margin_trading(config: Config, trade_date: date, run_id: str) -> d
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    from cnequity.adapters.eastmoney.em_auth import EastMoneyClient
     from cnequity.domain.schemas import with_provenance
+    from cnequity.sources.eastmoney_client import EastMoneyClient
     from cnequity.steps.common import _backfill_empty_day_finding
     from cnequity.storage import StagingWriter
 
@@ -731,7 +741,9 @@ def step_margin_trading(config: Config, trade_date: date, run_id: str, context: 
         return _backfill_margin_trading(config, trade_date, run_id)
 
     source = _margin_source(config)
-    fetch = _margin_fetcher(source)
+    scope = f"daily:{trade_date.isoformat()}"
+    archive = archive_for(config, run_id, scope) if source == "eastmoney" else None
+    fetch = _margin_fetcher(source, archive)
     grace = _MARGIN_EMPTY_GRACE_DAYS[source]
 
     def _fetch(day: date, *, config: Config) -> pl.DataFrame:
@@ -748,6 +760,13 @@ def step_margin_trading(config: Config, trade_date: date, run_id: str, context: 
         lambda d: _fetch(d, config=config),
         source=source,
         allow_empty=True,
+        raw_archive_evidence_factory=(
+            None
+            if archive is None
+            else lambda: verify_raw_archive(
+                config, "margin_trading", run_id, source="eastmoney", request_scope=scope
+            )
+        ),
     )
 
 
@@ -756,7 +775,7 @@ def _backfill_daily_report(
 ) -> dict:
     """dragon_tiger / block_trades: each day's fetch works standalone and the
     daily step never walked a range through it — see ``walk_day_backfill``."""
-    from cnequity.adapters.eastmoney.em_auth import EastMoneyClient
+    from cnequity.sources.eastmoney_client import EastMoneyClient
     from cnequity.steps.common import walk_day_backfill
 
     client = EastMoneyClient(config=config)
@@ -781,7 +800,7 @@ def step_dragon_tiger(config: Config, trade_date: date, run_id: str, context: di
         return _backfill_daily_report(
             config, trade_date, run_id, "dragon_tiger", fetch_dragon_tiger, date(2007, 1, 1)
         )
-    from cnequity.adapters.exchange.dragon_tiger import fetch_dragon_tiger_exchange
+    from cnequity.datasets.dragon_tiger.exchange import fetch_dragon_tiger_exchange
 
     return _run_capital_step(
         config,
@@ -849,7 +868,7 @@ def step_block_trades(config: Config, trade_date: date, run_id: str, context: di
         return _backfill_daily_report(
             config, trade_date, run_id, "block_trades", fetch_block_trades, date(2010, 1, 1)
         )
-    from cnequity.adapters.exchange.block_trades import fetch_block_trades_exchange
+    from cnequity.datasets.block_trades.exchange import fetch_block_trades_exchange
 
     return _run_capital_step(
         config,
@@ -883,11 +902,11 @@ def snapshot_valuations_ths_official(
 
     Verification class — writes to ``meta/source_snapshots``, never to curated.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import client_from_config
-    from cnequity.adapters.ths_official.valuations import fetch_valuation_snapshot
+    from cnequity.datasets.valuation_metrics.ths_official import fetch_valuation_snapshot
     from cnequity.domain.market_time import shanghai_today
     from cnequity.domain.schemas import data_version_for, with_provenance
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import client_from_config
     from cnequity.steps.common import load_symbols
     from cnequity.storage.source_snapshots import SnapshotStore
 

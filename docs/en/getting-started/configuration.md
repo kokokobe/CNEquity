@@ -64,13 +64,13 @@ A full config without `extends` still works, with missing keys falling back to b
 | `[minute_bars]`, `[trade_ticks]`, `[futures]` | Minute bars, ticks, and futures and options, off by default. Request volume and disk use grow with scope; check usage on a small scope first |
 | `[orchestrator]` | Concurrency and retries: `workers`, `tdx_daily_workers`, `source_concurrency` (in-flight requests per source), `batch_size`, `max_retries`, `batch_stale_seconds`, `batch_stall_seconds` |
 | `[on_demand]` | Datasets fetched on demand (default `stock_news`, `research_reports`), triggered by `cne query --dataset X --symbol Y` |
-| `[raw_archive]` | Raw source responses are compressed into `meta/raw`. Request credentials, proxy settings, cookies, and authorization headers are never archived. Register large originals in an external directory with `cne storage raw-external` |
+| `[raw_archive]` | Raw source responses are compressed into `meta/raw`. Request credentials, proxy settings, cookies, and authorization headers are never archived. Register large originals in an external directory with `cne storage raw-external`. `pack_after_days` (default 7, 0 off): `cne run maintain` packs each day older than this into two Parquet files, read in place; preview or run it with `cne storage raw-pack` |
 
 ## Sources {#sources}
 
 Each `[sources.<name>]` section controls one source or request channel. `enabled` and `min_interval_seconds` (the cross-process request interval) are common to all of them; EastMoney adds per-host pacing, daily budgets, circuit breakers, and proxy settings, and Baostock adds batch cooldowns. The template comments explain each key. These are conservative client settings, not safe quotas promised by the sources. Write `enabled = false` for sources you do not use instead of deleting their section.
 
-`[tdx_protocol]` controls the TDX market data protocol (hosts, pacing, timeouts). `[failover]` configures primary and backup source snapshots and comparisons and never switches the primary source automatically. `[exchange_audit]` compares daily bars with the closing prices the exchanges publish; its findings are advisory and never fail a run.
+`[tdx_protocol]` controls the TDX market data protocol (hosts, pacing, timeouts). `[failover]` configures primary and backup source snapshots and comparisons and never switches the primary source automatically (daily bars compare against Sina batch quotes, about 8 requests for the market). `[exchange_audit]` compares daily bars with the closing prices the exchanges publish; its findings are advisory and never fail a run.
 
 When several lakes or processes share one network egress, give them the same `CNE_RATE_LIMIT_ROOT` so they share pacing, cooldown, and budget ledgers.
 
@@ -101,7 +101,7 @@ Tushare is used only for on-demand backfill by default (`[sources.tushare].daily
 |---|---|
 | `[quality]` | `publication_gate`: audit candidate data before publishing, `off` (default), `shadow`, or `block`. `audit_gate`: what a run does when the post-publication audit reports `error`, `off`, `shadow` (default; records to `meta/quality/audit_gate.jsonl`), or `block` (the run fails, but published data is not retracted). `run_failure_window_hours` (default 24) and `run_failure_streak` (default 3, 0 turns it off): report when this many consecutive runs inside the window are unhealthy |
 | `[storage.retention]` | `keep_generations` (default 5): the latest revisions kept per dataset, 0 for no automatic cleanup. `keep_days` (default 7, 0 for no limit): a replaced revision is kept only if it was current within this many days. The current revision and revisions registered with `cne storage hold` are always kept |
-| `[storage.free_space]` | Free space on the lake's disk, in GB. Below `warn_gb` (default 50), retention keeps replaced revisions for one day and `cne run maintain` fails; below `stop_gb` (default 10), runs, backfills, derives and repairs refuse to start. 0 turns either check off |
+| `[storage.free_space]` | Free space on the lake's disk, in GB. Below `warn_gb`, retention keeps replaced revisions for one day and `cne run maintain` fails; below `stop_gb`, runs, backfills, derives and repairs refuse to start. 0 turns either check off. The default `"auto"` scales with the disk: `warn_gb` is 15% of it (at most 50) and `stop_gb` 5% (at most 10) |
 | `[research]` | `holdout_start`: `cne decision-data` refuses windows reaching this date, keeping out-of-sample data hidden from evidence inventories |
 
 See [Design](../architecture/overview.md#quality) for how the two gates divide the work. Before switching to `block`, read the shadow-mode records to learn how often the gate would fire.
@@ -137,10 +137,10 @@ DuckDB spills what exceeds a limit to its temporary directory, which is slower b
 
 - Narrow the scope: `[universe].ingest = "all_a_sh_sz"`, and leave `[minute_bars]`, `[trade_ticks]` and `[futures]` off.
 - Keep fewer old revisions: set `[storage.retention].keep_generations` to 2 or 3.
-- Lower the space checks: `[storage.free_space].warn_gb` defaults to 50, which on a 50GB disk warns all the time and fails daily maintenance; use values such as `warn_gb = 10` and `stop_gb = 3`.
+- The space checks scale with the disk by default (`"auto"` under `[storage.free_space]`): on a 50GB disk they warn below about 7.5GB free and stop writes below 2.5GB. A config that sets `warn_gb = 50` explicitly warns all the time on a small disk and fails daily maintenance; set it back to `"auto"` or to a smaller value.
 - Run `cne run clean` regularly.
 
-**How much a copy takes depends on the file system.** Snapshots and rehearsal copies are clones on macOS APFS and on Linux btrfs and XFS (reflink), and take almost no extra space. On Windows with Python 3.12 or newer, ReFS and Dev Drive volumes (from Windows 11 24H2) clone as well. Linux ext4 and Windows NTFS cannot clone, so each copy takes its full size; on a tight disk, make fewer snapshots and rehearsal copies.
+**How much a copy takes depends on the file system.** Snapshots and rehearsal copies are clones on macOS APFS and on Linux btrfs and XFS (reflink), and take almost no extra space. On Windows with Python 3.12 or newer, ReFS and Dev Drive volumes (from Windows 11 24H2) clone as well. Linux ext4 and Windows NTFS cannot clone, so each copy takes its full size; on a tight disk, make fewer snapshots and rehearsal copies. On Windows, repairs and derives also copy the partitions they check out instead of hard-linking them (Windows cannot make a linked file read-only to protect it), so those partitions take extra space while they are rewritten.
 
 ## Environment variables {#environment}
 
@@ -149,7 +149,6 @@ DuckDB spills what exceeds a limit to its temporary directory, which is slower b
 | `CNE_CONFIG` | Config path, lower precedence than `--config` |
 | `CNE_LOG_DIR` | Command log directory, default `{data.root}/logs`. Log files are named `cne-<command>-<UTC time>-<pid>.log` |
 | `CNE_RATE_LIMIT_ROOT` | Directory of the shared pacing, cooldown, and budget ledgers |
-| `CNE_PUSH2_PAUSED=1` | Pause EastMoney push2 requests locally, the same as `[sources.eastmoney] push2_paused` |
 | `CNE_SOURCE_VANTAGE` | Override `[source_health].vantage` for one run |
 | `CNE_SCHEDULER_LOCK_DIR`, `CNE_LOCK_DIR` | Scheduler lock directory, default `{data.root}/locks` |
 | `EQUITYLAKE_EXTENSION_DIR`, `EQUITYLAKE_EXTENSION_MIRROR` | A local directory or mirror for the DuckDB extensions the catalog needs, when the official extension site is unreachable |

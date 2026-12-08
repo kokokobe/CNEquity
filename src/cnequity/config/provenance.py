@@ -14,7 +14,6 @@ _RECORDED_SOURCES = frozenset(DEFAULT_SOURCE_INTERVALS) | {
     "baostock",
     "eastmoney",
     "eastmoney_dc",
-    "eastmoney_push2",
     "tdx_protocol",
     "ths_official",
     "tushare",
@@ -42,6 +41,7 @@ def run_configuration(config) -> dict:
         "run_failure_window_hours": getattr(config, "run_failure_window_hours", None),
         "run_failure_streak": getattr(config, "run_failure_streak", None),
         "margin_trading_source": getattr(config, "margin_trading_source", None),
+        "financial_statements_source": getattr(config, "financial_statements_source", None),
         "adj_factors_source": getattr(config, "adj_factors_source", None),
         "sources": {
             name: bool(enabled)
@@ -55,7 +55,6 @@ def run_configuration(config) -> dict:
         },
         "tdx_enabled": bool(getattr(config, "tdx_enabled", False)),
         "tushare_configured": bool(getattr(config, "tushare_token", None)),
-        "eastmoney_push2_paused": bool(getattr(config, "eastmoney_push2_paused", False)),
         "keep_generations": revision_keep(config),
         "keep_days": revision_keep_days(config),
         "duckdb": resources,

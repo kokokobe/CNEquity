@@ -30,7 +30,7 @@ def test_repeated_failures_stop_after_the_limit(monkeypatch):
         raise RuntimeError("https://d.10jqka.com.cn/v6/line/hs_%s failed" % symbol)
 
     monkeypatch.setattr("cnequity.domain.market_profile.serves", lambda _source, _symbol: True)
-    monkeypatch.setattr("cnequity.adapters.ths.stock_bars.fetch_stock_bars", always_fails)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.ths.fetch_stock_bars", always_fails)
     monkeypatch.setattr(gapfill, "_stage_daily_gap_batch", lambda *a, **k: 0)
 
     result = gapfill._gapfill_missing_keys_via_ths(
@@ -59,7 +59,7 @@ def test_a_success_resets_the_failure_run(monkeypatch):
         return [{"symbol": symbol, "trade_date": date(2026, 11, 20), "close": 1.0}]
 
     monkeypatch.setattr("cnequity.domain.market_profile.serves", lambda _source, _symbol: True)
-    monkeypatch.setattr("cnequity.adapters.ths.stock_bars.fetch_stock_bars", flaky)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.ths.fetch_stock_bars", flaky)
     monkeypatch.setattr(gapfill, "_stage_daily_gap_batch", lambda *a, **k: 1)
 
     result = gapfill._gapfill_missing_keys_via_ths(

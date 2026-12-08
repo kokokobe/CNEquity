@@ -7,8 +7,9 @@ from pathlib import Path
 
 import polars as pl
 
-from cnequity.adapters.tdx_protocol.client import INDEX_SYMBOLS, normalize_with_source
 from cnequity.config import Config
+from cnequity.datasets.index_bars.source import INDEX_SYMBOLS, fetch_index_bars
+from cnequity.domain.schemas import normalize_with_source
 from cnequity.orchestrator.registry import register_step
 from cnequity.run_scope import backfill_of
 from cnequity.steps.bars import bar_scope, qmt
@@ -98,7 +99,6 @@ def step_index_bars(config: Config, trade_date: date, run_id: str, context: dict
         rate_limit=rl,
         backfill=backfill_of(config).active,
         config=config,
-        allow_partial=True,
     )
     df = normalize_with_source(df, "tdx_protocol")
     missing = _index_bar_missing_keys(config, df, start, end)
@@ -295,7 +295,7 @@ def sweep_stock_bars_planned(
     batch_size: int = 50,
 ) -> list[str]:
     """Sweep a per-symbol plan, batching writes. Returns failed symbols."""
-    from cnequity.adapters.ths.stock_bars import fetch_stock_bars
+    from cnequity.datasets.daily_bars.ths import fetch_stock_bars
 
     rows: list[dict] = []
     batch: list[str] = []
@@ -344,11 +344,11 @@ def _delisted_universe(config: Config, start: date, end: date) -> list[str]:
     snapshot lost — the survivorship gap, 16.8% of the cross-section on
     2016-06-30 and still 6.0% on 2020-06-30.
     """
-    from cnequity.adapters.baostock._session import _finish_session, _login, import_baostock
-    from cnequity.adapters.baostock.access import hold_baostock_connection
-    from cnequity.adapters.baostock.delisted_bars import roster_on
+    from cnequity.datasets.daily_bars.baostock_delisted import roster_on
     from cnequity.domain.http_policy import SourceCoolingDown
     from cnequity.query.parquet_scan import scan_parquet_root
+    from cnequity.sources.baostock.access import hold_baostock_connection
+    from cnequity.sources.baostock.session import _finish_session, _login, import_baostock
 
     bars_root = config.curated_root / "daily_bars"
     bars = scan_parquet_root(bars_root, partition_col="trade_date", hive=False, traded_only=True)
@@ -403,7 +403,7 @@ def step_daily_bars_delisted(config: Config, trade_date: date, run_id: str, cont
     """
     import polars as pl
 
-    from cnequity.adapters.baostock.delisted_bars import fetch_delisted_bars
+    from cnequity.datasets.daily_bars.baostock_delisted import fetch_delisted_bars
     from cnequity.domain.schemas import data_version_for, with_provenance
     from cnequity.storage import StagingWriter
 

@@ -314,7 +314,7 @@ def test_an_outage_fill_reads_datacenter_including_beijing(tmp_path, monkeypatch
         return _dc_frame(symbols + ["300999.SZ"], _OUTAGE)  # an extra name is ignored
 
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter", _dc
+        "cnequity.datasets.valuation_metrics.eastmoney_datacenter.fetch_valuation_datacenter", _dc
     )
     written: list[pl.DataFrame] = []
 
@@ -325,7 +325,7 @@ def test_an_outage_fill_reads_datacenter_including_beijing(tmp_path, monkeypatch
 
     monkeypatch.setattr(fundamentals, "write_fetched", _write)
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.valuation.fetch_valuation_history",
+        "cnequity.datasets.valuation_metrics.baostock.fetch_valuation_history",
         lambda *a, **k: pytest.fail("the outage fill must not ask baostock"),
     )
 
@@ -351,7 +351,7 @@ def test_an_incomplete_outage_fill_retains_valid_rows_and_gap(tmp_path, monkeypa
         ~((pl.col("symbol") == "920571.BJ") & (pl.col("trade_date") == date(2026, 9, 24)))
     )
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter",
+        "cnequity.datasets.valuation_metrics.eastmoney_datacenter.fetch_valuation_datacenter",
         lambda *a, **k: partial,
     )
     written = []
@@ -387,7 +387,9 @@ def test_the_ordinary_backfill_does_not_ask_baostock_for_beijing_names(tmp_path,
         asked.extend(batch)
         return _dc_frame(batch, [date(2026, 9, 14)]), []
 
-    monkeypatch.setattr("cnequity.adapters.baostock.valuation.fetch_valuation_history", _fetch)
+    monkeypatch.setattr(
+        "cnequity.datasets.valuation_metrics.baostock.fetch_valuation_history", _fetch
+    )
     monkeypatch.setattr(
         fundamentals, "write_fetched", lambda *a, **k: {"rows_read": 2, "rows_written": 2}
     )
@@ -398,83 +400,30 @@ def test_the_ordinary_backfill_does_not_ask_baostock_for_beijing_names(tmp_path,
     assert "failed_symbols" not in out
 
 
-# ---- daily push2 → datacenter fallback -----------------------------------------
+# ---- daily read: the datacenter only --------------------------------------------
 
 
-def test_daily_valuation_reads_datacenter_first(tmp_path, monkeypatch):
-    from cnequity.adapters.eastmoney import valuation
+def test_daily_valuation_reads_the_datacenter(tmp_path, monkeypatch):
+    from cnequity.datasets.valuation_metrics import eastmoney_datacenter as vd
 
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter",
+        vd,
+        "fetch_valuation_datacenter",
         lambda d, *a, **k: _dc_frame(["600000.SH", "920571.BJ"], [d]),
     )
-    monkeypatch.setattr(
-        valuation,
-        "_fetch_valuation_push2",
-        lambda *a, **k: pytest.fail("push2 must not be asked while datacenter answers"),
-    )
-    df = valuation.fetch_valuation_metrics(date(2026, 9, 28), config=_lake(tmp_path))
+    df = vd.fetch_valuation_metrics(date(2026, 9, 28), config=_lake(tmp_path))
     assert df.height == 2
     assert set(df["source"]) == {"eastmoney_datacenter"}
 
 
-def test_daily_valuation_falls_back_to_push2_when_datacenter_has_nothing(tmp_path, monkeypatch):
-    """datacenter may not have published the session yet at run time."""
-    from cnequity.adapters.eastmoney import valuation
-
-    monkeypatch.setattr(valuation, "last_closed_session", lambda: date(2026, 9, 28))
-    monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter",
-        lambda *a, **k: _dc_frame([], []),
-    )
-    monkeypatch.setattr(
-        valuation, "_fetch_valuation_push2", lambda d, **k: _dc_frame(["600000.SH"], [d])
-    )
-    df = valuation.fetch_valuation_metrics(date(2026, 9, 28), config=_lake(tmp_path))
-    assert df["symbol"].to_list() == ["600000.SH"]
-    assert "source" not in df.columns  # the step stamps push2 rows "eastmoney"
-
-
-@pytest.mark.parametrize("live_session", [date(2026, 9, 29), None], ids=["later", "open"])
-def test_daily_valuation_never_stamps_the_live_snapshot_on_another_session(
-    tmp_path, monkeypatch, live_session
-):
-    """A catch-up over 07-16..07-24 once wrote one live push2 snapshot to every day."""
-    from cnequity.adapters.eastmoney import valuation
+def test_an_unpublished_session_is_a_source_gap(tmp_path, monkeypatch):
+    """The datacenter may not have published the session yet at run time."""
+    from cnequity.datasets.valuation_metrics import eastmoney_datacenter as vd
     from cnequity.orchestrator.outcomes import SourceUnavailableError
 
-    monkeypatch.setattr(valuation, "last_closed_session", lambda: live_session)
-    monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter",
-        lambda *a, **k: _dc_frame([], []),
-    )
-    monkeypatch.setattr(
-        valuation,
-        "_fetch_valuation_push2",
-        lambda *a, **k: pytest.fail("push2 describes the live session only"),
-    )
+    monkeypatch.setattr(vd, "fetch_valuation_datacenter", lambda *a, **k: _dc_frame([], []))
     with pytest.raises(SourceUnavailableError, match="no valuation for 2026-09-28"):
-        valuation.fetch_valuation_metrics(date(2026, 9, 28), config=_lake(tmp_path))
-
-
-def test_daily_valuation_keeps_datacenter_error_when_push2_fails_too(tmp_path, monkeypatch):
-    from cnequity.adapters.eastmoney import valuation
-    from cnequity.adapters.eastmoney.em_auth import Push2PausedError
-
-    monkeypatch.setattr(valuation, "last_closed_session", lambda: date(2026, 9, 28))
-
-    def _dc(*a, **k):
-        raise RuntimeError("datacenter 502")
-
-    def _push2(*a, **k):
-        raise Push2PausedError("paused")
-
-    monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter", _dc
-    )
-    monkeypatch.setattr(valuation, "_fetch_valuation_push2", _push2)
-    with pytest.raises(RuntimeError, match="datacenter 502"):
-        valuation.fetch_valuation_metrics(date(2026, 9, 28), config=_lake(tmp_path))
+        vd.fetch_valuation_metrics(date(2026, 9, 28), config=_lake(tmp_path))
 
 
 def test_a_datacenter_day_counts_as_an_eastmoney_day(tmp_path):
@@ -513,7 +462,7 @@ def test_an_outage_fill_only_fills_sessions_the_lake_lacks(tmp_path, monkeypatch
         "cnequity.storage.repairs.valuation_orphans.purge_valuation_orphan_symbols", lambda _cfg: {}
     )
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter",
+        "cnequity.datasets.valuation_metrics.eastmoney_datacenter.fetch_valuation_datacenter",
         lambda *a, **k: _dc_frame(symbols, _OUTAGE),
     )
     written: list[pl.DataFrame] = []
@@ -556,7 +505,7 @@ def test_the_daily_run_reads_back_missed_sessions(tmp_path, monkeypatch):
         return _dc_frame(symbols, [date(2026, 9, 22), date(2026, 9, 23)])
 
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter", _dc
+        "cnequity.datasets.valuation_metrics.eastmoney_datacenter.fetch_valuation_datacenter", _dc
     )
     monkeypatch.setattr(
         fundamentals, "write_fetched", lambda *a, **k: {"rows_read": 4, "rows_written": 4}
@@ -580,7 +529,7 @@ def test_no_gap_means_no_extra_request(tmp_path, monkeypatch):
 
     cfg, symbols = _gap_lake(tmp_path)
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter",
+        "cnequity.datasets.valuation_metrics.eastmoney_datacenter.fetch_valuation_datacenter",
         lambda *a, **k: pytest.fail("no missed session, no read-back"),
     )
     monkeypatch.setattr(
@@ -600,7 +549,7 @@ def test_a_failed_read_back_does_not_block_the_day(tmp_path, monkeypatch):
         raise RuntimeError("datacenter 502")
 
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.valuation_datacenter.fetch_valuation_datacenter", _dc
+        "cnequity.datasets.valuation_metrics.eastmoney_datacenter.fetch_valuation_datacenter", _dc
     )
     monkeypatch.setattr(
         fundamentals, "run_incremental_fetched", lambda *a, **k: {"rows_written": 2}

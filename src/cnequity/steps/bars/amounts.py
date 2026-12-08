@@ -131,7 +131,7 @@ def _supplement_bj_amounts_from_tdx(
     ``deferred_symbols`` names rows a later pass (baostock, for delisted 沪深
     names) will retry, so the unserved/unavailable findings do not claim them.
     """
-    from cnequity.adapters.tdx_protocol.client import fetch_daily_bars
+    from cnequity.datasets.daily_bars.tdx import fetch_daily_bars
 
     symbols = sorted(set(merged.get_column("symbol").to_list()))
     if not symbols:
@@ -326,7 +326,7 @@ def _supplement_null_amounts_from_baostock(
     be describing the same session — prices within half a cent, volume within
     one lot — before the field moves, and the stored price and volume stay.
     """
-    from cnequity.adapters.baostock.delisted_bars import fetch_delisted_bars
+    from cnequity.datasets.daily_bars.baostock_delisted import fetch_delisted_bars
 
     findings: list[dict] = []
     if frame.is_empty() or not symbols:
@@ -584,7 +584,7 @@ def _supplement_bse_tip_amounts(
     if not bse_symbols or not config.sources.get("bse", False):
         return merged, []
 
-    from cnequity.adapters.bse.daily_quotes import fetch_daily_quotes
+    from cnequity.datasets.daily_bars.bse import fetch_daily_quotes
 
     try:
         bse = fetch_daily_quotes(trade_date, symbols=bse_symbols, config=config)

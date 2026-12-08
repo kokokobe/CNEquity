@@ -188,8 +188,8 @@ def _demo_config(
 
 
 def _probe_tdx(cfg: Config) -> None:
-    from cnequity.adapters.tdx_protocol.client import _quotes_client
-    from cnequity.adapters.tdx_protocol.session import close_quotes_client
+    from cnequity.sources.tdx_protocol.client import _quotes_client
+    from cnequity.sources.tdx_protocol.session import close_quotes_client
 
     t0 = time.perf_counter()
     click.echo(_("Probing TDX hosts (the first server to connect wins)…"))
@@ -244,7 +244,8 @@ def _holds_sample_lake(data_root: Path) -> bool:
 
 
 def _write_demo_instruments(cfg: Config, symbols: list[str]) -> list[str]:
-    from cnequity.adapters.tdx_protocol.client import fetch_instruments, normalize_with_source
+    from cnequity.datasets.instruments.tdx import fetch_instruments
+    from cnequity.domain.schemas import normalize_with_source
 
     click.echo(
         _("Fetching the full symbol list, then keeping only the {value} demo symbols…").format(
@@ -495,7 +496,7 @@ def _run_intraday_demo(cfg: Config, engine, symbols: list[str], end: date, days:
     240-bar session visible, not to seed anything. The source only keeps ~95
     trading days of 1m, so the window is clamped to what the demo asks for.
     """
-    from cnequity.adapters.tdx_protocol.minute_bars import bars_per_session
+    from cnequity.datasets.minute_bars.source import bars_per_session
 
     intraday_days = min(days, 5)
     start = _start_for_days(cfg, end, intraday_days)

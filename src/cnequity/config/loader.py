@@ -40,6 +40,8 @@ from cnequity.run_scope import (
 
 logger = logging.getLogger(__name__)
 
+#: `[financial_statement_items].statements`: which collection writes the statement items.
+FINANCIAL_STATEMENT_SOURCES = frozenset({"dmsk", "f10"})
 DEFAULT_WORKERS = 8
 DEFAULT_BATCH_SIZE = 100
 DEFAULT_MAX_RETRIES = 3
@@ -163,7 +165,7 @@ class Config:
     qmt_bridge_volume_unit: str = "auto"
     sources: dict[str, bool] = field(default_factory=dict)
     source_intervals: dict[str, float] = field(default_factory=dict)
-    # Optional HTTP(S) proxy for EastMoneyClient (e.g. mainland egress for push2his).
+    # Optional HTTP(S) proxy for EastMoneyClient (a mainland egress).
     # Env HTTPS_PROXY / HTTP_PROXY still work when this is unset.
     # Hidden from repr like the credentials below: a proxy URL can carry
     # user:password.
@@ -278,6 +280,12 @@ class Config:
     # exactly on every compared field and carries more securities, but SSE does
     # not publish 融券余额, so `short_balance` is null on SH rows there.
     margin_trading_source: str = "exchange"
+    # Which collection writes the statement items of `financial_statement_items`:
+    # "dmsk" (EastMoney's results and DMSK reports, the old path; F10 meanwhile
+    # adds only the items DMSK never had and reports how it agrees on the rest)
+    # or "f10" (EastMoney's F10 statements; the results report keeps only the
+    # per-share and ratio indicators).
+    financial_statements_source: str = "dmsk"
     adj_factors_source: str = "sina"
     adj_factors_types: list[str] = field(default_factory=lambda: ["hfq"])
     # Recompute each factor step from curated corporate_actions and report the
@@ -388,6 +396,9 @@ class Config:
     raw_archive_datasets: list[str] = field(default_factory=list)
     raw_archive_compression: str = "gzip"
     raw_archive_max_payload_bytes: int | None = 32 * 1024 * 1024
+    # `cne run maintain` packs archive days at least this old into two Parquet
+    # files each (storage/raw_pack.py); 0 leaves every day as loose files.
+    raw_archive_pack_after_days: int = 7
     # How long a source-empty observation may suppress another expensive
     # per-symbol retry.  The evidence is still invalidated by instrument /
     # status identity changes; this TTL is only a bound on a quiet source.
@@ -400,10 +411,10 @@ class Config:
     # Probe keys this deployment's network cannot reach at all. They are still
     # measured and reported, but under `not_applicable` rather than as SLO
     # failures: a source that is absent is not a source that is degraded, and a
-    # gate held open on one never closes. An egress whose IP EastMoney push2 has
-    # banned lists its probes here while the ban lasts — the same host behind a
-    # proxy onto an unbanned IP does not, which is exactly why this is declared
-    # rather than inferred.
+    # gate held open on one never closes. An egress whose IP a source has banned
+    # lists its probes here while the ban lasts — the same host behind a proxy
+    # onto an unbanned IP does not, which is exactly why this is declared rather
+    # than inferred.
     slo_unreachable_sources: tuple[str, ...] = ()
     # "off" | "shadow" | "block".  The audit runs after compact, so it has
     # never been able to stop bad data reaching curated; "shadow" records what
@@ -412,27 +423,6 @@ class Config:
     audit_gate: str = "shadow"
     # Full offline candidate audit; independent of post-publication run status.
     publication_gate: str = "off"
-    # Keep new compatibility options at the end for the same reason. If an
-    # explicit proxy fails only for push2his, this permits one retry without
-    # proxy/environment routing; default-off avoids bypassing mandatory proxy
-    # policies in existing deployments.
-    eastmoney_direct_fallback: bool = False
-    # Refuse every push2 / push2his / push2delay request before it is sent.
-    # push2 bans an egress IP that crawls it too hard, and a daily run that
-    # keeps knocking may keep the ban alive; this lets the IP rest while the
-    # affected datasets fail fast exactly as they do under the ban.
-    eastmoney_push2_paused: bool = False
-    # After the first push2 refusal (403/429/5xx, a dropped connection, a
-    # timeout), refuse every push2 request, on every host, until local
-    # midnight. A failover to the backup hosts is what spread the 2026-09 ban.
-    eastmoney_push2_breaker: bool = True
-    # Hard cap on push2 requests per local day, across processes; 0 = no cap.
-    # Size a deployment from its own ledger, not from another lake's counts.
-    eastmoney_push2_daily_budget: int = 150
-    # Serve every full-market clist caller (instruments list_date, valuation,
-    # fund_flow, the clist bar fallback) from one union-field sweep per
-    # closed market session instead of one sweep each.
-    eastmoney_push2_shared_snapshot: bool = True
     # datacenter-web: breaker trips after this many refusals in a row (403/429/
     # 5xx, a refused/reset/dropped connection; not a slow-report timeout), or at
     # once on "busy" through every backoff. It serves most EastMoney datasets.
@@ -446,9 +436,9 @@ class Config:
     # without a cap. Set a cap from measured usage, not a guess: backfills of the
     # large reports legitimately need thousands.
     eastmoney_datacenter_daily_budget: int = 0
-    # Optional egress-wide cap across push2 and datacenter; 0 = observe only.
+    # Optional egress-wide cap on every guarded EastMoney request; 0 = observe only.
     eastmoney_daily_budget: int = 0
-    # Deno binary for the 同花顺 hexin-v token (adapters/ths/hexin.py); None
+    # Deno binary for the 同花顺 hexin-v token (sources/ths_hexin.py); None
     # finds it on PATH or in the usual install locations.
     ths_js_runtime: str | None = None
     # Generations kept after ``cne backfill`` and ``cne run daily``. Matches
@@ -458,9 +448,10 @@ class Config:
     # days (0: no limit). The current revision and held ones always stay.
     revision_keep_days: int = DEFAULT_KEEP_DAYS
     # [storage.free_space]: below warn_gb retention keeps one day and `run
-    # maintain` reports it; below stop_gb nothing is fetched or published. 0 is off.
-    free_space_warn_gb: float = 50.0
-    free_space_stop_gb: float = 10.0
+    # maintain` reports it; below stop_gb nothing is fetched or published. 0 is off;
+    # None ("auto") scales with the disk, see storage.free_space.
+    free_space_warn_gb: float | None = None
+    free_space_stop_gb: float | None = None
     # Hosts that use ``eastmoney_proxy`` (a name also covers its subdomains);
     # the others connect directly. Empty sends every EastMoney host through it.
     eastmoney_proxy_hosts: tuple[str, ...] = ()
@@ -504,7 +495,7 @@ class Config:
     def rate_limit(self, source: str) -> None:
         self._validate_source_limits()
         if self._rate_limiters is None:
-            from cnequity.adapters.throttle import SourceRateLimiters
+            from cnequity.sources.throttle import SourceRateLimiters
 
             self._rate_limiters = SourceRateLimiters(self)
         self._rate_limiters.wait(source)  # type: ignore[union-attr]
@@ -513,7 +504,7 @@ class Config:
         """Share a source cooling-off deadline with all local processes."""
         self._validate_source_limits()
         if self._rate_limiters is None:
-            from cnequity.adapters.throttle import SourceRateLimiters
+            from cnequity.sources.throttle import SourceRateLimiters
 
             self._rate_limiters = SourceRateLimiters(self)
         limiters = self._rate_limiters
@@ -527,7 +518,7 @@ class Config:
         """Hold one in-flight slot for an upstream request, without pacing it."""
         self._validate_source_limits()
         if self._rate_limiters is None:
-            from cnequity.adapters.throttle import SourceRateLimiters
+            from cnequity.sources.throttle import SourceRateLimiters
 
             self._rate_limiters = SourceRateLimiters(self)
         limiters = self._rate_limiters
@@ -552,7 +543,7 @@ class Config:
         """
         self._validate_source_limits()
         if self._rate_limiters is None:
-            from cnequity.adapters.throttle import SourceRateLimiters
+            from cnequity.sources.throttle import SourceRateLimiters
 
             self._rate_limiters = SourceRateLimiters(self)
         limiters = self._rate_limiters
@@ -657,6 +648,11 @@ class Config:
         # ``announcement_index`` rows, so the wire capture that backs it is the
         # announcement one. Archiving it again would store the same CNINFO
         # pages twice under two dataset names.
+        if dataset == "margin_trading":
+            # The EastMoney path is on the core source protocol (stage 4): its
+            # pages (about nine a day) are kept so a parser change is replayed
+            # offline. The exchange path keeps nothing yet.
+            return self.margin_trading_source == "eastmoney"
         return dataset in {
             "announcement_index",
             "financial_statement_items",
@@ -842,11 +838,6 @@ def _optional_date(value) -> date | None:
     if isinstance(value, date):
         return value
     return date.fromisoformat(str(value))
-
-
-def push2_paused_by_env() -> bool:
-    """Whether ``CNE_PUSH2_PAUSED`` forces push2 off, ahead of the config file."""
-    return os.environ.get("CNE_PUSH2_PAUSED", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 _WARNED_LEGACY_ROOTS: set[Path] = set()
@@ -1095,12 +1086,7 @@ def load_config(path: str | Path) -> Config:
     sources: dict[str, bool] = {}
     source_intervals: dict[str, float] = {}
     eastmoney_proxy: str | None = None
-    eastmoney_direct_fallback = False
     eastmoney_proxy_hosts: tuple[str, ...] = ()
-    eastmoney_push2_paused = False
-    eastmoney_push2_breaker = True
-    eastmoney_push2_daily_budget = 150
-    eastmoney_push2_shared_snapshot = True
     eastmoney_datacenter_breaker = True
     eastmoney_datacenter_breaker_strikes = 3
     eastmoney_news_breaker = True
@@ -1112,10 +1098,6 @@ def load_config(path: str | Path) -> Config:
     datacenter_interval = 1.0
     datacenter_concurrency: object = 2
     ths_js_runtime: str | None = None
-    # push2's own pacing lane (source "eastmoney_push2"): one request in flight,
-    # one every few seconds. A ~60-page sweep takes ~4 minutes this way.
-    push2_interval = 4.0
-    push2_concurrency: object = 1
     eastmoney_timeout_sec = 15.0
     baostock_batch_size = 20
     baostock_batch_rest_seconds = 120.0
@@ -1163,20 +1145,6 @@ def load_config(path: str | Path) -> Config:
                 eastmoney_proxy = str(val["proxy"]).strip() or None
             if name == "eastmoney" and val.get("proxy_hosts") is not None:
                 eastmoney_proxy_hosts = _parse_proxy_hosts(val["proxy_hosts"])
-            if name == "eastmoney" and val.get("direct_fallback") is not None:
-                eastmoney_direct_fallback = bool(val["direct_fallback"])
-            if name == "eastmoney" and val.get("push2_paused") is not None:
-                eastmoney_push2_paused = bool(val["push2_paused"])
-            if name == "eastmoney" and val.get("push2_breaker") is not None:
-                eastmoney_push2_breaker = bool(val["push2_breaker"])
-            if name == "eastmoney" and val.get("push2_daily_budget") is not None:
-                eastmoney_push2_daily_budget = int(val["push2_daily_budget"])
-            if name == "eastmoney" and val.get("push2_shared_snapshot") is not None:
-                eastmoney_push2_shared_snapshot = bool(val["push2_shared_snapshot"])
-            if name == "eastmoney" and val.get("push2_min_interval_seconds") is not None:
-                push2_interval = val["push2_min_interval_seconds"]
-            if name == "eastmoney" and val.get("push2_max_concurrency") is not None:
-                push2_concurrency = val["push2_max_concurrency"]
             if name == "eastmoney" and val.get("datacenter_breaker") is not None:
                 eastmoney_datacenter_breaker = bool(val["datacenter_breaker"])
             if name == "eastmoney" and val.get("datacenter_breaker_strikes") is not None:
@@ -1221,9 +1189,7 @@ def load_config(path: str | Path) -> Config:
                     ths_official_backfill_enabled = bool(val["backfill"])
         else:
             sources[name] = bool(val)
-    # An explicit [sources.eastmoney_push2] or source_concurrency entry wins.
-    source_intervals.setdefault("eastmoney_push2", push2_interval)
-    source_concurrency.setdefault("eastmoney_push2", push2_concurrency)  # type: ignore[arg-type]
+    # An explicit [sources.eastmoney_dc] or source_concurrency entry wins.
     source_intervals.setdefault("eastmoney_dc", datacenter_interval)
     source_concurrency.setdefault("eastmoney_dc", datacenter_concurrency)  # type: ignore[arg-type]
     # 同花顺 data pages (money-flow fallback): one page every 3 s. Its list pages
@@ -1236,10 +1202,6 @@ def load_config(path: str | Path) -> Config:
     source_intervals.setdefault("cni", 1.0)
     source_concurrency.setdefault("sw", 1)
     source_concurrency.setdefault("cni", 1)
-    # The scheduler's late stale-only pass sets this so it never touches push2.
-    if push2_paused_by_env():
-        eastmoney_push2_paused = True
-
     daily_waves: list[WaveConfig] = []
     for wave in raw.get("job", {}).get("daily", {}).get("waves", []):
         daily_waves.append(
@@ -1319,6 +1281,13 @@ def load_config(path: str | Path) -> Config:
     on_demand = raw.get("on_demand", {})
     adj_raw = raw.get("adj_factors", {})
     margin_raw = raw.get("margin_trading", {})
+    fsi_raw = raw.get("financial_statement_items", {})
+    statements_source = str(fsi_raw.get("statements", "dmsk"))
+    if statements_source not in FINANCIAL_STATEMENT_SOURCES:
+        raise ConfigError(
+            "[financial_statement_items].statements must be one of "
+            f"{sorted(FINANCIAL_STATEMENT_SOURCES)}, got {statements_source!r}"
+        )
     sentiment_raw = raw.get("sentiment", {})
     failover_raw = raw.get("failover", {})
     exchange_audit_raw = raw.get("exchange_audit", {})
@@ -1329,6 +1298,13 @@ def load_config(path: str | Path) -> Config:
     raw_archive_raw = raw.get("raw_archive", {})
     if not isinstance(raw_archive_raw, dict):
         raw_archive_raw = {}
+    pack_after_days = raw_archive_raw.get("pack_after_days", 7)
+    if (
+        isinstance(pack_after_days, bool)
+        or not isinstance(pack_after_days, int)
+        or pack_after_days < 0
+    ):
+        raise ValueError("[raw_archive].pack_after_days must be an integer >= 0")
     failover_datasets: list[FailoverDatasetSpec] = []
     for item in failover_raw.get("datasets", []):
         failover_datasets.append(
@@ -1373,12 +1349,16 @@ def load_config(path: str | Path) -> Config:
     if not isinstance(free_space_raw, dict):
         raise ValueError("[storage.free_space] must be a table")
     free_space_gb = {}
-    for key, default in (("warn_gb", 50.0), ("stop_gb", 10.0)):
-        value = free_space_raw.get(key, default)
+    for key in ("warn_gb", "stop_gb"):
+        value = free_space_raw.get(key, "auto")
+        if value == "auto":
+            free_space_gb[key] = None
+            continue
         if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
-            raise ValueError(f"[storage.free_space].{key} must be a number >= 0")
+            raise ValueError(f'[storage.free_space].{key} must be "auto" or a number >= 0')
         free_space_gb[key] = float(value)
-    if free_space_gb["warn_gb"] and free_space_gb["stop_gb"] > free_space_gb["warn_gb"]:
+    warn_gb, stop_gb = free_space_gb["warn_gb"], free_space_gb["stop_gb"]
+    if warn_gb and stop_gb is not None and stop_gb > warn_gb:
         raise ValueError("[storage.free_space].stop_gb must not be above warn_gb")
     storage_publish = storage_raw.get("publish", "generation")
     if storage_publish not in ("generation", "catalog"):
@@ -1429,6 +1409,7 @@ def load_config(path: str | Path) -> Config:
         raw_archive_enabled=bool(raw_archive_raw.get("enabled", True)),
         raw_archive_datasets=[str(item) for item in raw_archive_raw.get("datasets", [])],
         raw_archive_compression=str(raw_archive_raw.get("compression", "gzip")),
+        raw_archive_pack_after_days=pack_after_days,
         raw_archive_max_payload_bytes=(
             int(raw_archive_raw["max_payload_bytes"])
             if raw_archive_raw.get("max_payload_bytes") is not None
@@ -1461,12 +1442,7 @@ def load_config(path: str | Path) -> Config:
         sources=sources,
         source_intervals=source_intervals,
         eastmoney_proxy=eastmoney_proxy,
-        eastmoney_direct_fallback=eastmoney_direct_fallback,
         eastmoney_proxy_hosts=eastmoney_proxy_hosts,
-        eastmoney_push2_paused=eastmoney_push2_paused,
-        eastmoney_push2_breaker=eastmoney_push2_breaker,
-        eastmoney_push2_daily_budget=eastmoney_push2_daily_budget,
-        eastmoney_push2_shared_snapshot=eastmoney_push2_shared_snapshot,
         eastmoney_datacenter_breaker=eastmoney_datacenter_breaker,
         eastmoney_datacenter_breaker_strikes=eastmoney_datacenter_breaker_strikes,
         eastmoney_news_breaker=eastmoney_news_breaker,
@@ -1529,6 +1505,7 @@ def load_config(path: str | Path) -> Config:
         query_scan_budget_rows=scan_budget,
         logging=parse_logging(raw.get("logging", {})),
         margin_trading_source=str(margin_raw.get("source", "exchange")),
+        financial_statements_source=statements_source,
         adj_factors_source=str(adj_raw.get("source", "sina")),
         adj_factors_types=list(adj_raw.get("adjust_types", ["hfq"])),
         adj_factors_crosscheck_enabled=bool(adj_raw.get("crosscheck_enabled", True)),
@@ -1858,7 +1835,7 @@ def validate_config(cfg: Config) -> list[str]:
     if cfg.trade_ticks_fetch_workers < 1:
         errors.append("[trade_ticks].fetch_workers must be >= 1")
 
-    from cnequity.adapters.futures_exchange import SUPPORTED_EXCHANGES
+    from cnequity.datasets.derivatives import SUPPORTED_EXCHANGES
 
     for exchange in cfg.futures_exchanges:
         if exchange not in SUPPORTED_EXCHANGES:

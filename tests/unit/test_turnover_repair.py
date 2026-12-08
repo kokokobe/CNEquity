@@ -56,37 +56,6 @@ def test_peer_review_corroborates_whole_bars_and_preserves_conflicts():
     assert em["close"].to_list() == [18.26]
 
 
-def test_opted_in_peer_review_publishes_matching_source_whole_row(lake, monkeypatch):
-    import cnequity.adapters.baostock.delisted_bars as delisted
-    import cnequity.adapters.eastmoney.bars as eastmoney
-    import cnequity.adapters.exchange.turnover_prices as exchange
-    import cnequity.adapters.tdx_protocol.client as tdx
-
-    monkeypatch.setattr(
-        exchange, "fetch_exchange_turnover_prices", lambda *a, **k: (pl.DataFrame(), [])
-    )
-    monkeypatch.setattr(tdx, "fetch_daily_bars", lambda *a, **k: pl.DataFrame())
-
-    set_run_flags(lake, turnover_peer_review=True)
-    fresh = _row("600217.SH", volume=500099, amount=9300000.0, close=18.4)
-    plain = {k: v for k, v in fresh.items() if k not in {"source", "data_version", "fetched_at"}}
-    monkeypatch.setattr(delisted, "fetch_delisted_bars", lambda *a, **k: ([plain], []))
-    monkeypatch.setattr(
-        eastmoney,
-        "fetch_daily_bars",
-        lambda *a, **k: pl.DataFrame(
-            [
-                {**plain, "volume": 500000},
-            ]
-        ),
-    )
-    result = bars.repair_daily_bar_turnover(lake, DAY, DAY, "peer-repair", None)
-    assert result["context_updates"]["audit_findings"][0]["rows_replaced"] == 1
-    step_compact(lake, DAY, "peer-repair", {})
-    row = load("daily_bars", config=lake).filter(pl.col("symbol") == "600217.SH").row(0, named=True)
-    assert row["close"] == 18.4 and row["volume"] == 500099 and row["source"] == "baostock"
-
-
 def test_exchange_prices_confirm_whole_bao_bar_without_exchange_turnover():
     stored = pl.DataFrame([_row("A", volume=100, amount=None)])
     fresh = pl.DataFrame([_row("A", volume=5099, amount=93000.0, close=18.4)])
@@ -100,8 +69,8 @@ def test_exchange_prices_confirm_whole_bao_bar_without_exchange_turnover():
 
 
 def test_native_peer_confirms_bao_without_enabling_disabled_http_sources(lake, monkeypatch):
-    import cnequity.adapters.baostock.delisted_bars as delisted
-    import cnequity.adapters.tdx_protocol.client as tdx
+    import cnequity.datasets.daily_bars.baostock_delisted as delisted
+    import cnequity.datasets.daily_bars.tdx as tdx
 
     set_run_flags(lake, turnover_peer_review=True)
     lake.sources = {"eastmoney": False, "exchange": False}
@@ -181,7 +150,7 @@ def test_repair_replaces_only_rows_baostock_confirms(lake, monkeypatch):
             )
         return rows, []
 
-    import cnequity.adapters.baostock.delisted_bars as delisted
+    import cnequity.datasets.daily_bars.baostock_delisted as delisted
 
     monkeypatch.setattr(delisted, "fetch_delisted_bars", fake_fetch)
     before = daily_bars_turnover_defect_findings(lake, DAY, full=True)
@@ -206,7 +175,7 @@ def test_repair_replaces_only_rows_baostock_confirms(lake, monkeypatch):
 
 
 def test_access_limit_keeps_fetched_rows_and_the_next_run_skips_them(lake, monkeypatch):
-    import cnequity.adapters.baostock.delisted_bars as delisted
+    import cnequity.datasets.daily_bars.baostock_delisted as delisted
     from cnequity.domain.http_policy import SourceCoolingDown
 
     calls: list[list[str]] = []
@@ -259,7 +228,7 @@ def test_access_limit_keeps_fetched_rows_and_the_next_run_skips_them(lake, monke
 
 
 def test_a_failed_baostock_session_loses_one_batch_not_the_run(lake, monkeypatch):
-    import cnequity.adapters.baostock.delisted_bars as delisted
+    import cnequity.datasets.daily_bars.baostock_delisted as delisted
 
     def dead(symbols, start, end, *, config=None):
         raise RuntimeError("baostock login exceeded 30.0s deadline")
@@ -272,7 +241,7 @@ def test_a_failed_baostock_session_loses_one_batch_not_the_run(lake, monkeypatch
 
 
 def test_empty_successful_fetch_does_not_report_a_successful_repair(lake, monkeypatch):
-    import cnequity.adapters.baostock.delisted_bars as delisted
+    import cnequity.datasets.daily_bars.baostock_delisted as delisted
 
     monkeypatch.setattr(delisted, "fetch_delisted_bars", lambda *args, **kwargs: ([], []))
     result = bars.repair_daily_bar_turnover(lake, DAY, DAY, "repair-empty", None)

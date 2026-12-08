@@ -9,7 +9,17 @@
    testable on a saved body and replayable from the archive.
 
 A source that pages says what the next request is from the body it got
-(:meth:`Fetcher.pages`); the core does not know any vendor's paging.
+(:meth:`Fetcher.pages`, or :meth:`Source.following` under :func:`gather`); the
+core does not know any vendor's paging. A source whose requests fan out once
+it has seen an answer (a query too large to page through is split by the
+total its first page reports) drives that itself (:meth:`DrivenSource.answer`),
+still sending every request through the fetcher. A body that arrives with status 200 but
+is no answer yet (the server says it is busy, a page it promised comes back
+empty) is judged by the source, which raises :class:`Retry` to have it asked
+again under the policy's attempts.
+
+A source whose requests need more than a plain GET (a session, a proxy, pacing
+shared with other processes) brings its own transport in its :class:`Policy`.
 
 A source that allows it is asked several requests at a time
 (:meth:`Fetcher.fetch_all`, ``Policy.concurrency``). Pacing then counts the
@@ -28,11 +38,9 @@ import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Protocol
+from typing import Any, Protocol
 
 import polars as pl
-
-from equitylake_core.raw import RawArchive
 
 #: Statuses worth asking again for: throttling and the server's own failures.
 RETRYABLE = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -51,6 +59,36 @@ class BudgetExhausted(FetchError):
     """The source's request budget for this run is spent; the rest stays a gap."""
 
 
+class Retry(Exception):
+    """A 200 body that is not an answer yet: ask the same request again.
+
+    Raised by a body check (:meth:`Fetcher.fetch`'s *check*, or
+    :meth:`Source.following` under :func:`gather`); once the policy's attempts
+    are spent the request ends in :class:`FetchError` with this as its reason.
+    """
+
+
+class Archive(Protocol):
+    """Where :class:`Fetcher` keeps every response it receives.
+
+    :class:`equitylake_core.raw.RawArchive` is one; a market with its own
+    archive passes an object with this method. An archive that also has
+    ``fresh(source, key, max_age) -> bytes | None`` (the newest successful
+    answer to *key* no older than *max_age* seconds) lets a request with
+    :attr:`Request.reuse_within` be answered without asking the source.
+    """
+
+    def put(
+        self,
+        source: str,
+        key: str,
+        url: str,
+        params: Mapping[str, str],
+        status: int,
+        body: bytes,
+    ) -> Any: ...
+
+
 @dataclass(frozen=True)
 class Request:
     #: Names the :class:`Policy` to send it under.
@@ -66,6 +104,14 @@ class Request:
     #: The coverage cells, ``(period, entity)``, this request answers: what is
     #: recorded as answered empty when its rows hold none.
     cells: tuple[tuple[str, str], ...] = ()
+    #: Sent as a POST body when given; a GET otherwise. The key must tell two
+    #: bodies apart, because the archive records the key, not the body.
+    body: bytes | None = None
+    #: Seconds an archived answer to this key stays good enough to use instead
+    #: of asking again: for a publisher whose pages change slowly and who
+    #: should not be asked every run. ``None`` always asks. Pages that
+    #: :meth:`Fetcher.walk` follows inherit it.
+    reuse_within: float | None = None
 
     def with_params(self, **changes: str) -> Request:
         merged = {**dict(self.params), **changes}
@@ -76,6 +122,12 @@ class Request:
 class Response:
     status: int
     body: bytes
+
+
+#: ``transport(url, headers, timeout)`` sends a GET. A request with a body is
+#: sent as ``transport(url, headers, timeout, body)``, a POST, so a transport
+#: that is never given one may take three arguments.
+Transport = Callable[..., Response]
 
 
 @dataclass(frozen=True)
@@ -94,14 +146,18 @@ class Policy:
     timeout: float = 60.0
     #: Requests that may be in flight at once in :meth:`Fetcher.fetch_all`.
     concurrency: int = 1
+    #: How this source's requests are sent; ``None`` is the fetcher's own.
+    transport: Transport | None = None
 
 
-Transport = Callable[[str, Mapping[str, str], float], Response]
+def http_transport(
+    url: str, headers: Mapping[str, str], timeout: float, body: bytes | None = None
+) -> Response:
+    """One GET, or a POST of *body*, with the standard library.
 
-
-def http_transport(url: str, headers: Mapping[str, str], timeout: float) -> Response:
-    """One GET with the standard library; a status the server sent is a response, not an error."""
-    request = urllib.request.Request(url, headers={"Accept-Encoding": "gzip", **headers})
+    A status the server sent is a response, not an error.
+    """
+    request = urllib.request.Request(url, data=body, headers={"Accept-Encoding": "gzip", **headers})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as reply:
             body, status = reply.read(), reply.status
@@ -120,20 +176,23 @@ class Fetcher:
         self,
         policies: Mapping[str, Policy],
         *,
-        archive: RawArchive | None = None,
+        archive: Archive | None = None,
         transport: Transport = http_transport,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ):
         self.policies = dict(policies)
         self.archive = archive
-        self._transport, self._sleep, self._clock = transport, sleep, clock
+        self._transport, self._clock = transport, clock
+        self._sleep = sleep or time.sleep
         #: When the last request to each source started, or is booked to start.
         self._last: dict[str, float] = {}
         self._lock = threading.Lock()
         #: Requests sent and bytes received, by source.
         self.requests: dict[str, int] = {}
         self.bytes: dict[str, int] = {}
+        #: Requests answered from the archive (``reuse_within``), by source.
+        self.reused: dict[str, int] = {}
 
     def _start(self, request: Request, policy: Policy) -> None:
         """Book this request's start ``min_interval`` after the last one's, then wait for it.
@@ -152,9 +211,16 @@ class Fetcher:
         if at > now:
             self._sleep(at - now)
 
-    def fetch(self, request: Request) -> bytes:
-        """The body of a successful answer to *request*; raises :class:`FetchError` otherwise."""
+    def fetch(self, request: Request, check: Callable[[bytes], None] | None = None) -> bytes:
+        """The body of a successful answer to *request*; raises :class:`FetchError` otherwise.
+
+        *check* judges a 200 body; raising :class:`Retry` has it asked again.
+        """
         policy = self.policies[request.source]
+        transport = policy.transport or self._transport
+        kept = self._reuse(request, check)
+        if kept is not None:
+            return kept
         if request.params:
             sep = "&" if "?" in request.url else "?"
             url = request.url + sep + urllib.parse.urlencode(request.params)
@@ -166,7 +232,11 @@ class Fetcher:
                 self._sleep(min(60.0, 2.0**attempt))
             self._start(request, policy)
             try:
-                response = self._transport(url, policy.headers, policy.timeout)
+                response = (
+                    transport(url, policy.headers, policy.timeout)
+                    if request.body is None
+                    else transport(url, policy.headers, policy.timeout, request.body)
+                )
             except OSError as exc:  # no answer at all: refused, reset, timed out
                 reason, status = f"{type(exc).__name__}: {exc}", None
                 continue
@@ -182,11 +252,35 @@ class Fetcher:
                         response.body,
                     )
             if response.status == 200:
+                if check is None:
+                    return response.body
+                try:
+                    check(response.body)
+                except Retry as exc:
+                    reason, status = f"retry: {exc}", 200
+                    continue
                 return response.body
             reason, status = f"HTTP {response.status}", response.status
             if response.status not in RETRYABLE:
                 break
         raise FetchError(request, reason, status)
+
+    def _reuse(self, request: Request, check: Callable[[bytes], None] | None) -> bytes | None:
+        """A fresh archived answer to *request* that passes *check*, if the archive has one."""
+        fresh = getattr(self.archive, "fresh", None)
+        if request.reuse_within is None or fresh is None:
+            return None
+        body = fresh(request.source, request.key, request.reuse_within)
+        if body is None:
+            return None
+        if check is not None:
+            try:
+                check(body)
+            except Retry:
+                return None
+        with self._lock:
+            self.reused[request.source] = self.reused.get(request.source, 0) + 1
+        return body
 
     def fetch_all(self, requests: Sequence[Request]) -> list[bytes | FetchError]:
         """Each request's body, or the :class:`FetchError` it ended in, in the order asked.
@@ -196,7 +290,6 @@ class Fetcher:
         budget is spent, the requests still to start end in
         :class:`BudgetExhausted`.
         """
-        workers = max((self.policies[r.source].concurrency for r in requests), default=1)
 
         def one(request: Request) -> bytes | FetchError:
             try:
@@ -204,10 +297,35 @@ class Fetcher:
             except FetchError as exc:
                 return exc
 
+        return self._each(requests, one)
+
+    def _each(self, requests: Sequence[Request], one: Callable[[Request], Any]) -> list[Any]:
+        """``one(request)`` for each request, up to the largest ``concurrency`` at once."""
+        workers = max((self.policies[r.source].concurrency for r in requests), default=1)
         if workers <= 1 or len(requests) <= 1:
             return [one(request) for request in requests]
         with ThreadPoolExecutor(max_workers=workers) as pool:
             return list(pool.map(one, requests))
+
+    def walk(
+        self,
+        request: Request,
+        following: Callable[[Request, bytes, list[bytes]], Request | None],
+    ) -> list[tuple[Request, bytes]]:
+        """Every page of one logical request, judged as each arrives.
+
+        ``following(page, body, earlier)`` gets the bodies before this one,
+        names the next page (``None`` after the last), and raises
+        :class:`Retry` when *body* must be asked for again. A page that ends
+        in :class:`FetchError` ends the walk with it.
+        """
+        pages: list[tuple[Request, bytes]] = []
+        current: Request | None = request
+        while current is not None:
+            judge = _Judge(following, current, [body for _, body in pages])
+            pages.append((current, self.fetch(current, check=judge)))
+            current = judge.next
+        return pages
 
     def pages(
         self, request: Request, following: Callable[[Request, bytes], Request | None]
@@ -218,6 +336,56 @@ class Fetcher:
             body = self.fetch(current)
             yield current, body
             current = following(current, body)
+
+
+class ReplayFetcher(Fetcher):
+    """Answers requests from saved bodies instead of a source: an offline replay.
+
+    *answers* maps a request key to the bodies it got, in the order they were
+    captured. A key is answered with its bodies in turn, and the last one
+    again once they run out; a body the check refuses (:class:`Retry`) moves
+    on to the next, as the source would have been asked again. A key with no
+    saved body ends in :class:`FetchError`. Nothing is paced, archived or sent.
+    """
+
+    def __init__(self, answers: Mapping[str, Sequence[bytes]]):
+        super().__init__({})
+        self._answers = {key: list(bodies) for key, bodies in answers.items() if bodies}
+        self._served: dict[str, int] = {}
+
+    def fetch(self, request: Request, check: Callable[[bytes], None] | None = None) -> bytes:
+        bodies = self._answers.get(request.key)
+        if not bodies:
+            raise FetchError(request, "no saved answer")
+        while True:
+            served = self._served.get(request.key, 0)
+            body = bodies[min(served, len(bodies) - 1)]
+            self._served[request.key] = served + 1
+            self.requests[request.source] = self.requests.get(request.source, 0) + 1
+            self.bytes[request.source] = self.bytes.get(request.source, 0) + len(body)
+            if check is None:
+                return body
+            try:
+                check(body)
+            except Retry as exc:
+                if served + 1 >= len(bodies):
+                    raise FetchError(request, f"retry: {exc}", 200) from None
+                continue
+            return body
+
+    def _each(self, requests: Sequence[Request], one: Callable[[Request], Any]) -> list[Any]:
+        return [one(request) for request in requests]
+
+
+class _Judge:
+    """One page's body check under :meth:`Fetcher.walk`: keeps the page it names next."""
+
+    def __init__(self, following, page: Request, earlier: list[bytes]):
+        self.following, self.page, self.earlier = following, page, earlier
+        self.next: Request | None = None
+
+    def __call__(self, body: bytes) -> None:
+        self.next = self.following(self.page, body, self.earlier)
 
 
 class Source(Protocol):
@@ -237,7 +405,44 @@ class Source(Protocol):
         ...
 
     def parse(self, request: Request, body: bytes) -> pl.DataFrame:
-        """The rows *body* holds, the answer to *request*."""
+        """The rows *body* holds, the answer to *request* (one page of it, for a source that pages)."""
+        ...
+
+
+class PagedSource(Source, Protocol):
+    """A source whose requests may take several pages: :func:`gather` walks them.
+
+    The pages of one planned request answer its cells together: a page that
+    fails fails the request, and the rows of all its pages count as one answer.
+    """
+
+    def following(self, request: Request, body: bytes, earlier: list[bytes]) -> Request | None:
+        """The page after *request*, ``None`` after the last; raise :class:`Retry` to ask again.
+
+        *earlier* holds the bodies of the pages before it, for checks that
+        span pages (a total the first page declared). Pure, like :meth:`parse`.
+        """
+        ...
+
+
+class DrivenSource(Source, Protocol):
+    """A source that decides its next requests from the answers it has seen.
+
+    Some queries cannot be read as one series of pages: the publisher caps how
+    deep a query pages, so one that reports more rows is split into narrower
+    queries, and a split that does not add up to the reported total is
+    replaced by another. :func:`gather` hands such a source the fetcher and
+    one planned request; every request it sends still goes through the
+    fetcher, so pacing, the budget, retries, the count and the archive hold.
+    """
+
+    def answer(self, fetcher: Fetcher, request: Request) -> list[tuple[Request, bytes]]:
+        """The pages that make up the answer to *request*, each with its body.
+
+        Pages asked for and then set aside (a split that did not add up) are
+        left out; they are still archived. Raise :class:`FetchError` when no
+        complete answer can be had: the request fails and its cells stay gaps.
+        """
         ...
 
 
@@ -257,20 +462,43 @@ def gather(fetcher: Fetcher, source: Source, gaps: pl.DataFrame) -> Gathered:
 
     The one execution path for a gap whatever asked for it (a daily run, a
     backfill, a repair): the caller writes ``rows`` and records ``empty`` in
-    the same snapshot, and leaves ``failed`` for the next plan to find.
+    the same snapshot, and leaves ``failed`` for the next plan to find. A
+    source raises :class:`FetchError` from ``parse``, ``following`` or
+    ``answer`` for an answer it cannot read; that request fails and the others
+    stand. A source with ``answer`` (:class:`DrivenSource`) drives its own
+    requests; one with ``following`` is walked page by page.
     """
     requests = source.plan(gaps)
+    following = getattr(source, "following", None)
+    driven = getattr(source, "answer", None)
+
+    def answer(request: Request) -> list[tuple[Request, bytes]] | FetchError:
+        try:
+            if driven is not None:
+                return driven(fetcher, request)
+            if following is None:
+                return [(request, fetcher.fetch(request))]
+            return fetcher.walk(request, following)
+        except FetchError as exc:
+            return exc
+
     frames: list[pl.DataFrame] = []
     out = Gathered(pl.DataFrame())
-    for request, answer in zip(requests, fetcher.fetch_all(requests), strict=True):
-        if isinstance(answer, FetchError):
-            out.failed.append(answer)
+    for request, pages in zip(requests, fetcher._each(requests, answer), strict=True):
+        if isinstance(pages, FetchError):
+            out.failed.append(pages)
             continue
-        rows = source.parse(request, answer)
-        if rows.is_empty():
+        try:
+            parsed = [source.parse(page, body) for page, body in pages]
+        except FetchError as exc:
+            # An answer the source cannot read fails its request, not the gather.
+            out.failed.append(exc)
+            continue
+        rows = [frame for frame in parsed if not frame.is_empty()]
+        if not rows:
             out.empty.extend(request.cells)
         else:
-            frames.append(rows)
+            frames.extend(rows)
     if frames:
         out.rows = pl.concat(frames, how="diagonal_relaxed")
     return out

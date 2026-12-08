@@ -7,9 +7,8 @@ from datetime import date
 
 import polars as pl
 
-from cnequity.adapters.eastmoney.bars import fetch_daily_bars_clist
-from cnequity.adapters.eastmoney.corporate_actions import fetch_corporate_actions_eastmoney
 from cnequity.config import Config, FailoverDatasetSpec
+from cnequity.datasets.corporate_actions.eastmoney import fetch_corporate_actions_eastmoney
 from cnequity.domain.schemas import data_version_for, with_provenance
 from cnequity.storage.source_snapshots import SnapshotStore
 
@@ -56,21 +55,40 @@ def write_backup_snapshot(
         )
 
 
-def snapshot_daily_bars_clist(
+#: ``batch_id`` of each daily_bars peer's snapshot, by backup source.
+PEER_SNAPSHOT_BATCH = {"sina": "sina-quotes-snapshot"}
+
+
+def _fetch_daily_bars_peer(
+    config: Config, backup: str, trade_date: date, symbols: set[str] | list[str] | None
+) -> pl.DataFrame:
+    if backup == "sina":
+        from cnequity.datasets.daily_bars.sina import fetch_daily_bars_sina_quotes
+
+        return fetch_daily_bars_sina_quotes(trade_date, symbols or [], config=config)
+    raise ValueError(f"daily_bars has no same-day peer fetcher for backup source {backup!r}")
+
+
+def snapshot_daily_bars_peer(
     config: Config,
     *,
     trade_date: date,
     run_id: str,
-    batch_id: str = "em-clist-snapshot",
+    batch_id: str | None = None,
     symbols: set[str] | list[str] | None = None,
     df: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """Write tip clist bars to source_snapshots for audit (not curated)."""
+    """Write the backup source's bars for *trade_date* to source_snapshots (not curated).
+
+    The revision gate compares a session's candidate against this snapshot.
+    ``sina`` reads Sina's batch quotes (about eight requests for the market).
+    """
     spec = failover_spec(config, "daily_bars")
     if spec is None or not config.sources.get(spec.backup, True):
         return pl.DataFrame() if df is None else df
+    batch_id = batch_id or PEER_SNAPSHOT_BATCH.get(spec.backup, f"{spec.backup}-snapshot")
     if df is None:
-        df = fetch_daily_bars_clist(trade_date, symbols=symbols, config=config)
+        df = _fetch_daily_bars_peer(config, spec.backup, trade_date, symbols)
     if df.is_empty():
         return df
     stamped = with_provenance(df, source=spec.backup, data_version=data_version_for("daily_bars"))
@@ -148,7 +166,7 @@ def snapshot_trading_status_exchange(
     sh_sz = served("exchange_boards", symbols)
     if not sh_sz or not config.sources.get("exchange", True):
         return 0
-    from cnequity.adapters.exchange.trading_status import (
+    from cnequity.datasets.trading_status.exchange import (
         fetch_fund_trading_status_exchange,
         fetch_trading_status_exchange,
     )
@@ -206,16 +224,12 @@ def snapshot_corporate_actions_tdx_backup(
     spec = failover_spec(config, "corporate_actions")
     if spec is None or not symbols or not config.tdx_enabled:
         return False
-    from cnequity.adapters.tdx_protocol.client import quotes_client_factory
-    from cnequity.adapters.tdx_protocol.corporate_actions import (
-        fetch_corporate_actions_tdx,
-    )
+    from cnequity.datasets.corporate_actions.xdxr import fetch_corporate_actions_tdx
 
     tdx_df = fetch_corporate_actions_tdx(
         symbols,
         trade_date=trade_date,
         backfill=False,
-        client_factory=quotes_client_factory(config),
         rate_limit=rate_limit,
         config=config,
         run_id=run_id,

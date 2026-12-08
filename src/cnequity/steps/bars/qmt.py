@@ -18,8 +18,9 @@ from datetime import date
 
 import polars as pl
 
-from cnequity.adapters import qmt_bridge
-from cnequity.adapters.tdx_protocol.client import fetch_index_bars, normalize_with_source
+from cnequity.sources import qmt_bridge
+from cnequity.datasets.index_bars.source import fetch_index_bars
+from cnequity.domain.schemas import normalize_with_source
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.frames import with_columns_unless_blank

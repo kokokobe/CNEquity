@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 import polars as pl
 import pytest
 
-from cnequity.adapters.qmt_st import QmtStSourceError, fetch_st_intervals
+from cnequity.sources.qmt_st import QmtStSourceError, fetch_st_intervals
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.datasets import get_dataset

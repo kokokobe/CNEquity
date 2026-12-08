@@ -11,15 +11,10 @@ from __future__ import annotations
 
 from datetime import date
 
-import httpx
 import polars as pl
-import pytest
 
-from cnequity.adapters.eastmoney import shareholders as sh
-from cnequity.adapters.eastmoney.datacenter import EastMoneyDatacenterError
-from cnequity.config import Config
-from cnequity.steps.http_common import verify_raw_archive
-from cnequity.storage.raw_archive import begin_capture
+from cnequity.datasets.top_holders import source as sh
+from cnequity.sources.eastmoney_errors import EastMoneyDatacenterError
 
 PERIOD = date(2025, 6, 30)
 WIN_START = date(2025, 1, 1)
@@ -32,15 +27,36 @@ class _Client:
         return None
 
 
+def _install(monkeypatch, fake):
+    """Answer each window read with *fake(client, report, columns, filter_expr=, on_valid_page=)*.
+
+    *fake* may hand rows to ``on_valid_page`` and then raise, like a sweep that
+    fails part way; the read then behaves as ``read_window`` does.
+    """
+
+    def read_window(report, columns, filter_expr, *, client, progress=None, **_kwargs):
+        kept: list[dict] = []
+        try:
+            return fake(client, report, columns, filter_expr=filter_expr, on_valid_page=kept.extend)
+        except EastMoneyDatacenterError as exc:
+            if progress is None or not kept:
+                raise
+            progress.failed_report = report
+            progress.failure = str(exc)
+            return kept
+
+    monkeypatch.setattr(sh, "read_window", read_window)
+
+
 def _patch(monkeypatch, by_report: dict[str, list[dict]], seen: dict | None = None):
-    """Route fetch_datacenter by report name so both holder reports differ."""
+    """Route window reads by report name so both holder reports differ."""
 
     def _fake(client, report, columns, **kwargs):
         if seen is not None:
             seen[report] = kwargs.get("filter_expr", "")
         return by_report.get(report, [])
 
-    monkeypatch.setattr(sh, "fetch_datacenter", _fake)
+    _install(monkeypatch, _fake)
 
 
 def _holder(code: str, rank: int, *, name: str, pct_field: str, pct: float, notice=None):
@@ -56,155 +72,6 @@ def _holder(code: str, rank: int, *, name: str, pct_field: str, pct: float, noti
     if notice is not None:
         row["NOTICE_DATE"] = notice
     return row
-
-
-# --- share_structure ---------------------------------------------------------
-
-
-def test_share_structure_maps_the_four_share_counts(monkeypatch):
-    _patch(
-        monkeypatch,
-        {
-            sh._EQUITY_REPORT: [
-                {
-                    "SECUCODE": "000001.SZ",
-                    "END_DATE": "2025-06-30 00:00:00",
-                    "TOTAL_SHARES": 19405918198,
-                    "UNLIMITED_SHARES": 19405600653,
-                    "LIMITED_SHARES": 317545,
-                    "LISTED_A_SHARES": 19405600653,
-                    "FREELIQCI_SHARES": 8160481215,
-                    "CHANGE_REASON": "高管股份变动",
-                    "NOTICE_DATE": NOTICE,
-                }
-            ]
-        },
-    )
-    df = sh.fetch_share_structure(WIN_START, WIN_END, client=_Client())
-    row = df.row(0, named=True)
-    assert row["symbol"] == "000001.SZ"
-    assert row["change_date"] == PERIOD
-    assert row["total_shares"] == 19405918198
-    assert row["float_shares"] == 19405600653
-    assert row["restricted_shares"] == 317545
-    assert row["float_a_shares"] == 19405600653
-    # free float is not the same number as float — an index weights on this one.
-    assert row["free_float_shares"] == 8160481215
-    assert row["change_reason"] == "高管股份变动"
-    assert row["announce_date"] == date(2025, 8, 23)
-
-
-def test_share_structure_returns_valid_pages_as_partial_positive_facts(monkeypatch):
-    def page_then_fail(_client, _report, _columns, **kwargs):
-        kwargs["on_valid_page"](
-            [
-                {
-                    "SECUCODE": "000001.SZ",
-                    "END_DATE": "2025-06-30",
-                    "NOTICE_DATE": NOTICE,
-                    "TOTAL_SHARES": 100,
-                }
-            ]
-        )
-        raise EastMoneyDatacenterError("page 2 timed out")
-
-    monkeypatch.setattr(sh, "fetch_datacenter", page_then_fail)
-    progress = sh.ShareholderProgress()
-    frame = sh.fetch_share_structure(WIN_START, WIN_END, client=_Client(), progress=progress)
-    assert frame.height == 1
-    assert progress.failed_report == sh._EQUITY_REPORT
-    assert progress.valid_pages == 1
-
-
-def test_share_structure_is_swept_by_date_window_never_by_quarter_end(monkeypatch):
-    """END_DATE here is the date the share count changed, not a report period.
-
-    600519 has 16 rows in its whole history (送股上市, 回购, …). A quarter-end
-    filter returns 2,446 rows market-wide — enough to look right — while
-    silently dropping the ~50/day dated to every other date.
-    """
-    seen: dict[str, str] = {}
-    _patch(monkeypatch, {sh._EQUITY_REPORT: []}, seen)
-    sh.fetch_share_structure(WIN_START, WIN_END, client=_Client())
-    expr = seen[sh._EQUITY_REPORT]
-    assert "END_DATE>='2025-01-01'" in expr
-    assert "END_DATE<='2025-12-31'" in expr
-    assert "END_DATE=2025" not in expr, "an equality filter would be the period-sweep bug"
-
-
-def test_share_structure_rejects_rows_outside_requested_window(monkeypatch):
-    row = {
-        "SECUCODE": "000001.SZ",
-        "END_DATE": "2024-12-31 00:00:00",
-        "TOTAL_SHARES": 1,
-        "UNLIMITED_SHARES": 1,
-        "LIMITED_SHARES": 0,
-        "FREELIQCI_SHARES": 1,
-        "CHANGE_REASON": "旧数据",
-        "NOTICE_DATE": NOTICE,
-    }
-    _patch(monkeypatch, {sh._EQUITY_REPORT: [row]})
-
-    with pytest.raises(RuntimeError, match="END_DATE row for 2025-01-01..2025-12-31"):
-        sh.fetch_share_structure(WIN_START, WIN_END, client=_Client())
-
-
-def test_share_structure_can_window_on_the_announcement_date_instead(monkeypatch):
-    """Daily runs ask what was newly *disclosed* — a change effective weeks ago
-    can be announced today, and a change-date window would never see it."""
-    seen: dict[str, str] = {}
-    _patch(monkeypatch, {sh._EQUITY_REPORT: []}, seen)
-    sh.fetch_share_structure(
-        date(2025, 8, 1), date(2025, 8, 31), by=sh.NOTICE_DATE, client=_Client()
-    )
-    assert "NOTICE_DATE>='2025-08-01'" in seen[sh._EQUITY_REPORT]
-    assert "END_DATE" not in seen[sh._EQUITY_REPORT]
-
-
-# --- shareholder_counts ------------------------------------------------------
-
-
-def test_shareholder_counts_maps_the_concentration_inputs(monkeypatch):
-    _patch(
-        monkeypatch,
-        {
-            sh._HOLDERNUM_REPORT: [
-                {
-                    "SECUCODE": "000001.SZ",
-                    "END_DATE": "2025-06-30 00:00:00",
-                    "HOLDER_TOTAL_NUM": 443583,
-                    "TOTAL_NUM_RATIO": -12.0341,
-                    "AVG_FREE_SHARES": 43747,
-                    "AVG_HOLD_AMT": 517077.94,
-                    "NOTICE_DATE": NOTICE,
-                }
-            ]
-        },
-    )
-    row = sh.fetch_shareholder_counts(WIN_START, WIN_END, client=_Client()).row(0, named=True)
-    assert row["holder_count"] == 443583
-    assert row["holder_count_change_pct"] == -12.0341
-    assert row["count_date"] == PERIOD
-    assert row["announce_date"] == date(2025, 8, 23)
-
-
-def test_undated_shareholder_counts_are_dropped_from_pit_data(monkeypatch):
-    good = {
-        "SECUCODE": "000001.SZ",
-        "END_DATE": "2025-06-30 00:00:00",
-        "HOLDER_TOTAL_NUM": 443583,
-        "TOTAL_NUM_RATIO": -12.0341,
-        "AVG_FREE_SHARES": 43747,
-        "AVG_HOLD_AMT": 517077.94,
-        "NOTICE_DATE": NOTICE,
-    }
-    undated = {**good, "SECUCODE": "600000.SH", "NOTICE_DATE": None}
-    _patch(monkeypatch, {sh._HOLDERNUM_REPORT: [good, undated]})
-
-    df = sh.fetch_shareholder_counts(WIN_START, WIN_END, client=_Client())
-
-    assert df["symbol"].to_list() == ["000001.SZ"]
-    assert df["announce_date"].null_count() == 0
 
 
 # --- top_holders -------------------------------------------------------------
@@ -287,7 +154,7 @@ def test_noticed_holders_read_the_total_report_once_per_record_date(monkeypatch)
             return []
         raise AssertionError(expr)
 
-    monkeypatch.setattr(sh, "fetch_datacenter", _fake)
+    _install(monkeypatch, _fake)
     df = sh.fetch_noticed_top_holders(WIN_START, WIN_END, client=_Client())
 
     assert calls[0] == (
@@ -318,7 +185,7 @@ def test_incomplete_notice_sweep_does_not_read_record_dates(monkeypatch):
         )
         raise EastMoneyDatacenterError("later page timed out")
 
-    monkeypatch.setattr(sh, "fetch_datacenter", page_then_fail)
+    _install(monkeypatch, page_then_fail)
     progress = sh.ShareholderProgress()
     frame = sh.fetch_noticed_top_holders(WIN_START, WIN_END, client=_Client(), progress=progress)
     assert calls == [sh._FREEHOLDERS_REPORT]
@@ -343,7 +210,7 @@ def test_a_failed_record_date_keeps_dates_already_read(monkeypatch):
             return [total_june]
         raise EastMoneyDatacenterError("2025-09-30 timed out")
 
-    monkeypatch.setattr(sh, "fetch_datacenter", _fake)
+    _install(monkeypatch, _fake)
     progress = sh.ShareholderProgress()
     frame = sh.fetch_noticed_top_holders(WIN_START, WIN_END, client=_Client(), progress=progress)
     assert calls == [sh._FREEHOLDERS_REPORT, sh._HOLDERS_REPORT, sh._HOLDERS_REPORT]
@@ -364,7 +231,7 @@ def test_partial_float_holder_pages_do_not_start_a_second_report(monkeypatch):
         )
         raise EastMoneyDatacenterError("later page timed out")
 
-    monkeypatch.setattr(sh, "fetch_datacenter", page_then_fail)
+    _install(monkeypatch, page_then_fail)
     progress = sh.ShareholderProgress()
     frame = sh.fetch_top_holders(WIN_START, WIN_END, client=_Client(), progress=progress)
     assert frame.height == 1
@@ -468,46 +335,3 @@ def test_registered_with_pit_and_the_rank_in_the_key():
     assert "holder_rank" in PRIMARY_KEYS["top_holders"]
     assert "holder_name" in PRIMARY_KEYS["top_holders"]
     assert "holder_scope" in PRIMARY_KEYS["top_holders"]
-
-
-def test_filtered_shareholder_page_carries_exact_wire_capture(tmp_path):
-    config = Config(data_root=tmp_path / "lake", raw_archive_datasets=["share_structure"])
-    scope = "change_date:2025-01-01:2025-12-31"
-    nonce = begin_capture(
-        config, "share_structure", "run-1", source="eastmoney", request_scope=scope
-    )
-    capture = sh.ShareholderCapture("share_structure", "run-1", "eastmoney", scope, nonce)
-
-    class Client:
-        def get(self, url):
-            return httpx.Response(
-                200,
-                request=httpx.Request("GET", url),
-                json={
-                    "success": True,
-                    "result": {"pages": 1, "count": 1, "data": [{"SECUCODE": "600519.SH"}]},
-                },
-            )
-
-    rows = sh._fetch_filtered(
-        Client(),
-        "RPT_F10_EH_EQUITY",
-        "SECUCODE",
-        "(END_DATE='2025-01-01')",
-        config=config,
-        archive_context=capture,
-    )
-    assert rows == [{"SECUCODE": "600519.SH"}]
-    evidence = verify_raw_archive(
-        config, "share_structure", "run-1", source="eastmoney", request_scope=scope
-    )
-    assert evidence.record_keys
-
-
-def test_share_structure_can_be_refreshed_for_named_securities(monkeypatch):
-    seen: dict[str, str] = {}
-    _patch(monkeypatch, {sh._EQUITY_REPORT: []}, seen)
-    sh.fetch_share_structure(
-        WIN_START, WIN_END, client=_Client(), symbols=["603014.SH", "600601.SH"]
-    )
-    assert seen[sh._EQUITY_REPORT].endswith('(SECUCODE in ("600601.SH","603014.SH"))')

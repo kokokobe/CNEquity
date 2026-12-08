@@ -10,12 +10,12 @@ from pathlib import Path
 import httpx
 import polars as pl
 
-from cnequity.adapters.qmt_bridge import fetch_adj_factors_qmt
-from cnequity.adapters.sina.adj_factors import (
+from cnequity.config import Config
+from cnequity.datasets.adj_factors.sina import (
     SinaAdjFactorUnavailableError,
     fetch_adj_factor_series,
 )
-from cnequity.config import Config
+from cnequity.sources.qmt_bridge import fetch_adj_factors_qmt
 from cnequity.domain.action_sessions import effective_session
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.findings import finding
@@ -944,7 +944,7 @@ def _resolve_factors_via_backup(
         return None
     if sym_bars.is_empty():
         return None
-    from cnequity.adapters.baostock.adj_factors import (
+    from cnequity.datasets.adj_factors.baostock import (
         BaostockAdjFactorUnavailableError,
         fetch_adj_factor_series_baostock,
     )

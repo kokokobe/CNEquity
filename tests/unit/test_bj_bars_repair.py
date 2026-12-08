@@ -67,7 +67,7 @@ def test_qmt_bj_bars_repair_stages_only_missing_keys(tmp_path, monkeypatch):
     _seed(lake.curated_root)
     tomorrow = date(2026, 1, 6)
     monkeypatch.setattr(
-        "cnequity.adapters.qmt_bridge.fetch_daily_bars_qmt",
+        "cnequity.sources.qmt_bridge.fetch_daily_bars_qmt",
         lambda symbols, start, end, **kwargs: pl.DataFrame(
             [
                 _bar("920001.BJ", DAY),
@@ -97,7 +97,7 @@ def test_qmt_bj_bars_repair_respects_listing_span(tmp_path, monkeypatch):
     lake = _lake(tmp_path)
     _seed(lake.curated_root)
     monkeypatch.setattr(
-        "cnequity.adapters.qmt_bridge.fetch_daily_bars_qmt",
+        "cnequity.sources.qmt_bridge.fetch_daily_bars_qmt",
         lambda symbols, start, end, **kwargs: pl.DataFrame(
             [
                 _bar("920001.BJ", date(2024, 12, 31)),

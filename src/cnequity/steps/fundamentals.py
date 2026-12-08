@@ -10,16 +10,15 @@ from datetime import date, timedelta
 import httpx
 import polars as pl
 
-from cnequity.adapters.eastmoney.datacenter import EastMoneyDatacenterError
-from cnequity.adapters.eastmoney.fundamentals import (
+from cnequity.config import Config
+from cnequity.datasets.eastmoney_windows import CHANGE_DATE, NOTICE_DATE
+from cnequity.datasets.financial_statement_items.eastmoney_legacy import (
     STATEMENT_TYPES,
     fetch_financial_statement_items,
     valid_backfill_unit,
 )
-from cnequity.adapters.eastmoney.shareholders import CHANGE_DATE, NOTICE_DATE
-from cnequity.adapters.eastmoney.valuation import fetch_valuation_metrics
-from cnequity.adapters.qmt_bridge import fetch_financial_statement_items_qmt
-from cnequity.config import Config
+from cnequity.datasets.valuation_metrics.eastmoney_datacenter import fetch_valuation_metrics
+from cnequity.sources.qmt_bridge import fetch_financial_statement_items_qmt
 from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.http_policy import SourceCoolingDown
 from cnequity.domain.symbols import is_all_a_symbol, parse_symbol
@@ -28,6 +27,7 @@ from cnequity.orchestrator.registry import register_step
 from cnequity.orchestrator.source_gaps import record_source_gap
 from cnequity.progress import sweep_progress
 from cnequity.run_scope import backfill_of, run_flags_of
+from cnequity.sources.eastmoney_errors import EastMoneyDatacenterError
 from cnequity.steps.common import (
     instrument_metadata,
     load_bar_universe,
@@ -293,7 +293,7 @@ def _fill_em_outage_from_datacenter(
     sparse tip ``_valuation_history_end`` exists to prevent. Sessions the lake
     already holds a valuation row for, from any source, are left alone.
     """
-    from cnequity.adapters.eastmoney.valuation_datacenter import (
+    from cnequity.datasets.valuation_metrics.eastmoney_datacenter import (
         SOURCE,
         fetch_valuation_datacenter,
     )
@@ -387,7 +387,7 @@ def _backfill_valuation_metrics(config: Config, trade_date: date, run_id: str) -
 
 
 def _backfill_valuation_metrics_locked(config: Config, trade_date: date, run_id: str) -> dict:
-    from cnequity.adapters.baostock.valuation import fetch_valuation_history
+    from cnequity.datasets.valuation_metrics.baostock import fetch_valuation_history
     from cnequity.storage.repairs.valuation_orphans import purge_valuation_orphan_symbols
 
     # Drop leftover PE/PB for names that never have bars (pre-filter backfills).
@@ -704,7 +704,7 @@ def _lake_statement_types(config: Config, quarters: set[str]) -> dict[str, set[s
 
 
 def _expected_financial_periods(config: Config, trade_date: date) -> set[str]:
-    from cnequity.adapters.eastmoney.fundamentals import _report_period_dates
+    from cnequity.datasets.financial_statement_items.eastmoney_legacy import _report_period_dates
 
     return {
         f"{period[:4]}Q{(int(period[5:7]) - 1) // 3 + 1}"
@@ -725,17 +725,29 @@ _SHORT_READ_RETRIES = 2
 _SHORT_READ_BACKOFF_SECONDS = 30.0
 
 
+_SHORT_READS = (
+    # The old datacenter reader's wording, still used by other datasets.
+    "refusing truncated result",
+    "more than declared",
+    # The core's (sources/eastmoney_dc.following).
+    "rows (expected",
+    "more than the declared",
+)
+
+
 def _is_short_read(exc: EastMoneyDatacenterError) -> bool:
-    return "refusing truncated result" in str(exc) or "more than declared" in str(exc)
+    return any(token in str(exc) for token in _SHORT_READS)
 
 
-def _fetch_daily_financials(config: Config, trade_date: date, run_id: str) -> pl.DataFrame:
+def _fetch_daily_financials(
+    config: Config, trade_date: date, run_id: str, *, statements: bool = True
+) -> pl.DataFrame:
     import time
 
     for attempt in range(_SHORT_READ_RETRIES + 1):
         try:
             return fetch_financial_statement_items(
-                trade_date, backfill=False, config=config, run_id=run_id
+                trade_date, backfill=False, config=config, run_id=run_id, statements=statements
             )
         except EastMoneyDatacenterError as exc:
             if attempt == _SHORT_READ_RETRIES or not _is_short_read(exc):
@@ -750,16 +762,409 @@ def _fetch_daily_financials(config: Config, trade_date: date, run_id: str) -> pl
     raise AssertionError("unreachable")
 
 
+def _held_financials(config: Config, touched: pl.DataFrame) -> pl.DataFrame:
+    """The lake's rows for the (symbol, report_period) pairs in *touched*."""
+    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+    from cnequity.storage.read_context import ReadContext
+
+    context = ReadContext.capture(config, ("financial_statement_items",), {})
+    root = context.roots["financial_statement_items"]
+    if touched.is_empty() or not dataset_has_parquet(root, committed=False):
+        return pl.DataFrame()
+    periods = touched.get_column("report_period").unique().to_list()
+    return (
+        scan_parquet_root(root, committed=False)
+        .filter(pl.col("report_period").is_in(periods))
+        .join(touched.lazy(), on=["symbol", "report_period"])
+        .select(
+            "symbol", "report_period", "statement_type", "item_code", "item_value", "announce_date"
+        )
+        .collect()
+    )
+
+
+def _listing_dates(config: Config) -> pl.DataFrame:
+    """``symbol, list_date`` from the instruments on disk: no fact is visible before listing."""
+    from cnequity.steps.common import instrument_metadata
+
+    return instrument_metadata(config).select("symbol", "list_date").drop_nulls()
+
+
+def _f10_backfill(config: Config, trade_date: date, run_id: str, *, authoritative: bool) -> dict:
+    """Fill each report period from the F10 statements, one resumable unit a period.
+
+    Only facts the lake lacks are written, all ``reconstructed`` (evidence 1)
+    and never dated before listing; a value that differs from the lake's is
+    counted and left to the daily runs. *authoritative* writes every item,
+    otherwise only those the old path never had. A period that fails stays
+    owed; a dead route or the shared cooldown stops the sweep.
+    """
+    from cnequity.datasets.eastmoney_windows import ShareholderCapture, ShareholderProgress
+    from cnequity.datasets.financial_statement_items import f10
+    from cnequity.domain.financial_items import LEGACY_KEYS
+    from cnequity.sources.eastmoney_dc import RouteDown
+    from cnequity.storage.raw_archive import begin_capture
+
+    dataset = "financial_statement_items"
+    symbols = list(backfill_of(config).symbol_list() or [])
+    scope = "symbols=" + ",".join(sorted(symbols)) if symbols else "market"
+    resume_scope = f"{f10.DATA_VERSION}:f10-{'all' if authoritative else 'new'}:{scope}"
+    published = (
+        set()
+        if backfill_of(config).redo == "all"
+        else _reusable_units(config, dataset, resume_scope)
+    )
+    marks = _StagedUnits(config, dataset, run_id, resume_scope)
+    staged = {
+        path.name for path in StagingWriter(config.staging_root).list_run_files(dataset, run_id)
+    }
+    from cnequity.datasets.financial_statement_items.eastmoney_legacy import _report_period_dates
+    from cnequity.sources.eastmoney_client import EastMoneyClient
+
+    periods = _report_period_dates(
+        trade_date, start=backfill_of(config).start, end=backfill_of(config).end
+    )
+    legacy = pl.DataFrame(sorted(LEGACY_KEYS), schema=["statement_type", "item_code"], orient="row")
+    listed = _listing_dates(config)
+    rows_read = rows_written = differing = reused = 0
+    failures: list[tuple[str, str]] = []
+    report = sweep_progress(
+        logger, "financial_statement_items F10 periods", len(periods), every=1, unit="periods"
+    )
+    client = EastMoneyClient(config=config)
+    try:
+        for index, period in enumerate(periods, start=1):
+            unit = f"f10:{period}"
+            prefix = f"part-fsi10-{period}-"
+            if unit in published or any(name.startswith(prefix) for name in staged):
+                reused += 1
+                report(index)
+                continue
+            capture = (
+                ShareholderCapture(
+                    dataset=dataset,
+                    run_id=run_id,
+                    source=f10.SOURCE,
+                    request_scope=f"backfill-f10:{period}",
+                    nonce=begin_capture(
+                        config,
+                        dataset,
+                        run_id,
+                        source=f10.SOURCE,
+                        request_scope=f"backfill-f10:{period}",
+                    ),
+                )
+                if config.should_archive_raw(dataset)
+                else None
+            )
+            progress = ShareholderProgress()
+            try:
+                facts = f10.read_period(
+                    date.fromisoformat(period),
+                    symbols or None,
+                    client=client,
+                    config=config,
+                    capture=capture,
+                    progress=progress,
+                )
+            except (RouteDown, SourceCoolingDown) as exc:
+                failures.append((unit, str(exc)))
+                logger.warning(
+                    "financial_statement_items F10 backfill stopped at %s: %s", period, exc
+                )
+                report(index)
+                break
+            except EastMoneyDatacenterError as exc:
+                failures.append((unit, str(exc)))
+                report(index)
+                continue
+            report(index)
+            if not authoritative:
+                facts = facts.join(legacy, on=["statement_type", "item_code"], how="anti")
+            touched = facts.select("symbol", "report_period").unique()
+            held = _held_financials(config, touched)
+            rows = f10.discover(
+                facts, held, observed_on=trade_date, fresh_from=None, listed=listed, changes=False
+            )
+            differing += f10.changed(facts, held)
+            rows_read += facts.height
+            incomplete = progress.failed_report is not None
+            if incomplete:
+                failures.append((unit, progress.failure or f"{progress.failed_report} incomplete"))
+            if not rows.is_empty():
+                chunk = write_fetched(
+                    config,
+                    run_id,
+                    dataset,
+                    rows,
+                    source=f10.SOURCE,
+                    batch_id=f"fsi10-{period}-{uuid.uuid4().hex}",
+                    data_version=f10.DATA_VERSION,
+                    raw_archive_evidence=(
+                        verify_raw_archive(
+                            config,
+                            dataset,
+                            run_id,
+                            source=f10.SOURCE,
+                            request_scope=capture.request_scope,
+                        )
+                        if capture is not None
+                        else None
+                    ),
+                )
+                rows_written += int(chunk.get("rows_written", 0))
+            if not incomplete:
+                marks.mark([unit])
+    finally:
+        client.close()
+    result: dict = {
+        "rows_read": rows_read,
+        "rows_written": rows_written,
+        "f10_periods": len(periods),
+        "f10_periods_reused": reused,
+    }
+    findings = marks.findings()
+    if failures:
+        result["status"] = "degraded"
+        result["batch_settled"] = True
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "warning",
+                "check": "f10_backfill_periods_failed",
+                "message": (
+                    f"F10 backfill left {len(failures)} period(s) owed: "
+                    + "; ".join(f"{u}: {e[:120]}" for u, e in failures[:5])
+                ),
+                "units": [u for u, _ in failures],
+            }
+        )
+    if differing:
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "info",
+                "check": "f10_backfill_left_differences",
+                "message": (
+                    f"{differing} F10 value(s) differ from the lake's and were left to the daily runs"
+                ),
+            }
+        )
+    if findings:
+        result["context_updates"] = {"audit_findings": findings}
+    return result
+
+
+def _f10_daily(
+    config: Config, trade_date: date, run_id: str, old_rows: pl.DataFrame, *, authoritative: bool
+) -> dict:
+    """Read the F10 statements updated in the daily window and write what they add.
+
+    *authoritative* (``statements = "f10"``): F10 writes every statement item.
+    Otherwise it writes only the items the old path never had, and reports how
+    its values agree with *old_rows* and the lake on the 30 it does have.
+    Raises what ended the read when nothing was read.
+    """
+    from cnequity.datasets.eastmoney_windows import ShareholderCapture, ShareholderProgress
+    from cnequity.datasets.financial_statement_items import f10
+    from cnequity.domain.datasets import DATASETS
+    from cnequity.domain.financial_items import LEGACY_KEYS
+    from cnequity.storage.raw_archive import begin_capture
+
+    dataset = "financial_statement_items"
+    lookback = int(DATASETS[dataset].reconciliation_lookback_days or 1)
+    start = trade_date - timedelta(days=max(lookback - 1, 0))
+    scope = f"daily-f10:{trade_date.isoformat()}"
+    capture = (
+        ShareholderCapture(
+            dataset=dataset,
+            run_id=run_id,
+            source=f10.SOURCE,
+            request_scope=scope,
+            nonce=begin_capture(config, dataset, run_id, source=f10.SOURCE, request_scope=scope),
+        )
+        if config.should_archive_raw(dataset)
+        else None
+    )
+    progress = ShareholderProgress()
+    from cnequity.sources.eastmoney_client import EastMoneyClient
+
+    client = EastMoneyClient(config=config)
+    try:
+        facts = f10.read_updated(
+            start, trade_date, client=client, config=config, capture=capture, progress=progress
+        )
+    finally:
+        client.close()
+    findings: list[dict] = []
+    if progress.failed_report is not None:
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "warning",
+                "check": "f10_statements_incomplete",
+                "message": (
+                    f"F10 statements stopped at {progress.failed_report}; the facts read "
+                    f"before it are kept and the window is read again tomorrow: "
+                    f"{progress.failure}"
+                ),
+            }
+        )
+    touched = facts.select("symbol", "report_period").unique()
+    held = _held_financials(config, touched)
+    legacy = pl.DataFrame(sorted(LEGACY_KEYS), schema=["statement_type", "item_code"], orient="row")
+    if not authoritative:
+        comparable = (
+            pl.concat([held, old_rows.select(held.columns)], how="vertical_relaxed")
+            if not held.is_empty() and not old_rows.is_empty()
+            else held
+            if not held.is_empty()
+            else old_rows
+        )
+        comparison = f10.compare_legacy(facts, comparable)
+        findings.append(
+            {
+                "dataset": dataset,
+                "severity": "info",
+                "check": "f10_legacy_comparison",
+                "message": (
+                    f"F10 against the old path on the 30 legacy items: {comparison['same']} "
+                    f"same, {comparison['different']} different, {comparison['f10_only']} "
+                    f"only in F10, of {comparison['facts']}"
+                ),
+                **comparison,
+            }
+        )
+        facts = facts.join(legacy, on=["statement_type", "item_code"], how="anti")
+    rows = f10.discover(
+        facts, held, observed_on=trade_date, fresh_from=start, listed=_listing_dates(config)
+    )
+    result: dict = {"rows_read": facts.height, "rows_written": 0}
+    if not rows.is_empty():
+        result = write_fetched(
+            config,
+            run_id,
+            dataset,
+            rows,
+            source=f10.SOURCE,
+            batch_id=f"f10-{uuid.uuid4().hex}",
+            data_version=f10.DATA_VERSION,
+            raw_archive_evidence=(
+                verify_raw_archive(config, dataset, run_id, source=f10.SOURCE, request_scope=scope)
+                if capture is not None
+                else None
+            ),
+        )
+    if rows.height:
+        kinds = rows.group_by("vintage_kind").len().iter_rows()
+        result["f10_vintages"] = {kind: int(n) for kind, n in kinds}
+    result["f10_findings"] = findings
+    return result
+
+
+def _daily_with_f10(
+    config: Config, trade_date: date, run_id: str, df: pl.DataFrame, *, authoritative: bool
+) -> dict:
+    """Write the old path's daily rows, then what the F10 statements add.
+
+    While the old path writes the statements (*authoritative* false), an F10
+    failure costs only F10's own rows: it is reported and the window is read
+    again tomorrow. Once F10 writes them, its failure falls back to 通达信 as
+    an EastMoney failure always has.
+    """
+    from cnequity.sources.eastmoney_dc import RouteDown
+
+    dataset = "financial_statement_items"
+    result: dict = {"rows_read": 0, "rows_written": 0}
+    if not df.is_empty():
+        result = write_fetched(
+            config,
+            run_id,
+            dataset,
+            df,
+            source="eastmoney",
+            raw_archive_evidence=(
+                verify_raw_archive(
+                    config,
+                    dataset,
+                    run_id,
+                    source="eastmoney",
+                    request_scope=f"daily:{trade_date.isoformat()}",
+                )
+                if config.should_archive_raw(dataset)
+                else None
+            ),
+        )
+    try:
+        added = _f10_daily(config, trade_date, run_id, df, authoritative=authoritative)
+    except (EastMoneyDatacenterError, SourceCoolingDown, RouteDown, httpx.HTTPError) as exc:
+        if authoritative:
+            fallback = _financials_from_tdx_fin(config, run_id, trade_date, exc)
+            fallback["rows_read"] = int(fallback.get("rows_read", 0)) + int(result["rows_read"])
+            fallback["rows_written"] = int(fallback.get("rows_written", 0)) + int(
+                result["rows_written"]
+            )
+            return fallback
+        logger.warning("financial_statement_items: F10 statements unavailable: %s", exc)
+        finding = {
+            "dataset": dataset,
+            "severity": "warning",
+            "check": "f10_statements_unavailable",
+            "message": f"F10 statements unavailable; read again tomorrow: {str(exc)[:300]}",
+        }
+        result.setdefault("context_updates", {}).setdefault("audit_findings", []).append(finding)
+        return result
+    findings = added.pop("f10_findings")
+    result["rows_read"] = int(result.get("rows_read", 0)) + int(added.get("rows_read", 0))
+    result["rows_written"] = int(result.get("rows_written", 0)) + int(added.get("rows_written", 0))
+    if "f10_vintages" in added:
+        result["f10_vintages"] = added["f10_vintages"]
+    if findings:
+        result.setdefault("context_updates", {}).setdefault("audit_findings", []).extend(findings)
+    return result
+
+
+def _merged(first: dict, second: dict) -> dict:
+    """Two step results as one: rows summed, the worse status, every finding."""
+    out = {**second, **first}
+    for key in ("rows_read", "rows_written"):
+        out[key] = int(first.get(key, 0)) + int(second.get(key, 0))
+    rank = {None: 0, "warning": 1, "degraded": 2}
+    status = max(first.get("status"), second.get("status"), key=lambda s: rank.get(s, 0))
+    if status is None:
+        out.pop("status", None)
+    else:
+        out["status"] = status
+    if first.get("batch_settled") or second.get("batch_settled"):
+        out["batch_settled"] = True
+    findings = [
+        *first.get("context_updates", {}).get("audit_findings", []),
+        *second.get("context_updates", {}).get("audit_findings", []),
+    ]
+    updates = {**second.get("context_updates", {}), **first.get("context_updates", {})}
+    if findings:
+        updates["audit_findings"] = findings
+    if updates:
+        out["context_updates"] = updates
+    return out
+
+
 @register_step("financial_statement_items", group="fundamentals", depends_on=["instruments"])
 def step_financial_statement_items(
     config: Config, trade_date: date, run_id: str, context: dict
 ) -> dict:
+    """The old path (daily with F10 alongside), and in a backfill the F10 periods after it."""
+    f10_statements = config.financial_statements_source == "f10"
+    result = _financial_statement_items(config, trade_date, run_id, statements=not f10_statements)
+    if not backfill_of(config).active:
+        return result
+    return _merged(result, _f10_backfill(config, trade_date, run_id, authoritative=f10_statements))
+
+
+def _financial_statement_items(
+    config: Config, trade_date: date, run_id: str, *, statements: bool = True
+) -> dict:
     qmt_enabled = bool(getattr(config, "qmt_bridge_enabled", False))
-    eastmoney_enabled = config.sources.get("eastmoney", True)
-    if not qmt_enabled and not eastmoney_enabled:
-        raise SourceUnavailableError(
-            "financial_statement_items: eastmoney source disabled in config"
-        )
     # Quarterly data: daily runs pick up same-day announcements; backfill walks
     # every report period from 2001 (CLI --start/--end clips the walk;
     # NOTICE_DATE incremental cannot reach history).
@@ -891,6 +1296,7 @@ def step_financial_statement_items(
             on_unit=_stage_unit,
             skip_units=recoverable_units | published_units,
             failures=failures,
+            **({} if statements else {"statements": False}),
         )
         if unit_stage_used:
             frames = [
@@ -901,6 +1307,8 @@ def step_financial_statement_items(
             ]
             df = pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
     else:
+        from cnequity.sources.eastmoney_dc import RouteDown
+
         if not config.sources.get("eastmoney", True):
             disabled = SourceUnavailableError(
                 "financial_statement_items: QMT failed and eastmoney is disabled"
@@ -909,9 +1317,10 @@ def step_financial_statement_items(
                 raise disabled
             return _financials_from_tdx_fin(config, run_id, trade_date, disabled)
         try:
-            df = _fetch_daily_financials(config, trade_date, run_id)
-        except (EastMoneyDatacenterError, SourceCoolingDown, httpx.HTTPError) as exc:
+            df = _fetch_daily_financials(config, trade_date, run_id, statements=statements)
+        except (EastMoneyDatacenterError, SourceCoolingDown, RouteDown, httpx.HTTPError) as exc:
             return _financials_from_tdx_fin(config, run_id, trade_date, exc)
+        return _daily_with_f10(config, trade_date, run_id, df, authoritative=not statements)
     missing_periods: set[str] = set()
     missing_statement_types: dict[str, list[str]] = {}
     # Completeness is a whole-market claim: "every period the market reported
@@ -952,7 +1361,7 @@ def step_financial_statement_items(
                 # Every statement type the adapter's reports produce; checking
                 # only a subset let a missing income statement pass as a
                 # complete period.
-                missing = sorted(STATEMENT_TYPES - present)
+                missing = sorted((STATEMENT_TYPES if statements else {"indicator"}) - present)
                 if missing:
                     missing_statement_types[str(period)] = missing
 
@@ -1132,6 +1541,9 @@ def _run_shareholder_step(
     empty_windows: list[tuple[date, date]] = []
     failures: list[tuple[str, str]] = []
     stopped = False
+    # One failed window is owed and the sweep goes on; two in a row, or the
+    # shared cooldown, mean the source is off and the rest are not asked.
+    failed_in_row = 0
     report = sweep_progress(logger, f"{dataset} windows", len(windows), every=1, unit="windows")
     staged = StagingWriter(config.staging_root).list_run_files(dataset, run_id)
     # Windows a recent backfill already published are in the lake: an
@@ -1191,6 +1603,8 @@ def _run_shareholder_step(
             except (OSError, pl.exceptions.PolarsError):
                 pass
         if source == "qmt_bridge":
+            # The bridge is a local terminal feed: no paginated wire to archive,
+            # and no progress object to consult.
             part = fetch_fn(win_start, win_end, by=by, config=config)
             incomplete = False
             capture = None
@@ -1199,7 +1613,7 @@ def _run_shareholder_step(
             source = "eastmoney_backfill" if backfill_of(config).active else "eastmoney"
             capture = None
             if config.should_archive_raw(dataset):
-                from cnequity.adapters.eastmoney.shareholders import ShareholderCapture
+                from cnequity.datasets.eastmoney_windows import ShareholderCapture
                 from cnequity.storage.raw_archive import begin_capture
 
                 capture = ShareholderCapture(
@@ -1209,18 +1623,23 @@ def _run_shareholder_step(
                     request_scope=unit,
                     nonce=begin_capture(config, dataset, run_id, source=source, request_scope=unit),
                 )
-            from cnequity.adapters.eastmoney.shareholders import ShareholderProgress
+            from cnequity.datasets.eastmoney_windows import ShareholderProgress
 
             progress = ShareholderProgress()
             kwargs = {"archive_context": capture} if capture is not None else {}
             kwargs["progress"] = progress
             if symbols:
                 kwargs["symbols"] = symbols
+            from cnequity.sources.eastmoney_dc import RouteDown
+
             try:
                 part = fetch_fn(win_start, win_end, by=by, config=config, **kwargs)
-            except (EastMoneyDatacenterError, SourceCoolingDown) as exc:
+            except (EastMoneyDatacenterError, SourceCoolingDown, RouteDown) as exc:
+                if isinstance(exc, RouteDown) and len(windows) == 1:
+                    raise  # the daily window: a dead route is the step's outcome
                 failures.append((unit, str(exc)))
-                stopped = True
+                failed_in_row += 1
+                stopped = isinstance(exc, SourceCoolingDown) or failed_in_row >= 2
                 logger.warning(
                     "%s window %s failed; completed windows remain staged: %s", dataset, unit, exc
                 )
@@ -1230,7 +1649,10 @@ def _run_shareholder_step(
             incomplete = progress.failed_report is not None
         if incomplete:
             failures.append((unit, progress.failure or f"{progress.failed_report} incomplete"))
-            stopped = True
+            failed_in_row += 1
+            stopped = progress.cooling or failed_in_row >= 2
+        else:
+            failed_in_row = 0
         if part.is_empty():
             if not incomplete and backfill_of(config).active:
                 empty_windows.append((win_start, win_end))
@@ -1316,7 +1738,7 @@ def _run_shareholder_step(
 
 @register_step("share_structure", group="core", depends_on=["instruments"])
 def step_share_structure(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    from cnequity.adapters.eastmoney.shareholders import fetch_share_structure
+    from cnequity.datasets.share_structure.source import fetch_share_structure
 
     return _run_shareholder_step(
         config,
@@ -1333,7 +1755,7 @@ def step_share_structure(config: Config, trade_date: date, run_id: str, context:
 def step_shareholder_counts(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     eastmoney_enabled = config.sources.get("eastmoney", True)
     if not eastmoney_enabled and getattr(config, "qmt_bridge_enabled", False):
-        from cnequity.adapters.qmt_bridge import fetch_shareholder_counts_qmt
+        from cnequity.sources.qmt_bridge import fetch_shareholder_counts_qmt
         from cnequity.steps.common import load_symbols
 
         symbols = backfill_of(config).symbol_list() or load_symbols(config)
@@ -1352,7 +1774,7 @@ def step_shareholder_counts(config: Config, trade_date: date, run_id: str, conte
             source="qmt_bridge",
         )
 
-    from cnequity.adapters.eastmoney.shareholders import fetch_shareholder_counts
+    from cnequity.datasets.shareholder_counts.source import fetch_shareholder_counts
 
     return _run_shareholder_step(
         config,
@@ -1367,7 +1789,7 @@ def step_shareholder_counts(config: Config, trade_date: date, run_id: str, conte
 
 @register_step("top_holders", group="fundamentals", depends_on=["instruments"])
 def step_top_holders(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
-    from cnequity.adapters.eastmoney.shareholders import (
+    from cnequity.datasets.top_holders.source import (
         fetch_noticed_top_holders,
         fetch_top_holders,
     )
@@ -1452,9 +1874,9 @@ def backfill_statement_gap_ths_official(
     requires ``[sources.ths_official].backfill`` because it changes what the lake
     holds, and a lake with no key keeps its existing sources untouched.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import ThsOfficialClient
-    from cnequity.adapters.ths_official.financials import fetch_statements
+    from cnequity.datasets.financial_statement_items.ths_official import fetch_statements
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import ThsOfficialClient
     from cnequity.storage.raw_archive import RawPayloadArchive, begin_capture
 
     dataset = "financial_statement_items"
@@ -1573,7 +1995,7 @@ def backfill_statement_gap_ths_official(
 
 def _tdx_fin_archive(config: Config, run_id: str, scope: str):
     """A raw archive bound to one package capture, or None when not archived."""
-    from cnequity.adapters.tdx_fin import SOURCE as TDX_FIN
+    from cnequity.datasets.financial_statement_items.tdx_fin import SOURCE as TDX_FIN
     from cnequity.storage.raw_archive import RawPayloadArchive, begin_capture
 
     dataset = "financial_statement_items"
@@ -1629,8 +2051,12 @@ def stage_financials_tdx_fin(
     age gives it. Neither overwrites a key the lake already has from
     EastMoney: the backup routes around a failure, it does not switch sources.
     """
-    from cnequity.adapters.tdx_fin import SOURCE as TDX_FIN
-    from cnequity.adapters.tdx_fin import fetch_index, fetch_package, package_rows
+    from cnequity.datasets.financial_statement_items.tdx_fin import SOURCE as TDX_FIN
+    from cnequity.datasets.financial_statement_items.tdx_fin import (
+        fetch_index,
+        fetch_package,
+        package_rows,
+    )
 
     dataset = "financial_statement_items"
     index = fetch_index(client=client, config=config)
@@ -1691,7 +2117,10 @@ def _tdx_fin_revenue_rows(
     gets a row only when its previous period's 营业收入 matched the lake's
     revenue; everyone else is left without one rather than understated.
     """
-    from cnequity.adapters.tdx_fin.packages import operating_income, previous_period
+    from cnequity.datasets.financial_statement_items.tdx_fin import (
+        operating_income,
+        previous_period,
+    )
     from cnequity.domain.canonical import dedupe_lazy_by_primary_key
     from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
     from cnequity.steps.fsi_peer import _cached_package
@@ -1742,9 +2171,11 @@ def _financials_from_tdx_fin(
     config: Config, run_id: str, trade_date: date, primary_error: Exception
 ) -> dict:
     """EastMoney's daily route failed; stage recent disclosures from 通达信."""
-    from cnequity.adapters.tdx_fin import SOURCE as TDX_FIN
-    from cnequity.adapters.tdx_fin import TdxFinPayloadError
-    from cnequity.adapters.tdx_fin.packages import latest_periods
+    from cnequity.datasets.financial_statement_items.tdx_fin import SOURCE as TDX_FIN
+    from cnequity.datasets.financial_statement_items.tdx_fin import (
+        TdxFinPayloadError,
+        latest_periods,
+    )
 
     if not config.sources.get(TDX_FIN, True):
         raise primary_error
@@ -1777,10 +2208,10 @@ def snapshot_corporate_actions_ths_official(config: Config, run_id: str) -> dict
     flag. One download replaces the 5,500 per-symbol requests the REST event
     stream would cost, and it is the only route that carries 配股 at all.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import client_from_config
-    from cnequity.adapters.ths_official.corporate_actions import fetch_corporate_actions_dump
+    from cnequity.datasets.corporate_actions.ths_official import fetch_corporate_actions_dump
     from cnequity.domain.schemas import data_version_for, with_provenance
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import client_from_config
     from cnequity.storage.source_snapshots import SnapshotStore
 
     if not getattr(config, "ths_official_verify_enabled", True):
@@ -1833,10 +2264,10 @@ def snapshot_financials_ths_official(
     Sampled, because the point is a standing second opinion rather than a mirror
     of a four-million-row dataset.
     """
-    from cnequity.adapters.ths_official import SOURCE as THS_SOURCE
-    from cnequity.adapters.ths_official import client_from_config
-    from cnequity.adapters.ths_official.financials import fetch_statements
+    from cnequity.datasets.financial_statement_items.ths_official import fetch_statements
     from cnequity.domain.schemas import data_version_for, with_provenance
+    from cnequity.sources.ths_official import SOURCE as THS_SOURCE
+    from cnequity.sources.ths_official import client_from_config
     from cnequity.storage.source_snapshots import SnapshotStore
 
     dataset = "financial_statement_items"

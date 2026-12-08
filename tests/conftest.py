@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import sys
 import tempfile
@@ -17,6 +18,17 @@ from cnequity.config.bootstrap import path_for_toml
 from cnequity.orchestrator.registry import STEP_REGISTRY as _LIVE_STEP_REGISTRY  # noqa: E402
 
 PRISTINE_STEP_NAMES = frozenset(_LIVE_STEP_REGISTRY)
+
+# Before any test opens DuckDB. An xdist worker otherwise inherits the engine
+# default, about 80% of RAM and one thread per core, and several of those
+# running together are what the OS kills during pre-push.
+_bounds_path = Path(__file__).parent / "_subprocess_guard" / "duckdb_bounds.py"
+_bounds_spec = importlib.util.spec_from_file_location("_cne_duckdb_bounds", _bounds_path)
+if _bounds_spec is None or _bounds_spec.loader is None:
+    raise RuntimeError(f"cannot load {_bounds_path}")
+_bounds = importlib.util.module_from_spec(_bounds_spec)
+_bounds_spec.loader.exec_module(_bounds)
+_bounds.install()
 
 
 def _arm_subprocess_network_guard() -> None:
@@ -80,6 +92,39 @@ def pytest_configure(config):
     import ctypes
 
     ctypes.windll.kernel32.SetConsoleCtrlHandler(None, True)
+
+
+def pytest_collection_modifyitems(config, items):
+    """Narrow the suite for pre-push and for CI shards.
+
+    ``CNE_SKIP_SLOW=1`` leaves out the tests in ``tests/slow_tests.txt``
+    (``scripts/dev/slow_tests.py`` writes it); CI always runs them.
+
+    ``CNE_TEST_SHARD=i/n`` keeps one shard's share, round-robin over
+    collection order, so a slow module is spread across the shards instead of
+    landing on one. Collection order is the same on every runner, so the
+    shards together run every test exactly once.
+    """
+    if os.environ.get("CNE_SKIP_SLOW") == "1":
+        listed = Path(__file__).with_name("slow_tests.txt")
+        slow = {
+            line.strip()
+            for line in listed.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")
+        }
+        config.hook.pytest_deselected(items=[item for item in items if item.nodeid in slow])
+        items[:] = [item for item in items if item.nodeid not in slow]
+    spec = os.environ.get("CNE_TEST_SHARD")
+    if not spec:
+        return
+    index, total = (int(part) for part in spec.split("/"))
+    if not 1 <= index <= total:
+        raise pytest.UsageError(f"CNE_TEST_SHARD={spec!r}: expected i/n with 1 <= i <= n")
+    keep = [item for position, item in enumerate(items) if position % total == index - 1]
+    config.hook.pytest_deselected(
+        items=[item for position, item in enumerate(items) if position % total != index - 1]
+    )
+    items[:] = keep
 
 
 @pytest.hookimpl(hookwrapper=True, trylast=True)
@@ -194,7 +239,7 @@ def _no_outbound_network(request, monkeypatch):
 def _plenty_of_disk_space(monkeypatch):
     """Tests see an ample disk, so [storage.free_space] never depends on the machine.
 
-    Below the default warn_gb (50 GB) retention would keep one day, and below
+    Below warn_gb retention would keep one day, and below
     stop_gb every write would be refused, on a nearly full laptop or CI runner.
     tests/unit/test_free_space.py sets the free space it tests.
     """

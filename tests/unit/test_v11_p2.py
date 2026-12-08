@@ -4,12 +4,12 @@ import polars as pl
 import pytest
 
 import cnequity.steps  # noqa: F401
-from cnequity.adapters.eastmoney.consensus import fetch_analyst_consensus
-from cnequity.adapters.eastmoney.institutional import (
+from cnequity.config import Config
+from cnequity.datasets.analyst_consensus.source import fetch_analyst_consensus
+from cnequity.datasets.institutional_holdings.source import (
     _quarter_end_dates,
     fetch_institutional_holdings,
 )
-from cnequity.config import Config
 from cnequity.derive.sentiment_scores import compute_sentiment_scores
 from cnequity.domain.schemas import validate_dataframe
 from cnequity.query import load
@@ -21,6 +21,8 @@ class FakeDatacenterClient:
 
     def get(self, url, **kwargs):
         class Resp:
+            status_code = 200
+
             def __init__(self, data):
                 self._data = data
 
@@ -29,6 +31,12 @@ class FakeDatacenterClient:
 
             def json(self):
                 return {"success": True, "result": {"data": self._data}}
+
+            @property
+            def content(self):
+                import json
+
+                return json.dumps(self.json()).encode()
 
         for key, rows in self.batches.items():
             if key in url:
@@ -56,7 +64,7 @@ def test_institutional_holdings_parses(monkeypatch):
     # Current RPT_MAIN_ORGHOLD schema: keyed by REPORT_DATE (no NOTICE_DATE),
     # HOULD_NUM / HOLD_VALUE / TOTALSHARES_RATIO, A-share via SECUCODE.
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.institutional._quarter_end_dates",
+        "cnequity.datasets.institutional_holdings.source._quarter_end_dates",
         lambda *args, **kwargs: ["2024-03-31"],
     )
     client = FakeDatacenterClient(
@@ -91,7 +99,7 @@ def test_institutional_holdings_parses(monkeypatch):
 
 def test_institutional_missing_numeric_fields_remain_null(monkeypatch):
     monkeypatch.setattr(
-        "cnequity.adapters.eastmoney.institutional._quarter_end_dates",
+        "cnequity.datasets.institutional_holdings.source._quarter_end_dates",
         lambda *args, **kwargs: ["2024-03-31"],
     )
     client = FakeDatacenterClient(
@@ -159,6 +167,39 @@ def test_analyst_consensus_parses():
     assert df["rating"][0] == "buy"
     assert df["analyst_count"][0] == 12
     assert df["pe_forecast"][0] is None
+
+
+def test_analyst_consensus_is_sorted_and_keeps_verifiable_wire_evidence(tmp_path):
+    """The step seals the snapshot's raw answers; the read must still leave them."""
+    from urllib.parse import parse_qs, urlparse
+
+    from cnequity.storage.raw_archive import verify_raw_archive
+
+    urls: list[str] = []
+    client = FakeDatacenterClient(
+        {"RPT_WEB_RESPREDICT": [{"SECUCODE": "600519.SH", "YEAR1": 2024, "EPS1": 1.0}]}
+    )
+    answer = client.get
+    client.get = lambda url, **kw: (urls.append(url), answer(url, **kw))[1]  # type: ignore[method-assign]
+    cfg = Config(data_root=tmp_path / "lake")
+    df = fetch_analyst_consensus(
+        date(2024, 6, 28),
+        client=client,  # type: ignore[arg-type]
+        config=cfg,
+        run_id="run-consensus",
+    )
+    assert df.height == 1
+    (url,) = urls
+    query = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+    assert (query["sortColumns"], query["sortTypes"]) == ("SECUCODE", "1")
+    evidence = verify_raw_archive(
+        cfg,
+        "analyst_consensus",
+        "run-consensus",
+        source="eastmoney",
+        request_scope="snapshot:2024-06-28",
+    )
+    assert evidence
 
 
 def test_analyst_consensus_missing_numeric_fields_remain_null():

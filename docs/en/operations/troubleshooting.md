@@ -23,7 +23,7 @@ Find the scope of the failure before acting: `cne status` shows the latest run, 
 | `cne status` shows runs stuck in `running` | The process was killed or ran out of memory. The next `cne run daily` or `cne run retry` reconciles and recovers them; to clean up now, run `cne run clean --reconcile-runs`, which skips runs that still hold their lock |
 | `worker pool broke` in the log | A child process exited (often from running out of memory); unfinished batches are retried serially |
 | `no batch finished and no worker reported progress` in the log | A worker hung; after `[orchestrator].batch_stall_seconds` the batches rerun in the current process. If it keeps happening, set `tdx_daily_backend = "thread"` and open an Issue |
-| Only `still working` for a long time | The next line names the batch and how long it has been silent. On Linux and macOS, run `kill -USR1 <pid>` as the log suggests to write every thread's stack to stderr |
+| Only `still working` for a long time | The next line names the batch and how long it has been silent. On Linux and macOS, run `kill -USR1 <pid>` as the log suggests; on Windows, create the `cne-stack-<pid>` file in the temporary directory the log names. Either writes every thread's stack to stderr |
 | Initialization was interrupted | Keep the data and config and rerun the same `cne init`; successful batches are not fetched again |
 
 ## Sources and rate limits {#sources}
@@ -33,7 +33,6 @@ Rule: time can wait, and a ban costs far more than waiting another day. Do not l
 | Symptom | Cause and fix |
 |---|---|
 | Requests are refused, time out, or reset | Check cooldowns and budgets with `cne sources limits`, and resume after the cooldown. To verify, run a bounded probe with `cne sources probe --only <source>` |
-| EastMoney push2 returns 502 or drops connections | The egress may be restricted. Set `[sources.eastmoney] push2_paused = true` or `CNE_PUSH2_PAUSED=1` to stop push2 requests while other sources continue; after the cooldown and circuit breaker expire, lift the pause and probe once |
 | Baostock blacklist or "daily request limit reached" | 50,000 requests a day over one connection, with blacklist durations that grow with each occurrence in the year. The client stops locally and cools down, keeping symbols already fetched; after the cooldown, rerun the same command |
 | EastMoney data center reports `rejected schema` | The source's columns no longer match the client contract, and the group does not publish. Keep the report name and error code, check for a fixed release or open an Issue; do not treat it as empty data |
 | `daily_bars` reports `remain absent` and the watermark stops | A security is missing a session inside the window and neither the primary nor backup sources can fill it. Check `daily_bars_interior_gap` in the findings: if the codes are ETFs or LOFs, check `[universe].ingest`; if only today is missing, `cne run retry` after the backup source's budget recovers; check independent backups with `cne sources substitutes` |

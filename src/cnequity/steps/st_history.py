@@ -1,7 +1,7 @@
 """Import the raw QMT ST/*ST interval table into ``st_history`` (``source=qmt``).
 
 区间语义（左闭右开、``20380119`` 哨兵归一 NULL）由适配器
-``cnequity.adapters.qmt_st.fetch_st_intervals`` 负责；本步骤只决定范围、
+``cnequity.sources.qmt_st.fetch_st_intervals`` 负责；本步骤只决定范围、
 落 staging，并报告区间数与代码数。
 
 Deliberately NOT wired into ``trading_status``：逐日 ``risk_warning`` 由
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from cnequity.adapters.qmt_st import ST_QMT_SOURCE, QmtStSourceError, fetch_st_intervals
+from cnequity.sources.qmt_st import ST_QMT_SOURCE, QmtStSourceError, fetch_st_intervals
 from cnequity.domain.schemas import with_provenance
 from cnequity.orchestrator.registry import register_step
 from cnequity.steps.common import load_symbols

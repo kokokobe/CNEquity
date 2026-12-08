@@ -64,13 +64,13 @@ enabled = false
 | `[minute_bars]`、`[trade_ticks]`、`[futures]` | 分钟线、分笔、期货与期权，默认关闭。请求量和磁盘量随范围增长，先在小范围核对用量 |
 | `[orchestrator]` | 并发与重试：`workers`、`tdx_daily_workers`、`source_concurrency`（每个来源的在途请求上限）、`batch_size`、`max_retries`、`batch_stale_seconds`、`batch_stall_seconds` |
 | `[on_demand]` | 按需抓取的数据集（默认 `stock_news`、`research_reports`），由 `cne query --dataset X --symbol Y` 触发 |
-| `[raw_archive]` | 来源原始响应压缩存到 `meta/raw`。请求凭证、代理设置、Cookie 和 authorization 头一律不存档。大原文可用 `cne storage raw-external` 登记到外置目录 |
+| `[raw_archive]` | 来源原始响应压缩存到 `meta/raw`。请求凭证、代理设置、Cookie 和 authorization 头一律不存档。大原文可用 `cne storage raw-external` 登记到外置目录。`pack_after_days`（默认 7，0 关闭）：`cne run maintain` 把早于这个天数的日期各打包成两个 Parquet 文件，原地读取，可用 `cne storage raw-pack` 预览或手动执行 |
 
 ## 来源 {#sources}
 
 `[sources.<名称>]` 每段管一个来源或请求通道：`enabled` 和 `min_interval_seconds`（跨进程的请求间隔）是共同的键，东方财富另有分主机的限速、每日预算、熔断和代理设置，Baostock 有批次冷却。模板注释说明了每个键。这些是客户端的保守设置，不是来源承诺的安全配额；不用的来源写 `enabled = false`，不要靠删配置段表示关闭。
 
-`[tdx_protocol]` 管通达信行情协议（主机、限速、超时）；`[failover]` 配置主备来源快照与比对，不会自动切换主来源；`[exchange_audit]` 把日线与交易所发布的收盘价对照，结果只作提示，不让运行失败。
+`[tdx_protocol]` 管通达信行情协议（主机、限速、超时）；`[failover]` 配置主备来源快照与比对，不会自动切换主来源（日线用新浪批量行情做同日对照，全市场约 8 次请求）；`[exchange_audit]` 把日线与交易所发布的收盘价对照，结果只作提示，不让运行失败。
 
 同一网络出口上有多个湖或多个进程时，设同一个 `CNE_RATE_LIMIT_ROOT`，让它们共用限速、冷却和预算账本。
 
@@ -101,7 +101,7 @@ Tushare 默认只用于按需回填（`[sources.tushare].daily = false`）。设
 |---|---|
 | `[quality]` | `publication_gate`：发布前审计候选数据，`off`（默认）、`shadow`、`block`。`audit_gate`：发布后审计报 `error` 时运行怎么办，`off`、`shadow`（默认，只记录到 `meta/quality/audit_gate.jsonl`）、`block`（运行失败，但不撤回已发布数据）。`run_failure_window_hours`（默认 24）和 `run_failure_streak`（默认 3，0 关闭）：窗口内连续这么多次运行不健康时报告 |
 | `[storage.retention]` | `keep_generations`（默认 5）：每个数据集保留的最近修订数，0 不自动清理。`keep_days`（默认 7，0 为不限）：被替换的修订只有在这么多天内当过当前修订才保留。当前修订和 `cne storage hold` 登记过的修订始终保留 |
-| `[storage.free_space]` | 湖所在磁盘的可用空间（GB）。低于 `warn_gb`（默认 50）时，保留策略对被替换的修订只保留一天，`cne run maintain` 判为失败；低于 `stop_gb`（默认 10）时，运行、回补、派生和修复都拒绝开始。0 关闭对应检查 |
+| `[storage.free_space]` | 湖所在磁盘的可用空间（GB）。低于 `warn_gb` 时，保留策略对被替换的修订只保留一天，`cne run maintain` 判为失败；低于 `stop_gb` 时，运行、回补、派生和修复都拒绝开始。0 关闭对应检查。默认 `"auto"` 按磁盘大小取值：`warn_gb` 为磁盘的 15%（最多 50），`stop_gb` 为 5%（最多 10） |
 | `[research]` | `holdout_start`：`cne decision-data` 拒绝触及这一天的窗口，让留作样本外检验的数据不被证据盘点看到 |
 
 两种门禁的分工见[整体设计](../architecture/overview.md#quality)。切换到 `block` 之前，先读 shadow 模式的记录，了解它会多频繁触发。
@@ -137,10 +137,10 @@ memory_limit = "2GB"    # 8GB 机器可用 "4GB"
 
 - 缩小范围：`[universe].ingest = "all_a_sh_sz"`，不开 `[minute_bars]`、`[trade_ticks]`、`[futures]`。
 - 少留旧修订：`[storage.retention]` 的 `keep_generations` 调到 2 到 3。
-- 调低空间检查：`[storage.free_space].warn_gb` 默认 50，在 50GB 的盘上会一直告警并让每日维护判为失败，改成 `warn_gb = 10`、`stop_gb = 3` 一类的值。
+- 空间检查默认按磁盘大小取值（`[storage.free_space]` 的 `"auto"`），50GB 的盘上约为剩 7.5GB 告警、剩 2.5GB 停止写入。显式写过 `warn_gb = 50` 的配置在小盘上会一直告警并让每日维护判为失败，改回 `"auto"` 或更小的值。
 - 定期运行 `cne run clean`。
 
-**副本占多少空间取决于文件系统。** 快照和演练副本在 macOS 的 APFS、Linux 的 btrfs 和 XFS（reflink）上是克隆，几乎不占额外空间；Windows 上用 Python 3.12 或更高版本时，ReFS 和开发驱动器（Dev Drive，Windows 11 24H2 起）同样克隆。Linux 的 ext4 和 Windows 的 NTFS 不支持克隆，每个副本占满整份空间，磁盘紧张时少建快照和演练副本。
+**副本占多少空间取决于文件系统。** 快照和演练副本在 macOS 的 APFS、Linux 的 btrfs 和 XFS（reflink）上是克隆，几乎不占额外空间；Windows 上用 Python 3.12 或更高版本时，ReFS 和开发驱动器（Dev Drive，Windows 11 24H2 起）同样克隆。Linux 的 ext4 和 Windows 的 NTFS 不支持克隆，每个副本占满整份空间，磁盘紧张时少建快照和演练副本。Windows 上修复和派生改写分区时，取出的分区也是复制而不是硬链接（Windows 无法把链接出的文件设为只读来防止改写），改写期间临时多占这些分区的空间。
 
 ## 环境变量 {#environment}
 
@@ -149,7 +149,6 @@ memory_limit = "2GB"    # 8GB 机器可用 "4GB"
 | `CNE_CONFIG` | 配置路径，优先级低于 `--config` |
 | `CNE_LOG_DIR` | 命令日志目录，默认 `{data.root}/logs`。日志文件名为 `cne-<命令>-<UTC 时间>-<进程号>.log` |
 | `CNE_RATE_LIMIT_ROOT` | 共享限速、冷却和预算账本的目录 |
-| `CNE_PUSH2_PAUSED=1` | 在本地暂停东方财富 push2 系请求，与 `[sources.eastmoney] push2_paused` 相同 |
 | `CNE_SOURCE_VANTAGE` | 单次运行覆盖 `[source_health].vantage` |
 | `CNE_SCHEDULER_LOCK_DIR`、`CNE_LOCK_DIR` | 调度锁目录，默认 `{data.root}/locks` |
 | `EQUITYLAKE_EXTENSION_DIR`、`EQUITYLAKE_EXTENSION_MIRROR` | 湖目录需要的 DuckDB 扩展的本地目录或镜像，官方扩展站点连不上时使用 |

@@ -49,7 +49,7 @@ def _tdx(monkeypatch, **over) -> None:
     }
     row.update(over)
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars",
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars",
         lambda *a, **k: pl.DataFrame([row]),
     )
 
@@ -114,7 +114,7 @@ def test_a_key_tdx_never_served_is_counted_not_ignored(cfg, monkeypatch):
     """The board's retired 8xxxxx/430xxx codes are ~218,000 such rows. Counting
     them nowhere is how a repair reports success over rows it never touched."""
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars",
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars",
         lambda *a, **k: pl.DataFrame(
             [
                 {
@@ -141,7 +141,7 @@ def test_a_source_that_raises_leaves_every_row_as_it_was(cfg, monkeypatch):
     def _boom(*a, **k):
         raise RuntimeError("TDX returned no bars")
 
-    monkeypatch.setattr("cnequity.adapters.tdx_protocol.client.fetch_daily_bars", _boom)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.fetch_daily_bars", _boom)
     updated, findings = _run(cfg, _stored())
 
     assert updated["amount"][0] is None
@@ -171,7 +171,7 @@ def test_a_delisted_beijing_row_can_be_supplemented_from_qmt(cfg, monkeypatch):
         "source": "sina",
     }
     monkeypatch.setattr(
-        "cnequity.adapters.qmt_bridge.fetch_daily_bars_qmt",
+        "cnequity.sources.qmt_bridge.fetch_daily_bars_qmt",
         lambda *a, **k: pl.DataFrame(
             [
                 {
@@ -205,7 +205,7 @@ def test_a_qmt_price_mismatch_leaves_beijing_row_alone(cfg, monkeypatch):
         "source": "sina",
     }
     monkeypatch.setattr(
-        "cnequity.adapters.qmt_bridge.fetch_daily_bars_qmt",
+        "cnequity.sources.qmt_bridge.fetch_daily_bars_qmt",
         lambda *a, **k: pl.DataFrame([{**row, "close": 10.16, "amount": 14_209_645.0}]),
     )
     stored = pl.DataFrame([row])
@@ -284,7 +284,7 @@ def test_sina_history_repair_asks_tdx_only_for_null_sina_rows(tmp_path, monkeypa
             ]
         )
 
-    monkeypatch.setattr("cnequity.adapters.tdx_protocol.client.fetch_daily_bars", fetch)
+    monkeypatch.setattr("cnequity.datasets.daily_bars.tdx.fetch_daily_bars", fetch)
     result = bars.repair_sina_history_amounts_from_tdx(lake, day, day, "repair", None)
 
     # 沪深与京分批请求：京批探活不该拖累沪深，反之亦然。
@@ -393,10 +393,10 @@ def test_a_delisted_sina_row_falls_back_to_baostock_when_tdx_serves_nothing(tmp_
     day = date(2015, 1, 5)
     lake = _seed_lake(tmp_path, [_sina_row("000004.SZ", day)])
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars", _tdx_serves_nothing
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars", _tdx_serves_nothing
     )
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.delisted_bars.fetch_delisted_bars",
+        "cnequity.datasets.daily_bars.baostock_delisted.fetch_delisted_bars",
         lambda symbols, start, end, **k: (_baostock_rows("000004.SZ", day), []),
     )
     result = bars.repair_sina_history_amounts_from_tdx(lake, day, day, "repair", None)
@@ -420,10 +420,10 @@ def test_a_baostock_price_disagreement_leaves_the_row_alone(tmp_path, monkeypatc
     day = date(2015, 1, 5)
     lake = _seed_lake(tmp_path, [_sina_row("000004.SZ", day)])
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars", _tdx_serves_nothing
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars", _tdx_serves_nothing
     )
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.delisted_bars.fetch_delisted_bars",
+        "cnequity.datasets.daily_bars.baostock_delisted.fetch_delisted_bars",
         lambda symbols, start, end, **k: (_baostock_rows("000004.SZ", day, close=10.9), []),
     )
     result = bars.repair_sina_history_amounts_from_tdx(lake, day, day, "repair", None)
@@ -445,10 +445,10 @@ def test_baostock_unserved_keeps_the_null(tmp_path, monkeypatch):
     day = date(2015, 1, 5)
     lake = _seed_lake(tmp_path, [_sina_row("000004.SZ", day)])
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars", _tdx_serves_nothing
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars", _tdx_serves_nothing
     )
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.delisted_bars.fetch_delisted_bars",
+        "cnequity.datasets.daily_bars.baostock_delisted.fetch_delisted_bars",
         lambda symbols, start, end, **k: ([], []),
     )
     result = bars.repair_sina_history_amounts_from_tdx(lake, day, day, "repair", None)
@@ -474,10 +474,10 @@ def test_the_tdx_unserved_finding_does_not_claim_rows_baostock_will_retry(
         tmp_path, [_sina_row("000004.SZ", day), _sina_row("920001.BJ", day)]
     )
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars", _tdx_serves_nothing
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars", _tdx_serves_nothing
     )
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.delisted_bars.fetch_delisted_bars",
+        "cnequity.datasets.daily_bars.baostock_delisted.fetch_delisted_bars",
         lambda symbols, start, end, **k: (_baostock_rows("000004.SZ", day), []),
     )
     result = bars.repair_sina_history_amounts_from_tdx(lake, day, day, "repair", None)
@@ -501,7 +501,7 @@ def test_symbols_baostock_cannot_serve_are_not_asked(tmp_path, monkeypatch):
         tmp_path, [_sina_row("920001.BJ", day), _sina_row("163907.SZ", day)]
     )
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_daily_bars", _tdx_serves_nothing
+        "cnequity.datasets.daily_bars.tdx.fetch_daily_bars", _tdx_serves_nothing
     )
     asked: list[list[str]] = []
 
@@ -510,7 +510,7 @@ def test_symbols_baostock_cannot_serve_are_not_asked(tmp_path, monkeypatch):
         return ([], [])
 
     monkeypatch.setattr(
-        "cnequity.adapters.baostock.delisted_bars.fetch_delisted_bars", fetch_delisted
+        "cnequity.datasets.daily_bars.baostock_delisted.fetch_delisted_bars", fetch_delisted
     )
     bars.repair_sina_history_amounts_from_tdx(lake, day, day, "repair", None)
 
@@ -526,7 +526,7 @@ def test_a_sina_fund_row_supplements_from_qmt(tmp_path, monkeypatch):
     day = date(2025, 3, 12)
     lake = _seed_lake(tmp_path, [_sina_row("163907.SZ", day)])
     monkeypatch.setattr(
-        "cnequity.adapters.qmt_bridge.fetch_daily_bars_qmt",
+        "cnequity.sources.qmt_bridge.fetch_daily_bars_qmt",
         lambda *a, **k: pl.DataFrame(
             [
                 {

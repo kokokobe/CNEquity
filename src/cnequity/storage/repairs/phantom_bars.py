@@ -49,14 +49,15 @@ _COPY_SOURCE_SESSIONS = 5
 
 
 def _default_baostock(names: list[str], lo: date, hi: date, config: Config) -> list[dict]:
-    from cnequity.adapters.baostock.delisted_bars import fetch_delisted_bars
+    from cnequity.datasets.daily_bars.baostock_delisted import fetch_delisted_bars
 
     rows, _failed = fetch_delisted_bars(names, lo, hi, config=config)
     return list(rows or [])
 
 
 def _default_tdx(names: list[str], lo: date, hi: date, config: Config) -> pl.DataFrame:
-    from cnequity.adapters.tdx_protocol.client import TdxSourceError, fetch_daily_bars
+    from cnequity.datasets.daily_bars.tdx import fetch_daily_bars
+    from cnequity.sources.tdx_protocol.client import TdxSourceError
 
     try:
         return fetch_daily_bars(names, lo, hi, config=config)
@@ -70,7 +71,7 @@ def _default_tdx(names: list[str], lo: date, hi: date, config: Config) -> pl.Dat
 
 
 def _default_qmt(names: list[str], lo: date, hi: date, config: Config) -> pl.DataFrame:
-    from cnequity.adapters.qmt_bridge import fetch_daily_bars_qmt
+    from cnequity.sources.qmt_bridge import fetch_daily_bars_qmt
 
     try:
         return fetch_daily_bars_qmt(names, lo, hi, config=config)

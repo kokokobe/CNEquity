@@ -490,7 +490,7 @@ def test_symbol_universe_ignores_padded_subscription_placeholders(tmp_path):
 
 
 def test_tdx_instrument_frame_marks_cdr_asset_type():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     pdf = pl.DataFrame({"code": ["600519", "689009"], "name": ["Moutai", "Ninebot"]})
     out = _filter_instrument_frame(pdf, "SH")
@@ -499,7 +499,7 @@ def test_tdx_instrument_frame_marks_cdr_asset_type():
 
 
 def test_tdx_instrument_frame_rejects_malformed_codes():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     out = _filter_instrument_frame(
         pl.DataFrame(
@@ -517,7 +517,7 @@ def test_tdx_instrument_frame_rejects_non_numeric_code_with_valid_prefix():
     # "60abcd" starts with the SH "60" prefix but is not a clean 6-digit code —
     # regression test for a mask that ANDed the digit-validity check with a
     # literal False, silently disabling it while still passing prefix-only cases.
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     out = _filter_instrument_frame(
         pl.DataFrame({"code": ["60abcd", "600519"], "name": ["bad", "Moutai"]}),
@@ -527,7 +527,7 @@ def test_tdx_instrument_frame_rejects_non_numeric_code_with_valid_prefix():
 
 
 def test_tdx_instrument_frame_marks_etf_asset_type():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     sh_out = _filter_instrument_frame(
         pl.DataFrame(
@@ -550,7 +550,7 @@ def test_tdx_instrument_frame_marks_etf_asset_type():
 
 
 def test_tdx_instrument_frame_rejects_unlisted_pre_close_sentinel():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     sentinel = 5.877471754111438e-39
     out = _filter_instrument_frame(
@@ -568,220 +568,24 @@ def test_tdx_instrument_frame_rejects_unlisted_pre_close_sentinel():
 
 
 def test_enrich_instrument_list_dates_fills_nulls(tmp_path, monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
+    from cnequity.datasets.instruments import list_dates as em_inst
 
     cfg = Config(data_root=tmp_path / "data", sources={"eastmoney": True})
     df = pl.DataFrame([_instrument("600519.SH")])
 
     monkeypatch.setattr(
-        em_inst,
-        "fetch_list_date_map",
-        lambda **kwargs: {"600519.SH": date(2001, 8, 27)},
+        em_inst, "_baostock_list_dates", lambda *a, **k: {"600519.SH": date(2001, 8, 27)}
     )
 
     enriched = em_inst.enrich_instrument_list_dates(cfg, df)
     assert enriched["list_date"][0] == date(2001, 8, 27)
 
 
-def test_fetch_ipo_list_date_map_fills_only_explicit_listing_dates(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    calls: list[tuple[str, str]] = []
-
-    def _datacenter(client, report, columns, *, filter_expr, **kwargs):
-        calls.append((report, filter_expr))
-        return [
-            {
-                "SECUCODE": "920157.BJ",
-                "SECURITY_CODE": "920157",
-                "LISTING_DATE": "2026-10-09 00:00:00",
-            },
-            {"SECUCODE": "301718.SZ", "SECURITY_CODE": "301718", "LISTING_DATE": None},
-        ]
-
-    monkeypatch.setattr(em_inst, "fetch_datacenter", _datacenter)
-    out = em_inst.fetch_ipo_list_date_map(["301718.SZ", "920157.BJ"], client=object())
-
-    assert out == {"920157.BJ": date(2026, 10, 9)}
-    assert calls == [
-        (
-            "RPTA_APP_IPOAPPLY",
-            '(SECURITY_CODE in ("301718","920157"))',
-        )
-    ]
-
-
-def test_ipo_source_failure_keeps_list_dates_null(tmp_path, monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    cfg = Config(data_root=tmp_path / "data", sources={"eastmoney": True})
-    df = pl.DataFrame([_instrument("920157.BJ")])
-
-    monkeypatch.setattr(em_inst, "fetch_list_date_map", lambda **kwargs: {})
-
-    def _boom(*args, **kwargs):
-        raise RuntimeError("IPO report failed")
-
-    monkeypatch.setattr(em_inst, "fetch_ipo_list_date_map", _boom)
-    out = em_inst.enrich_instrument_list_dates(cfg, df)
-
-    assert out["list_date"].to_list() == [None]
-
-
-def test_push2_failure_still_uses_ipo_datacenter(tmp_path, monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    cfg = Config(data_root=tmp_path / "data", sources={"eastmoney": True})
-    df = pl.DataFrame([_instrument("920157.BJ")])
-
-    def _boom(**kwargs):
-        raise RuntimeError("push2 paused")
-
-    monkeypatch.setattr(em_inst, "fetch_list_date_map", _boom)
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_ipo_list_date_map",
-        lambda symbols, **kwargs: {"920157.BJ": date(2026, 10, 9)},
-    )
-    out = em_inst.enrich_instrument_list_dates(cfg, df)
-
-    assert out["list_date"].to_list() == [date(2026, 10, 9)]
-
-
-def test_fetch_list_date_map_closes_owned_client_on_success(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    class _Client:
-        closed = False
-
-        def close(self):
-            self.closed = True
-
-    created: list[_Client] = []
-
-    def _factory(**kwargs):
-        client = _Client()
-        created.append(client)
-        return client
-
-    monkeypatch.setattr(em_inst, "EastMoneyClient", _factory)
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_clist_pages",
-        lambda client, fields, fs=None: [{"f12": "600519", "f13": 1, "f26": "20010827"}],
-    )
-    assert em_inst.fetch_list_date_map() == {"600519.SH": date(2001, 8, 27)}
-    assert created[0].closed is True
-
-
-def test_fetch_list_date_map_infers_exchange_when_clist_market_is_missing(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_clist_pages",
-        lambda client, fields, fs=None: [
-            {"f12": "600519", "f13": 0, "f26": "20010827"},
-            {"f12": "000001", "f13": "0", "f26": "19910403"},
-            {"f12": "920001", "f13": "bad", "f26": "20240701"},
-        ],
-    )
-    assert em_inst.fetch_list_date_map(client=object()) == {
-        "600519.SH": date(2001, 8, 27),
-        "000001.SZ": date(1991, 4, 3),
-        "920001.BJ": date(2024, 7, 1),
-    }
-
-
-def test_fetch_list_date_map_skips_nonfinite_list_date(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_clist_pages",
-        lambda client, fields, fs=None: [
-            {"f12": "600519", "f13": 1, "f26": "inf"},
-            {"f12": "000001", "f13": 0, "f26": "19910403"},
-        ],
-    )
-
-    assert em_inst.fetch_list_date_map(client=object()) == {
-        "000001.SZ": date(1991, 4, 3),
-    }
-
-
-def test_fetch_list_date_map_skips_invalid_eight_digit_date(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    monkeypatch.setattr(
-        em_inst,
-        "fetch_clist_pages",
-        lambda client, fields, fs=None: [
-            {"f12": "600519", "f13": 1, "f26": "20241340"},
-            {"f12": "000001", "f13": 0, "f26": "19910403"},
-        ],
-    )
-
-    assert em_inst.fetch_list_date_map(client=object()) == {
-        "000001.SZ": date(1991, 4, 3),
-    }
-
-
-def test_fetch_list_date_map_includes_etf_board(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    def _pages(client, fields, fs=None):
-        if "MK" in (fs or ""):
-            return [{"f12": "588200", "f13": 1, "f26": "20221026"}]
-        return [{"f12": "600519", "f13": 1, "f26": "20010827"}]
-
-    monkeypatch.setattr(em_inst, "fetch_clist_pages", _pages)
-    assert em_inst.fetch_list_date_map(client=object()) == {
-        "600519.SH": date(2001, 8, 27),
-        "588200.SH": date(2022, 10, 26),
-    }
-
-
-def test_symbol_from_clist_etf_infers_exchange_from_prefix():
-    from cnequity.adapters.eastmoney import common as em_common
-
-    assert em_common.symbol_from_clist_etf("588200", 0) == "588200.SH"
-    assert em_common.symbol_from_clist_etf("159915", 0) == "159915.SZ"
-    assert em_common.symbol_from_clist_etf("600519", 1) is None
-
-
-def test_fetch_list_date_map_closes_owned_client_on_error(monkeypatch):
-    from cnequity.adapters.eastmoney import instruments as em_inst
-
-    class _Client:
-        closed = False
-
-        def close(self):
-            self.closed = True
-
-    created: list[_Client] = []
-
-    def _factory(**kwargs):
-        client = _Client()
-        created.append(client)
-        return client
-
-    monkeypatch.setattr(em_inst, "EastMoneyClient", _factory)
-
-    def _boom(client, fields, fs=None):
-        raise RuntimeError("clist failed")
-
-    monkeypatch.setattr(em_inst, "fetch_clist_pages", _boom)
-    with pytest.raises(RuntimeError, match="clist failed"):
-        em_inst.fetch_list_date_map()
-    assert created[0].closed is True
-
-
 def test_tdx_instrument_frame_strips_fixed_width_name_padding():
     # TDX serves names in a fixed-width field padded with NULs. Left in, they
     # reach curated ("C格林\x00\x00\x00") and silently break every equality,
     # join and display on the column — 1,718 stored rows carried them.
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     out = _filter_instrument_frame(
         pl.DataFrame(
@@ -921,7 +725,7 @@ def test_a_relisted_symbol_drops_the_inferred_delist_date_that_predates_it(tmp_p
 
 
 def test_tdx_fund_codes_distinguish_trade_codes_from_normal_named_subscription_codes():
-    from cnequity.adapters.tdx_protocol.client import _filter_instrument_frame
+    from cnequity.datasets.instruments.tdx import _filter_instrument_frame
 
     frame = pl.DataFrame(
         {

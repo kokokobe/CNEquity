@@ -42,7 +42,6 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
-from urllib.parse import urlparse
 
 from cnequity.config import Config
 from cnequity.domain.http_policy import SourceCoolingDown, record_http_response
@@ -185,14 +184,16 @@ def _classify(exc: Exception) -> tuple[ProbeStatus, str]:
     """Blocked, empty or down — the distinction is the whole point of the page."""
     import httpx
 
-    from cnequity.adapters.eastmoney.host_guard import EastMoneyHostBlockedError
+    from cnequity.sources.eastmoney_host_guard import EastMoneyHostBlockedError
 
     if isinstance(exc, (ProbeBlocked, SourceCoolingDown, EastMoneyHostBlockedError)):
         return ProbeStatus.BLOCKED, _detail(exc)
     if isinstance(exc, ProbeEmpty):
         return ProbeStatus.EMPTY, _detail(exc)
-    if isinstance(exc, httpx.HTTPStatusError):
-        code = exc.response.status_code
+    from cnequity.domain.rate_limit import http_status_of
+
+    code = http_status_of(exc) if isinstance(exc, (httpx.HTTPStatusError, RuntimeError)) else None
+    if code is not None:
         if code in _BLOCKED_STATUS_CODES:
             return ProbeStatus.BLOCKED, f"HTTP {code}"
         return ProbeStatus.DOWN, f"HTTP {code}"
@@ -204,7 +205,7 @@ def _classify(exc: Exception) -> tuple[ProbeStatus, str]:
 
 
 def _probe_tdx(config: Config) -> str:
-    from cnequity.adapters.tdx_protocol.client import fetch_daily_bars
+    from cnequity.datasets.daily_bars.tdx import fetch_daily_bars
 
     end = _recent_weekday()
     df = fetch_daily_bars(
@@ -227,66 +228,15 @@ def _eastmoney_json(config: Config, url: str) -> dict:
     with an HTML body: parsing that reports a JSON decode error and classifies
     as ``down``, hiding the status code that says which of the two it was.
     """
-    from cnequity.adapters.eastmoney.em_auth import EastMoneyClient
+    from cnequity.sources.eastmoney_client import EastMoneyClient
 
     resp = EastMoneyClient(config=config).get(url)
     resp.raise_for_status()
     return resp.json()
 
 
-def _probe_em_push2(config: Config) -> str:
-    """Walk the clist host list, exactly as ``fetch_clist_pages`` does.
-
-    Probing only the first host reported this source down while every clist
-    sweep in the pipeline was succeeding on a later one: push2 answers 502
-    while push2delay serves the same query. A probe that is redder than the
-    pipeline sends people chasing an outage that is not there.
-    """
-    from cnequity.adapters.eastmoney.common import ALL_A_FS, PUSH2_CLIST_HOSTS
-
-    last_exc: Exception | None = None
-    for host in PUSH2_CLIST_HOSTS:
-        url = (
-            f"{host}/api/qt/clist/get"
-            f"?pn=1&pz=1&po=1&np=1&fltt=2&invt=2&fid=f12&fs={ALL_A_FS}&fields=f12,f14"
-        )
-        try:
-            payload = _eastmoney_json(config, url)
-        except Exception as exc:  # noqa: BLE001 — alternate host only for non-refusals
-            if _classify(exc)[0] == ProbeStatus.BLOCKED:
-                raise
-            last_exc = exc
-            continue
-        total = int((payload.get("data") or {}).get("total") or 0)
-        if not total:
-            last_exc = ProbeEmpty(Message(N_("clist returned total=0")))
-            continue
-        suffix = (
-            ""
-            if host == PUSH2_CLIST_HOSTS[0]
-            else Message(N_(" (via %s)"), urlparse(host).hostname)
-        )
-        return Message(N_("%d symbols market-wide%s"), total, suffix)
-    raise last_exc if last_exc else ProbeEmpty(Message(N_("clist has no usable host")))
-
-
-def _probe_em_push2his(config: Config) -> str:
-    from cnequity.adapters.eastmoney.common import PUSH2HIS_KLINE_HOSTS
-
-    url = (
-        f"{PUSH2HIS_KLINE_HOSTS[0]}/api/qt/stock/kline/get"
-        "?secid=1.600519&klt=101&fqt=0&beg=0&end=20500101&lmt=5"
-        "&fields1=f1,f2,f3&fields2=f51,f52,f53,f54,f55"
-    )
-    payload = _eastmoney_json(config, url)
-    klines = (payload.get("data") or {}).get("klines") or []
-    if not klines:
-        raise ProbeEmpty(Message(N_("kline returned nothing")))
-    return Message(N_("%d K-lines"), len(klines))
-
-
 def _probe_em_datacenter(config: Config) -> str:
-    from cnequity.adapters.eastmoney.common import DATACENTER_BASE
+    from cnequity.sources.eastmoney_common import DATACENTER_BASE
 
     url = (
         f"{DATACENTER_BASE}?reportName=RPT_SHAREBONUS_DET"
@@ -302,7 +252,7 @@ def _probe_em_datacenter(config: Config) -> str:
 
 
 def _probe_sina(config: Config) -> str:
-    from cnequity.adapters.sina.bars import symbol_exists
+    from cnequity.datasets.daily_bars.sina import symbol_exists
 
     last = symbol_exists("600519.SH", config=config)
     if last is None:
@@ -324,18 +274,19 @@ def _probe_sina_futures(config: Config) -> str:
     """
     from datetime import timedelta
 
-    from cnequity.adapters.sina.domestic_futures import (
+    from cnequity.datasets.commodity_bars.source import (
         DOMESTIC_CONTRACTS,
-        fetch_domestic_commodity_bars_range,
+        fetch_commodity_bars_range,
     )
 
     end = _recent_weekday()
     # One contract, one request: the vendor bans by account, not by endpoint,
     # so a health check must not spend the budget the sweep needs.
-    frame = fetch_domestic_commodity_bars_range(
+    frame = fetch_commodity_bars_range(
         end - timedelta(days=10),
         end,
         contracts=DOMESTIC_CONTRACTS[:1],
+        include_offshore=False,
         config=config,
     )
     if frame.is_empty():
@@ -354,7 +305,7 @@ def _probe_futures_exchange(exchange: str, reader=None) -> Callable[[Config], st
     def probe(config: Config) -> str:
         from datetime import timedelta
 
-        from cnequity.adapters.futures_exchange.common import (
+        from cnequity.sources.futures_exchange import (
             FuturesDayUnavailable,
             FuturesSourceBlocked,
         )
@@ -406,7 +357,7 @@ def _probe_dce_official(config: Config) -> str:
 def _probe_cninfo(config: Config) -> str:
     import httpx
 
-    from cnequity.adapters.cninfo.announcements import _CNINFO_URL
+    from cnequity.datasets.announcement_index.cninfo_query import _CNINFO_URL
 
     day = _recent_weekday()
     with httpx.Client(timeout=TIMEOUT_SECONDS, headers={"User-Agent": "Mozilla/5.0"}) as client:
@@ -431,8 +382,8 @@ def _probe_cninfo(config: Config) -> str:
 
 
 def _probe_ths_kline(config: Config) -> str:
-    from cnequity.adapters.ths.boards import _get
-    from cnequity.adapters.ths.stock_bars import _STOCK_KLINE_URL
+    from cnequity.datasets.daily_bars.ths import _STOCK_KLINE_URL
+    from cnequity.datasets.sector_bars.ths import _get
 
     text = _get(
         _STOCK_KLINE_URL.format(code="600519", part="last"),
@@ -445,7 +396,7 @@ def _probe_ths_kline(config: Config) -> str:
 
 
 def _probe_ths_pages(config: Config) -> str:
-    from cnequity.adapters.ths.boards import _INDUSTRY_URL, _get
+    from cnequity.datasets.sector_bars.ths import _INDUSTRY_URL, _get
 
     text = _get(_INDUSTRY_URL, config=config, timeout=TIMEOUT_SECONDS)
     if "thshy" not in text:
@@ -460,14 +411,14 @@ def _probe_ths_pages(config: Config) -> str:
 
 
 def _probe_baostock(config: Config) -> str:
-    from cnequity.adapters.baostock._session import (
+    from cnequity.domain.http_policy import SourceCoolingDown
+    from cnequity.sources.baostock.access import hold_baostock_connection
+    from cnequity.sources.baostock.session import (
         _finish_session,
         _login,
         check_result,
         import_baostock,
     )
-    from cnequity.adapters.baostock.access import hold_baostock_connection
-    from cnequity.domain.http_policy import SourceCoolingDown
 
     bs = import_baostock()
     blacklisted = False
@@ -506,7 +457,7 @@ def _probe_bse(config: Config) -> str:
     """Check the first board page without consuming a full ~30-page sweep."""
     import httpx
 
-    from cnequity.adapters.bse.daily_quotes import (
+    from cnequity.sources.bse import (
         _HEADERS,
         _QUOTATION_API,
         _QUOTATION_PAGE,
@@ -537,7 +488,7 @@ def _probe_bse(config: Config) -> str:
 
 
 def _probe_sse(config: Config) -> str:
-    from cnequity.adapters.exchange.st_lists import _SSE_HEADERS, SSE_URL, _client
+    from cnequity.datasets.trading_status.exchange_names import _SSE_HEADERS, SSE_URL, _client
 
     # Chrome impersonation, exactly as the adapter does it: the exchange serves
     # a plain httpx request an interstitial, so a probe without it would report
@@ -556,7 +507,7 @@ def _probe_sse(config: Config) -> str:
 
 
 def _probe_szse(config: Config) -> str:
-    from cnequity.adapters.exchange.st_lists import _SZSE_HEADERS, SZSE_URL, _client
+    from cnequity.datasets.trading_status.exchange_names import _SZSE_HEADERS, SZSE_URL, _client
 
     with source_request(config, "exchange"):
         resp = _client().get(
@@ -572,9 +523,13 @@ def _probe_szse(config: Config) -> str:
 
 
 def _probe_pboc(config: Config) -> str:
-    from cnequity.adapters.pboc._tables import STATS_INDEX, get_text
+    from cnequity.sources import pboc
+    from equitylake_core.source import Fetcher, Request
 
-    html = get_text(STATS_INDEX, config=config)
+    fetcher = Fetcher({pboc.SOURCE: pboc.policy(config)})
+    html = fetcher.fetch(Request(pboc.SOURCE, "pboc:index", pboc.STATS_INDEX)).decode(
+        "utf-8", "replace"
+    )
     if "社会融资" not in html:  # i18n-ignore — text on the PBOC page
         raise ProbeBlocked(
             Message(
@@ -587,7 +542,7 @@ def _probe_pboc(config: Config) -> str:
 
 
 def _probe_nbs(config: Config) -> str:
-    from cnequity.adapters.nbs.pmi_release import find_latest_release
+    from cnequity.datasets.macro_indicators.nbs_pmi import find_latest_release
 
     found = find_latest_release(config=config)
     if not found:
@@ -600,7 +555,7 @@ def _probe_sw(config: Config) -> str:
     # Same client as the adapter, so the probe carries the intermediate cert
     # swsresearch.com omits. Building a bare httpx.Client here reported the
     # source down while the backfill would have worked.
-    from cnequity.adapters.sw.industry_history import (
+    from cnequity.datasets.industry_members.sw import (
         _HEADERS,
         SW_INDUSTRY_XLS_URL,
         sw_client,
@@ -619,7 +574,7 @@ def _probe_sw(config: Config) -> str:
 
 
 def _probe_cni(config: Config) -> str:
-    from cnequity.adapters.cni.index_constituents_history import fetch_cni_index_adjustments
+    from cnequity.datasets.index_constituents.cni_history import fetch_cni_index_adjustments
 
     rows = fetch_cni_index_adjustments("399001.SZ", config=config)
     if rows.is_empty():
@@ -650,28 +605,6 @@ PROBES: tuple[SourceProbe, ...] = (
         config_key="tdx_protocol",
     ),
     SourceProbe(
-        key="eastmoney_push2",
-        label=N_("EastMoney push2 (live snapshot / clist)"),
-        host="push2.eastmoney.com",
-        powers=("daily_bars", "valuation_metrics", "trading_status", "hot_rank"),
-        run=_probe_em_push2,
-        note=N_("EastMoney hosts share one risk control; a ban takes them out together."),
-        blast_radius="eastmoney",
-        config_key="eastmoney",
-    ),
-    SourceProbe(
-        key="eastmoney_push2his",
-        label=N_("EastMoney push2his (historical K-lines)"),
-        host="push2his.eastmoney.com",
-        powers=("daily_bars", "commodity_bars", "sector_bars"),
-        run=_probe_em_push2his,
-        note=N_(
-            "Shares egress protection with push2; on a refusal the affected sources pause, keep their state, and are re-verified on a small scale after the cooldown."
-        ),
-        blast_radius="eastmoney",
-        config_key="eastmoney",
-    ),
-    SourceProbe(
         key="eastmoney_datacenter",
         label=N_("EastMoney datacenter (report API)"),
         host="datacenter-web.eastmoney.com",
@@ -681,6 +614,9 @@ PROBES: tuple[SourceProbe, ...] = (
             "dragon_tiger",
             "block_trades",
             "share_unlock_schedule",
+            "valuation_metrics",
+            "financial_statement_items",
+            "share_structure",
         ),
         run=_probe_em_datacenter,
         note=N_(
@@ -919,6 +855,7 @@ _PASSIVE_PROBES: dict[tuple[str, str], str] = {
     ("ths", "sector_bars"): "ths_kline",
     ("eastmoney", "financial_statement_items"): "eastmoney_datacenter",
     ("eastmoney_backfill", "financial_statement_items"): "eastmoney_datacenter",
+    ("eastmoney_f10", "financial_statement_items"): "eastmoney_datacenter",
     ("eastmoney", "share_structure"): "eastmoney_datacenter",
     ("eastmoney", "shareholder_counts"): "eastmoney_datacenter",
     ("eastmoney", "top_holders"): "eastmoney_datacenter",

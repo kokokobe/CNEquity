@@ -6,20 +6,20 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from cnequity.adapters.eastmoney.consensus import fetch_analyst_consensus
-from cnequity.adapters.eastmoney.institutional import fetch_institutional_holdings
-from cnequity.adapters.tushare.broker_forecasts import (
+from cnequity.config import Config
+from cnequity.datasets.analyst_consensus.source import fetch_analyst_consensus
+from cnequity.datasets.institutional_holdings.source import fetch_institutional_holdings
+from cnequity.datasets.tushare.broker_forecasts import (
     BROKER_FORECASTS_FLOOR,
     fetch_broker_forecasts,
 )
-from cnequity.adapters.tushare.client import SOURCE as TUSHARE_SOURCE
-from cnequity.adapters.tushare.client import tushare_enabled
-from cnequity.config import Config
 from cnequity.derive.sentiment_scores import compute_sentiment_scores
 from cnequity.orchestrator.outcomes import SourcePayloadError, SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
 from cnequity.orchestrator.source_gaps import record_source_gap
 from cnequity.run_scope import backfill_of
+from cnequity.sources.tushare import SOURCE as TUSHARE_SOURCE
+from cnequity.sources.tushare import tushare_enabled
 from cnequity.steps.http_common import (
     call_with_run_id,
     empty_ok,
@@ -32,7 +32,7 @@ _MIN_INSTITUTIONAL_HOLDING_ROWS_PER_PERIOD = 100
 
 
 def _quarter_labels(config: Config, trade_date: date) -> set[str]:
-    from cnequity.adapters.eastmoney.institutional import _quarter_end_dates
+    from cnequity.datasets.institutional_holdings.source import _quarter_end_dates
 
     periods = _quarter_end_dates(
         trade_date,

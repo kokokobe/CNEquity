@@ -6,7 +6,7 @@ import pandas as pd
 import polars as pl
 import pytest
 
-from cnequity.adapters.qmt_bridge import (
+from cnequity.sources.qmt_bridge import (
     QmtBridgeSourceError,
     fetch_adj_factors_qmt,
     fetch_corporate_actions_qmt,
@@ -341,7 +341,7 @@ def test_fetch_daily_bars_qmt_requires_a_bridge_client(monkeypatch):
     config.qmt_bridge_enabled = True
     config.qmt_bridge_src_path = "does-not-exist"
     monkeypatch.setattr(
-        "cnequity.adapters.qmt_bridge._xtdata",
+        "cnequity.sources.qmt_bridge._xtdata",
         lambda config: (_ for _ in ()).throw(QmtBridgeSourceError("bridge unavailable")),
     )
     with pytest.raises(QmtBridgeSourceError):

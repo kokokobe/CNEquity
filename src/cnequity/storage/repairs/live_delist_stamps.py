@@ -126,10 +126,14 @@ def repair_bars_after_stamp(
 
     fetcher = fetch
     if fetcher is None:
-        from cnequity.adapters.eastmoney.bars import fetch_daily_bars
+        from cnequity.datasets.daily_bars.sina import fetch_daily_bars_sina
 
-        def fetcher(syms, lo, hi):  # noqa: F811 - default EastMoney fetch
-            return fetch_daily_bars(list(syms), lo, hi, config=config)
+        def fetcher(syms, lo, hi):  # noqa: F811 - default Sina fetch
+            frames = [
+                fetch_daily_bars_sina(sym, start=lo, end=hi, config=config) for sym in syms
+            ]
+            frames = [frame for frame in frames if frame is not None and not frame.is_empty()]
+            return pl.concat(frames) if frames else pl.DataFrame()
 
     with lake_mutation_lock(config.meta_root):
         context = ReadContext.capture(config, ("instruments", "daily_bars"), {})

@@ -86,11 +86,11 @@ def test_cne_demo_offline(tmp_path, monkeypatch):
     symbols = ["600519.SH", "000001.SZ"]
     monkeypatch.setattr("cnequity.cli.demo._probe_tdx", lambda cfg: None)
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_instruments",
+        "cnequity.datasets.instruments.tdx.fetch_instruments",
         lambda **kwargs: _inst_frame(symbols),
     )
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.normalize_with_source",
+        "cnequity.domain.schemas.normalize_with_source",
         lambda df, *_a, **_k: df,
     )
 
@@ -193,7 +193,7 @@ def test_demo_reports_a_windows_permission_error_on_its_actual_tdx_lock(tmp_path
     import ctypes
     import errno
 
-    from cnequity.adapters.tdx_protocol import client
+    from cnequity.sources.tdx_protocol import client
     from equitylake_core import lock
 
     limits = (tmp_path / "limits").resolve()
@@ -719,10 +719,10 @@ def test_probe_tdx_closes_its_client():
     with (
         patch.object(demo_mod, "_quotes_client", create=True),
         patch(
-            "cnequity.adapters.tdx_protocol.client._quotes_client",
+            "cnequity.sources.tdx_protocol.client._quotes_client",
             return_value=client,
         ),
-        patch("cnequity.adapters.tdx_protocol.session.close_quotes_client") as closer,
+        patch("cnequity.sources.tdx_protocol.session.close_quotes_client") as closer,
     ):
         demo_mod._probe_tdx(object())
 
@@ -733,7 +733,7 @@ def _minute_frame(symbols: list[str], day: date, bars: int = 240) -> pl.DataFram
     """A synthetic full session, right-labelled like the real source."""
     from datetime import datetime, timedelta
 
-    from cnequity.adapters.tdx_protocol.minute_bars import in_session
+    from cnequity.datasets.minute_bars.source import in_session
 
     stamps: list[datetime] = []
     stamp = datetime(day.year, day.month, day.day, 9, 31)
@@ -767,11 +767,11 @@ def test_cne_demo_intraday_offline(tmp_path, monkeypatch):
     monkeypatch.setattr("cnequity.orchestrator.engine.shanghai_today", lambda: date(2024, 6, 28))
     monkeypatch.setattr("cnequity.cli.demo._probe_tdx", lambda cfg: None)
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.fetch_instruments",
+        "cnequity.datasets.instruments.tdx.fetch_instruments",
         lambda **kwargs: _inst_frame(symbols),
     )
     monkeypatch.setattr(
-        "cnequity.adapters.tdx_protocol.client.normalize_with_source",
+        "cnequity.domain.schemas.normalize_with_source",
         lambda df, *_a, **_k: df,
     )
 
@@ -931,8 +931,8 @@ def test_run_intraday_demo_retains_lake_when_source_cannot_serve_history(tmp_pat
 @pytest.mark.parametrize("research", [False, True])
 def test_demo_enables_sina_only_for_the_research_view(tmp_path, monkeypatch, research):
     """`--research` derives hfq factors from Sina; the source gate must let it through."""
-    from cnequity.adapters.throttle import SourceRateLimiters
     from cnequity.cli import demo as demo_mod
+    from cnequity.sources.throttle import SourceRateLimiters
 
     seen = {}
 

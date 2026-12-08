@@ -34,18 +34,18 @@ def test_manifest_run(config):
 
 
 def test_daily_job_mock(config, monkeypatch, caplog):
-    from cnequity.adapters.tdx_protocol import client as tdx
+    from cnequity.sources.tdx_protocol import client as tdx
 
     # TDX's mock gate covers its own data only. Beijing's current-session
     # snapshot and adjustment factors use separate upstream adapters, so they
     # need deterministic inputs too; a failed run is not a successful smoke test.
     config.sources["exchange"] = False
     monkeypatch.setattr(
-        "cnequity.adapters.bse.instruments.fetch_bse_instruments",
+        "cnequity.datasets.instruments.bse.fetch_bse_instruments",
         lambda trade_date, *, config: tdx._mock_instruments().filter(pl.col("exchange") == "BJ"),
     )
     monkeypatch.setattr(
-        "cnequity.adapters.bse.daily_quotes.fetch_daily_quotes",
+        "cnequity.datasets.daily_bars.bse.fetch_daily_quotes",
         lambda trade_date, *, symbols, config: tdx._mock_bars(
             sorted(symbols), trade_date, trade_date
         ),
@@ -83,7 +83,7 @@ def test_daily_job_mock(config, monkeypatch, caplog):
 
 def test_daily_job_source_outage_finishes_without_fabricated_data(config, monkeypatch):
     """An unreachable TDX source completes with explicit gaps and fallback."""
-    from cnequity.adapters.tdx_protocol import client as tdx
+    from cnequity.sources.tdx_protocol import client as tdx
 
     def _boom(_config=None, **_kwargs):
         raise RuntimeError("simulated TDX outage")

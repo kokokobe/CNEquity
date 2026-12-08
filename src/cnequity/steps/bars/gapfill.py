@@ -15,209 +15,12 @@ from cnequity.domain.symbols import (
     is_baostock_stock,
     parse_symbol,
 )
-from cnequity.steps.bars import bar_scope, staging
+from cnequity.steps.bars import bar_scope
 from cnequity.steps.bars._base import _EXCHANGE_BULK_GAPFILL_MAX_SESSIONS, logger
 from cnequity.steps.common import (
     list_trading_dates,
     load_curated_trading_status,
 )
-
-
-def _gapfill_tip_via_clist(
-    config: Config,
-    trade_date: date,
-    run_id: str,
-    *,
-    expected_symbols: list[str],
-) -> dict:
-    """Route missing tip keys through one EastMoney clist snapshot."""
-    import polars as pl
-
-    from cnequity.adapters.eastmoney.bars import fetch_daily_bars_clist
-    from cnequity.domain.schemas import data_version_for, with_provenance
-    from cnequity.orchestrator.manifest import Manifest
-    from cnequity.quality.failover import failover_spec, snapshot_daily_bars_clist
-    from cnequity.storage import StagingWriter
-
-    if not expected_symbols:
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {"eastmoney": {"status": "not_needed", "requests": 0}},
-        }
-    staged = staging._staged_daily_bar_symbols(config, run_id, trade_date)
-    missing = [s for s in expected_symbols if s not in staged]
-    if not missing:
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {"eastmoney": {"status": "not_needed", "requests": 0}},
-        }
-
-    spec = failover_spec(config, "daily_bars")
-    if spec is None or not config.sources.get(spec.backup, True):
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {"eastmoney": {"status": "disabled", "requests": 0}},
-            "audit_findings": [
-                {
-                    "dataset": "daily_bars",
-                    "severity": "warning",
-                    "check": "daily_bars_clist_gapfill",
-                    "message": (
-                        f"{len(missing)} tip key(s) missing after TDX but eastmoney "
-                        "backup is disabled; the published tip stays sparse"
-                    ),
-                }
-            ],
-        }
-
-    # One full clist pull, then keep only missing keys so compact cannot
-    # overwrite successful TDX rows for the same PK (keep=last by fetched_at).
-    try:
-        full = fetch_daily_bars_clist(trade_date, config=config)
-    except Exception as exc:  # noqa: BLE001 — continue the independent recovery chain
-        from cnequity.adapters.eastmoney.host_guard import EastMoneyHostBlockedError
-
-        blocked = isinstance(exc, EastMoneyHostBlockedError)
-        logger.warning("daily_bars clist gap-fill unavailable: %s", exc)
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {
-                "eastmoney": {
-                    "status": "blocked" if blocked else "error",
-                    "requests": 0 if blocked else 1,
-                }
-            },
-            "audit_findings": [
-                {
-                    "dataset": "daily_bars",
-                    "severity": "warning",
-                    "check": "daily_bars_clist_gapfill",
-                    "message": (
-                        f"EastMoney clist unavailable ({type(exc).__name__}); "
-                        f"{len(missing)} missing tip key(s) continue through historical fallbacks"
-                    ),
-                }
-            ],
-        }
-    if full.is_empty():
-        return {
-            "rows_read": 0,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {
-                "eastmoney": {"status": "empty", "requests": 1, "empty_symbols": len(missing)}
-            },
-            "audit_findings": [
-                {
-                    "dataset": "daily_bars",
-                    "severity": "warning",
-                    "check": "daily_bars_clist_gapfill",
-                    "message": (
-                        f"{len(missing)} tip key(s) missing after TDX; "
-                        "EastMoney clist returned no rows"
-                    ),
-                }
-            ],
-        }
-
-    snapshot_daily_bars_clist(
-        config,
-        trade_date=trade_date,
-        run_id=run_id,
-        batch_id="em-clist-snapshot",
-        df=full,
-    )
-    missing_set = set(missing)
-    gap_df = full.filter(pl.col("symbol").is_in(list(missing_set)))
-    if gap_df.is_empty():
-        return {
-            "rows_read": full.height,
-            "rows_written": 0,
-            "filled": False,
-            "source_outcomes": {
-                "eastmoney": {
-                    "status": "source_missing_keys",
-                    "requests": 1,
-                    "empty_symbols": len(missing),
-                }
-            },
-            "audit_findings": [
-                {
-                    "dataset": "daily_bars",
-                    "severity": "warning",
-                    "check": "daily_bars_clist_gapfill",
-                    "message": (
-                        f"clist had {full.height} rows but none of the "
-                        f"{len(missing)} missing tip key(s)"
-                    ),
-                }
-            ],
-        }
-
-    gap_df = with_provenance(
-        gap_df, source=spec.backup, data_version=data_version_for("daily_bars")
-    )
-    batch_id = "em-clist-gapfill"
-    filled_syms = sorted(set(gap_df["symbol"].to_list()))
-    manifest = Manifest(config.manifest_path)
-    manifest.start_batch(
-        run_id,
-        batch_id,
-        task_id="daily_bars",
-        dataset="daily_bars",
-        symbols=filled_syms,
-        window_start=trade_date.isoformat(),
-        window_end=trade_date.isoformat(),
-    )
-    StagingWriter(config.staging_root).write_batch("daily_bars", run_id, batch_id, gap_df)
-    manifest.finish_batch(
-        run_id,
-        batch_id,
-        "success",
-        rows_read=gap_df.height,
-        rows_written=gap_df.height,
-    )
-    logger.warning(
-        "daily_bars tip gap-fill: staged %s EastMoney clist row(s) for %s missing key(s)",
-        gap_df.height,
-        len(missing),
-    )
-    return {
-        "rows_read": gap_df.height,
-        "rows_written": gap_df.height,
-        "filled": True,
-        "complete": len(filled_syms) == len(missing),
-        "source_outcomes": {
-            "eastmoney": {
-                "status": "success" if len(filled_syms) == len(missing) else "partial",
-                "requests": 1,
-                "rows_written": gap_df.height,
-                "empty_symbols": len(missing) - len(filled_syms),
-            }
-        },
-        "audit_findings": [
-            {
-                "dataset": "daily_bars",
-                "severity": "warning",
-                "check": "daily_bars_clist_gapfill",
-                "message": (
-                    f"routed {gap_df.height} tip key(s) through EastMoney clist "
-                    f"after TDX left {len(missing)} missing"
-                ),
-                "missing_requested": len(missing),
-                "rows_written": gap_df.height,
-                "complete": len(filled_syms) == len(missing),
-            }
-        ],
-    }
 
 
 def _stage_daily_gap_batch(
@@ -285,7 +88,7 @@ def _gapfill_complete_symbols_via_exchange(
     """
     import polars as pl
 
-    from cnequity.adapters.exchange.daily_quotes import fetch_sse_daily_quotes
+    from cnequity.datasets.daily_bars.exchange import fetch_sse_daily_quotes
     from cnequity.storage import StagingWriter
 
     requested = set(dict.fromkeys(symbols))
@@ -439,14 +242,14 @@ def _gapfill_fund_keys_via_exchange_dayk(
     """Stage exact missing exchange-fund keys from the exchange's own day k-line.
 
     For the sub-lot sessions TDX leaves unpublished (zero lots, positive
-    turnover; ``adapters/tdx_protocol/bars.py``). The vendor fallbacks behind
+    turnover; ``datasets/daily_bars/tdx.py``). The vendor fallbacks behind
     this one are EastMoney, which bans an address after heavy use, and THS,
     which may not have the day yet: 501217.SH traded 15 shares on 2026-10-26
     and stayed unresolved through both while the SSE published the bar.
     """
     import httpx
 
-    from cnequity.adapters.exchange.fund_volume import fetch_fund_dayk
+    from cnequity.datasets.daily_bars.exchange_history import fetch_fund_dayk
     from cnequity.domain.symbols import is_etf_symbol, parse_symbol
 
     def is_fund(symbol: str) -> bool:
@@ -470,7 +273,8 @@ def _gapfill_fund_keys_via_exchange_dayk(
                 frame = fetch_fund_dayk(
                     symbol, trade_dates=wanted[symbol], client=client, config=config
                 )
-            except (httpx.HTTPError, OSError, ValueError) as exc:
+            except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+                # RuntimeError: the core fetch's FetchError for a refusal or no answer.
                 logger.warning("exchange dayk %s failed: %s", symbol, exc)
                 failed.append(symbol)
                 continue
@@ -528,7 +332,7 @@ def _gapfill_missing_keys_via_ths(
     end: date,
 ) -> dict:
     """Use THS only for exact keys still absent after cheaper batch routes."""
-    from cnequity.adapters.ths.stock_bars import fetch_stock_bars
+    from cnequity.datasets.daily_bars.ths import fetch_stock_bars
     from cnequity.domain.market_profile import serves
 
     # A key THS is not trusted for stays missing for a source that is.
@@ -685,7 +489,9 @@ def _gapfill_missing_keys_via_baostock(
     """
     # Named for the recovery path it was written for; it is an ordinary
     # per-symbol bar fetch and carries the same fields the THS link stages.
-    from cnequity.adapters.baostock.delisted_bars import fetch_delisted_bars as fetch_baostock_bars
+    from cnequity.datasets.daily_bars.baostock_delisted import (
+        fetch_delisted_bars as fetch_baostock_bars,
+    )
 
     # Default off like the THS link: a chain that reaches a network vendor
     # nobody enabled is a chain that reaches out from a unit test. Every
@@ -917,7 +723,7 @@ def _learn_suspensions_from_baostock(
     Returns the (symbol, session) pairs it confirmed suspended, and an outcome
     record for the receipt.
     """
-    from cnequity.adapters.baostock.st_history import fetch_st_history
+    from cnequity.datasets.trading_status.baostock_st import fetch_st_history
     from cnequity.steps.http_common import write_fetched
 
     if not missing or not config.sources.get("baostock", False):

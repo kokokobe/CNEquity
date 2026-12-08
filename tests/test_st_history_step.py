@@ -48,7 +48,7 @@ def test_fake_client_run_stages_intervals_to_st_history_only(tmp_path):
     symbols = ["000004.SZ", "600001.SH", "830799.BJ"]
     with (
         patch("cnequity.steps.st_history.load_symbols", return_value=symbols),
-        patch("cnequity.adapters.qmt_st._client", return_value=client),
+        patch("cnequity.sources.qmt_st._client", return_value=client),
     ):
         out = step_st_history(cfg, date(2026, 11, 28), "run1", {})
 
@@ -95,7 +95,7 @@ def test_step_reports_checked_symbols_and_records_run_scope(tmp_path):
     symbols = ["600001.SH", "000004.SZ", "830799.BJ"]
     with (
         patch("cnequity.steps.st_history.load_symbols", return_value=symbols),
-        patch("cnequity.adapters.qmt_st._client", return_value=client),
+        patch("cnequity.sources.qmt_st._client", return_value=client),
     ):
         out = step_st_history(cfg, date(2026, 11, 28), "run1", {})
 
@@ -122,7 +122,7 @@ def test_step_prunes_checked_records_beyond_latest_five(tmp_path):
     symbols = ["000004.SZ", "600001.SH"]
     with (
         patch("cnequity.steps.st_history.load_symbols", return_value=symbols),
-        patch("cnequity.adapters.qmt_st._client", return_value=client),
+        patch("cnequity.sources.qmt_st._client", return_value=client),
     ):
         for index in range(6):
             step_st_history(cfg, date(2026, 11, 28), f"run{index}", {})
