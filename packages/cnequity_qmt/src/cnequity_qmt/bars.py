@@ -25,9 +25,9 @@ from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.frames import with_columns_unless_blank
 from cnequity.domain.symbols import filter_ingest_universe
-from cnequity.steps.bars import bar_scope
-from cnequity.steps.bars._base import _yearly_slices, logger
-from cnequity.steps.bars.amounts import _BJ_AMOUNT_REPAIR_BATCH, _BJ_AMOUNT_REPAIR_LOT
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def _supplement_bj_amounts_from_qmt(
@@ -43,6 +43,11 @@ def _supplement_bj_amounts_from_qmt(
     still serve them.  Like the TDX pass, only ``amount`` changes: OHLC must
     match exactly and volume must be within one lot.
     """
+    from cnequity.steps.bars.amounts import (
+        _BJ_AMOUNT_REPAIR_BATCH,
+        _BJ_AMOUNT_REPAIR_LOT,
+    )
+
     symbols = sorted(set(merged.get_column("symbol").to_list()))
     if not symbols:
         return merged, []
@@ -181,19 +186,22 @@ def _repair_bj_amounts_from_qmt(
     the daily backfill's anti-join never overwrites a stored row. QMT is the
     terminal authority for all three boards.
     """
-    from cnequity.query.parquet_scan import collect_parquet_root
+    from cnequity.query.parquet_scan import scan_dataset
     from cnequity.steps.http_common import write_fetched
 
     rows_read = rows_written = 0
     findings: list[dict] = []
+    from cnequity.steps.bars._base import _yearly_slices
+
     for index, (lo, hi) in enumerate(_yearly_slices(start, end)):
-        current = collect_parquet_root(
-            config.curated_root / "daily_bars",
+        current = scan_dataset(
+            config,
+            "daily_bars",
             partition_col="trade_date",
             start=lo,
             end=hi,
             symbols=symbols,
-        )
+        ).collect()
         if current.is_empty():
             continue
         candidate = dedupe_by_primary_key(current, "daily_bars").filter(
@@ -252,9 +260,11 @@ def repair_bj_bars_from_qmt(
     Rows outside the instrument listing span and zero-volume placeholders are
     not admitted as coverage.
     """
-    from cnequity.query.parquet_scan import collect_parquet_root
+    from cnequity.query.parquet_scan import scan_dataset
     from cnequity.steps.common import instrument_metadata, load_symbols
     from cnequity.steps.http_common import write_fetched
+
+    from cnequity.steps.bars import bar_scope
 
     target = sorted(
         symbol
@@ -270,8 +280,9 @@ def repair_bj_bars_from_qmt(
 
     try:
         existing = (
-            collect_parquet_root(
-                config.curated_root / "daily_bars",
+            scan_dataset(
+                config,
+                "daily_bars",
                 partition_col="trade_date",
                 start=start,
                 end=end,
@@ -279,6 +290,7 @@ def repair_bj_bars_from_qmt(
             )
             .select("symbol", "trade_date")
             .unique()
+            .collect()
         )
     except FileNotFoundError:
         existing = pl.DataFrame(schema={"symbol": pl.Utf8, "trade_date": pl.Date})
