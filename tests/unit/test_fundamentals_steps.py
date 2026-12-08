@@ -29,6 +29,9 @@ def cfg(tmp_path):
 def _no_f10_backfill(monkeypatch):
     """These test the old path; the F10 periods a backfill adds are tested in test_fsi_f10."""
     monkeypatch.setattr(fund, "_f10_backfill", lambda *a, **k: {"rows_read": 0, "rows_written": 0})
+    monkeypatch.setattr(
+        fund, "_f10_daily", lambda *a, **k: {"rows_read": 0, "rows_written": 0, "f10_findings": []}
+    )
 
 
 def _findings(result: dict, check: str) -> list[dict]:
@@ -243,7 +246,7 @@ def test_financial_statement_items_falls_back_to_eastmoney_when_qmt_empty(cfg, m
         lambda *args, **kwargs: pl.DataFrame(),
     )
 
-    def fake_eastmoney(trade_date, backfill=False, config=None, run_id=None):
+    def fake_eastmoney(trade_date, backfill=False, config=None, run_id=None, **kwargs):
         assert trade_date == date(2024, 6, 28)
         assert backfill is False
         return pl.DataFrame(

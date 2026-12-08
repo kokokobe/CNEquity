@@ -223,7 +223,7 @@ def test_sina_history_repair_asks_tdx_only_for_null_sina_rows(tmp_path, monkeypa
 
     from cnequity.query import load
     from cnequity.steps.finalize import step_compact
-    from cnequity.storage.revisions import RevisionStore
+    from tests.catalog_seed import publish_rows
 
     day = date(2015, 1, 5)
     fetched = datetime(2026, 7, 23, tzinfo=timezone.utc)
@@ -246,22 +246,19 @@ def test_sina_history_repair_asks_tdx_only_for_null_sina_rows(tmp_path, monkeypa
             "fetched_at": fetched,
         }
 
-    pl.DataFrame(
-        [
-            row("600005.SH", "sina", None),
-            row("600270.SH", "ths", None),
-            row("000001.SZ", "sina", 80_000.0),
-            row("920001.BJ", "sina", None),
-        ],
-        schema_overrides={"amount": pl.Float64},
-    ).write_parquet(path)
-    commit_tree(
-        RevisionStore(lake.meta_root, lake.curated_root),
+    publish_rows(
+        lake,
         "daily_bars",
+        pl.DataFrame(
+            [
+                row("600005.SH", "sina", None),
+                row("600270.SH", "ths", None),
+                row("000001.SZ", "sina", 80_000.0),
+                row("920001.BJ", "sina", None),
+            ],
+            schema_overrides={"amount": pl.Float64},
+        ),
         run_id="seed",
-        changed_files=[path],
-        schema_version=1,
-        contract_fingerprint="contract",
     )
     asked: list[list[str]] = []
 
@@ -310,30 +307,28 @@ def _seed_lake(tmp_path, rows):
     from datetime import datetime, timezone
 
     from cnequity.config import Config
-    from cnequity.storage.revisions import RevisionStore
+    from tests.catalog_seed import publish_rows
 
     lake = Config(data_root=tmp_path)
     day = rows[0]["trade_date"]
     path = lake.curated_root / f"daily_bars/trade_date={day}/part-merged.parquet"
     path.parent.mkdir(parents=True)
     fetched = datetime(2026, 7, 23, tzinfo=timezone.utc)
-    pl.DataFrame(
-        [
-            {
-                **row,
-                "data_version": "v2",
-                "fetched_at": fetched,
-            }
-            for row in rows
-        ],
-        schema_overrides={"amount": pl.Float64},
-    ).write_parquet(path)
-    RevisionStore(lake.meta_root, lake.curated_root).commit(
+    publish_rows(
+        lake,
         "daily_bars",
+        pl.DataFrame(
+            [
+                {
+                    **row,
+                    "data_version": "v2",
+                    "fetched_at": fetched,
+                }
+                for row in rows
+            ],
+            schema_overrides={"amount": pl.Float64},
+        ),
         run_id="seed",
-        changed_files=[path],
-        schema_version=1,
-        contract_fingerprint="contract",
     )
     return lake
 

@@ -527,12 +527,11 @@ def test_compute_adj_factors_prefers_batched_qmt_bridge(adj_config, monkeypatch)
         "cnequity.derive.adj_factors.fetch_adj_factor_series", must_not_call_sina
     )
 
-    result = derive_into_lake(adj_config, "adj_factors", compute_adj_factors)
+    result = _derive(adj_config)
 
     assert result.failed == []
     assert requested == [["600519.SH"]]
-    out = adj_config.derived_root / "adj_factors" / "trade_date=2024-06-28" / "part-0.parquet"
-    df = pl.read_parquet(out)
+    df = _factors(adj_config, date(2024, 6, 28))
     assert df["factor"][0] == 1.25
     assert df["source"][0] == "qmt_bridge"
 

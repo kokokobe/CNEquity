@@ -80,18 +80,19 @@ def _default_qmt(names: list[str], lo: date, hi: date, config: Config) -> pl.Dat
         return pl.DataFrame()
 
 
-def _first_hand_suspended_keys(status_base, symbols: list[str]) -> set[tuple[str, date]]:
-    if status_base is None or not any(Path(status_base).rglob("*.parquet")):
-        return set()
+def _first_hand_suspended_keys(
+    config: Config, start: date, end: date, symbols: list[str]
+) -> set[tuple[str, date]]:
+    from cnequity.query import load
+
     frame = (
-        scan_parquet_root(status_base, partition_col="trade_date", symbols=symbols)
+        load("trading_status", start=start, end=end, config=config, symbols=symbols)
         .filter(
             (pl.col("status") == "suspended")
             & ~pl.col("source").str.starts_with("derived_")
         )
         .select("symbol", "trade_date")
         .unique()
-        .collect()
     )
     return set(
         zip(frame.get_column("symbol").to_list(), frame.get_column("trade_date").to_list(), strict=False)
@@ -118,9 +119,9 @@ def repair_phantom_bars(
         fetch_qmt = _default_qmt
 
     with lake_mutation_lock(config.meta_root) if apply else contextlib.nullcontext():
+        from cnequity.storage.read_context import ReadContext
+
         store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        base = store.repair_base(DATASET, register=apply)
-        status_base = store.repair_base("trading_status", register=False)
         report: dict = {
             "applied": False,
             "rows": 0,
@@ -128,11 +129,10 @@ def repair_phantom_bars(
             "kept": 0,
             "dropped_copy": 0,
         }
-        if base is None or not any(Path(base).rglob("*.parquet")):
-            report["note"] = "no daily_bars data; nothing to repair"
-            return report
+        from cnequity.query import load
+
         candidates = (
-            scan_parquet_root(base, partition_col="trade_date")
+            load(DATASET, start=start, end=end, config=config)
             .filter(
                 (pl.col("trade_date") >= pl.lit(start))
                 & (pl.col("trade_date") <= pl.lit(end))
@@ -163,7 +163,6 @@ def repair_phantom_bars(
                 "source",
             )
             .sort("symbol", "trade_date")
-            .collect()
         )
         if candidates.is_empty():
             report["note"] = "no zero-volume null-amount rows in range"
@@ -173,7 +172,7 @@ def repair_phantom_bars(
         lo = candidates.get_column("trade_date").min()
         hi = candidates.get_column("trade_date").max()
 
-        suspended_keys = _first_hand_suspended_keys(status_base, names)
+        suspended_keys = _first_hand_suspended_keys(config, lo, hi, names)
         baostock_keys = {
             (r["symbol"], r["trade_date"])
             for r in (fetch_baostock(names, lo, hi, config=config) or [])
@@ -202,20 +201,17 @@ def repair_phantom_bars(
         # 复制伪影的证据:同 symbol 在候选日之前最近一个存储会话的行,
         # 五个存储会话之内,open/high/low/close/volume 逐位相同。
         copy_candidates = candidates.filter(pl.col("volume") > 0)
-        prior_base = store.repair_base(DATASET, register=False)
         copy_evidence: dict[tuple[str, date], bool] = {}
         if not copy_candidates.is_empty():
             window_lo = min(lo - timedelta(days=30), lo)
             prior = (
-                scan_parquet_root(prior_base, partition_col="trade_date")
+                load(DATASET, start=window_lo, end=hi, config=config)
                 .filter(
                     (pl.col("trade_date") < pl.lit(hi))
-                    & (pl.col("trade_date") >= pl.lit(window_lo))
                     & (pl.col("symbol").is_in(names))
                 )
                 .select("symbol", "trade_date", "open", "high", "low", "close", "volume")
                 .sort("symbol", "trade_date")
-                .collect()
             )
             prior_dates = (
                 prior.group_by("symbol")
@@ -289,19 +285,19 @@ def repair_phantom_bars(
         )
         if not apply or dropped.is_empty():
             return report
-        # 删行会把这个键变成缺口;不登记负证据,下一次 backfill 会从 sina
-        # 把同一伪影行原样抓回来复活。claim 带上删除证据的窗口。
-        from cnequity.steps.common import record_negative_evidence
+        # 删行会把这个键变成缺口；不登记「来源已答空」的单元格，下一次
+        # backfill 会从 sina 把同一伪影行原样抓回来复活。0.26 起负证据
+        # 改由覆盖台账的单元格承载。
+        from cnequity.quality.planned_coverage import record_cell_answers
 
-        record_negative_evidence(
+        record_cell_answers(
             config,
             DATASET,
-            sorted(dropped.get_column("symbol").unique().to_list()),
-            dropped.get_column("trade_date").min(),
-            dropped.get_column("trade_date").max(),
-            reason="phantom_bar_removed",
-            source="qmt_bridge",
-            details={"rows": dropped.height},
+            [
+                (day.isoformat(), symbol)
+                for symbol, day in dropped.select("symbol", "trade_date").iter_rows()
+            ],
+            run="repair:phantom_bars",
         )
         marked = dropped.select("symbol", "trade_date").with_columns(
             pl.lit(True).alias("_phantom")
@@ -316,8 +312,6 @@ def repair_phantom_bars(
                 config,
                 store,
                 DATASET,
-                "trade_date",
-                base,
                 keep=keep,
                 reason="phantom_bars",
                 metadata={"rows": dropped.height},
