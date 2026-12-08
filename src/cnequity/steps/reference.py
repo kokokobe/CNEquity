@@ -27,7 +27,6 @@ from cnequity.sources.qmt_bridge import (
 from cnequity.datasets.trading_calendar.source import fetch_trading_calendar
 from cnequity.datasets.trading_status.source import fetch_trading_status
 from cnequity.domain.frames import with_columns_unless_blank
-from cnequity.domain.http_policy import SourceCoolingDown
 from cnequity.domain.market_profile import BSE_FIRST_SESSION, served
 from cnequity.domain.schemas import normalize_with_source, with_provenance
 from cnequity.domain.symbols import (
@@ -69,6 +68,7 @@ from cnequity.quality.st_coverage import (
     st_evidence_unsupported_symbols,
     write_st_checkpoint,
 )
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.run_scope import backfill_of, set_backfill
 from cnequity.steps.common import (
     BACKFILL_START,
@@ -81,6 +81,7 @@ from cnequity.steps.common import (
 )
 from cnequity.steps.http_common import write_fetched
 from cnequity.storage.state import StateStore
+from equitylake_core.http_policy import SourceCoolingDown
 
 logger = logging.getLogger(__name__)
 
@@ -773,7 +774,7 @@ def _earliest_bar_date(config: Config) -> date | None:
     """
     earliest: date | None = None
     for dataset in ("index_bars", "daily_bars"):
-        dates = curated_bar_dates(config.curated_root, dataset)
+        dates = curated_bar_dates(config, dataset)
         if not dates:
             continue
         first = min(dates)
@@ -847,47 +848,42 @@ def step_trading_calendar(config: Config, trade_date: date, run_id: str, context
     )
     rl = config.tdx_rate_limit_spec()
     seed_path = config.meta_root / "seeds" / "trading_calendar.csv"
-    df = pl.DataFrame()
-    if getattr(config, "qmt_bridge_enabled", False) and not config.tdx_allow_mock:
-        try:
-            df = fetch_trading_calendar_qmt(start, end, config=config)
-        except Exception as exc:
-            logger.warning("QMT trading calendar failed; falling back to calendar seed: %s", exc)
-    if not df.is_empty() and df["trade_date"].min() > start:
-        # The bridge's trading-day history has limited depth, so its earliest
-        # evidenced session can sit years after the requested start. The seed
-        # owns the days before it; without this gap-fill those days would be
-        # left unlabelled and the coverage audits would see no calendar there.
-        seed = fetch_trading_calendar(
-            start,
-            df["trade_date"].min() - timedelta(days=1),
+    def _seed_and_known(lo: date, hi: date) -> pl.DataFrame:
+        frame = fetch_trading_calendar(
+            lo,
+            hi,
             rate_limit=rl,
             allow_mock=config.tdx_allow_mock,
-            curated_root=config.curated_root,
-            seed_path=seed_path if seed_path.exists() else None,
-        )
-        df = pl.concat(
-            [with_provenance(seed, source="exchange_calendar", data_version="v1"), df],
-            how="diagonal_relaxed",
-        )
-    if df.is_empty():
-        df = fetch_trading_calendar(
-            start,
-            end,
-            rate_limit=rl,
-            allow_mock=config.tdx_allow_mock,
-            curated_root=config.curated_root,
+            lake=config,
             seed_path=seed_path if seed_path.exists() else None,
             known=known,
         )
-        df = normalize_with_source(df, source="exchange_calendar")
+        frame = normalize_with_source(frame, source="exchange_calendar")
         if beyond:
-            df = df.with_columns(
+            frame = frame.with_columns(
                 pl.when(pl.col("trade_date") > calendar_seed_end())
                 .then(pl.lit("szse_calendar"))
                 .otherwise(pl.col("source"))
                 .alias("source")
             )
+        return frame
+
+    df = pl.DataFrame()
+    if getattr(config, "qmt_bridge_enabled", False) and not config.tdx_allow_mock:
+        try:
+            df = fetch_trading_calendar_qmt(start, end, config=config)
+        except Exception as exc:  # noqa: BLE001 — the seed keeps the step alive
+            logger.warning("QMT trading calendar failed; falling back to calendar seed: %s", exc)
+
+    if not df.is_empty() and df["trade_date"].min() > start:
+        # The bridge's trading-day history has limited depth, so its earliest
+        # evidenced session can sit years after the requested start. The seed
+        # owns the days before it; without this gap-fill those days would be
+        # left unlabelled and the coverage audits would see no calendar there.
+        seed = _seed_and_known(start, df["trade_date"].min() - timedelta(days=1))
+        df = pl.concat([seed, df], how="diagonal_relaxed")
+    elif df.is_empty():
+        df = _seed_and_known(start, end)
     return write_simple(config, run_id, "trading_calendar", df)
 
 
@@ -1079,21 +1075,18 @@ def _drop_unlisted_codes(
 def first_traded_dates(config: Config, symbols: list[str]) -> pl.DataFrame:
     """``symbol / first_traded``: each code's earliest traded ``daily_bars`` session."""
     schema = {"symbol": pl.Utf8, "first_traded": pl.Date}
-    root = config.curated_root / "daily_bars"
     if not symbols:
         return pl.DataFrame(schema=schema)
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return pl.DataFrame(schema=schema)
     return (
-        scan_parquet_root(
-            root,
+        scan_dataset(
+            config,
+            "daily_bars",
             partition_col="trade_date",
             symbols=sorted(symbols),
             traded_only=True,
-            dataset="daily_bars",
-            meta_root=config.meta_root,
         )
         .group_by("symbol")
         .agg(pl.col("trade_date").min().alias("first_traded"))
@@ -1207,12 +1200,14 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
     # is a per-symbol sweep and stays where it is affordable: the `--backfill`
     # path below. See issue #3.
     # Per session: (day, exchange boards, EastMoney, carried forward, dated
-    # symbols left without a row, undated codes left without a row).
-    coverage: list[tuple[date, int, int, int, int, int]] = []
+    # symbols left without a row, undated codes left without a row, funds
+    # no board listed, left to the day's bars).
+    coverage: list[tuple[date, int, int, int, int, int, int]] = []
     source_errors: list[str] = []
     board_failures: list[str] = []
     cached_snapshot: pl.DataFrame | None = None
     list_dates: dict[str, date | None] | None = None
+    asset_types: dict[str, str | None] = {}
 
     def _cached_status(day: date) -> pl.DataFrame | None:
         """Carry each symbol's last first-hand status forward, or None.
@@ -1389,7 +1384,7 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
         nearly the whole market; EastMoney is asked only for the remainder and
         is skipped outright while push2 is paused. Each row names its owner.
         """
-        nonlocal cached_snapshot, list_dates
+        nonlocal cached_snapshot, list_dates, asset_types
         day_symbols = _live_symbols(day)
         if not day_symbols:
             # Every name in the universe had already delisted by this session.
@@ -1474,12 +1469,24 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
 
             meta = instrument_metadata(config)
             list_dates = dict(zip(meta["symbol"], meta["list_date"], strict=True))
+            if "asset_type" in meta.columns:
+                asset_types = dict(zip(meta["symbol"], meta["asset_type"], strict=True))
         # An undated code that no board lists is a placeholder or not listed
         # yet (89 of the 97 on 2026-10-27), not a security missing its status.
         # A code instruments does not know at all is counted as listed.
         undated = sum(1 for sym in unanswered if sym in list_dates and list_dates[sym] is None)
-        coverage.append((day, boards, vendor, carried, len(unanswered) - undated, undated))
-        if carried or len(unanswered) > undated:
+        # A thinly traded fund drops off the boards on the days it does not
+        # trade (seven LOF/ETFs, 2026-11). Its bars settle it after compact: a
+        # print becomes a `derived_traded` row, a zero-volume day owes none,
+        # and a missing bar is daily_bars' own coverage gap.
+        funds = sum(
+            1
+            for sym in unanswered
+            if asset_types.get(sym) == "etf" and not (sym in list_dates and list_dates[sym] is None)
+        )
+        missing = len(unanswered) - undated - funds
+        coverage.append((day, boards, vendor, carried, missing, undated, funds))
+        if carried or missing:
             logger.warning(
                 "trading_status %s: %d from the exchange boards, %d from EastMoney, %d carried "
                 "forward, %d listed symbol(s) without a row",
@@ -1487,7 +1494,7 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
                 boards,
                 vendor,
                 carried,
-                len(unanswered) - undated,
+                missing,
             )
         return out
 
@@ -1529,7 +1536,8 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
     carried_total = sum(row[3] for row in coverage)
     degraded = bool(board_failures) or unanswered > 0
     undated_total = sum(row[5] for row in coverage)
-    if coverage and (carried_total or unanswered or undated_total or board_failures):
+    funds_total = sum(row[6] for row in coverage)
+    if coverage and (carried_total or unanswered or undated_total or funds_total or board_failures):
         findings.append(
             {
                 "dataset": "trading_status",
@@ -1538,7 +1546,8 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
                 "message": (
                     f"{carried_total} symbol-day(s) carried forward from an earlier reading; "
                     f"{unanswered} listed symbol-day(s) have no status row; "
-                    f"{undated_total} undated code-day(s) no board lists"
+                    f"{undated_total} undated code-day(s) no board lists; "
+                    f"{funds_total} fund-day(s) left to the day's bars"
                     + (
                         f"; {len(board_failures)} exchange board(s) failed"
                         if board_failures
@@ -1553,8 +1562,9 @@ def step_trading_status(config: Config, trade_date: date, run_id: str, context: 
                         "carried_forward": carried,
                         "without_row": missing,
                         "undated_without_row": undated,
+                        "funds_left_to_bars": funds,
                     }
-                    for day, boards, vendor, carried, missing, undated in coverage
+                    for day, boards, vendor, carried, missing, undated, funds in coverage
                 ],
                 "errors": (board_failures + source_errors)[:3],
             }

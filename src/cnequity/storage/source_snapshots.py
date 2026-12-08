@@ -13,7 +13,7 @@ import polars as pl
 
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.schemas import validate_dataframe
-from cnequity.storage.atomic import write_json_atomic, write_parquet_atomic
+from equitylake_core.files import write_json_atomic, write_parquet_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +184,20 @@ class SnapshotStore:
         """
         latest = self._latest_snapshot_key(dataset, source=source)
         return latest[1] if latest is not None else None
+
+    def read_session(self, dataset: str, *, source: str, trade_date: date) -> pl.DataFrame:
+        """Every run's rows for *trade_date*, the latest fetch winning a key.
+
+        A session is often captured whole and then again in part (a repair of
+        a few symbols); the newest run alone can hold a handful of the rows
+        the session has.
+        """
+        part = f"trade_date={trade_date.isoformat()}"
+        files = [f for f in self.list_files(dataset, source=source) if part in f.parts]
+        if not files:
+            return pl.DataFrame()
+        out = pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed")
+        return dedupe_by_primary_key(out, dataset)
 
     def read_latest(self, dataset: str, *, source: str) -> pl.DataFrame:
         """Load only the newest run_id's parquet parts (not the full history)."""

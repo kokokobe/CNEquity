@@ -16,6 +16,7 @@ _REPAIR_FLAGS = {
     "tdx_amount_repair": "tdx_amount_repair",
     "turnover_repair": "turnover_repair",
     "turnover_peer_review": "turnover_peer_review",
+    "ths_bar_repair": "ths_bar_repair",
 }
 _SETTINGS = (
     "ingest_universe",
@@ -29,10 +30,6 @@ _SETTINGS = (
     "futures_enabled",
     "futures_exchanges",
     "futures_options",
-    "futures_minute_enabled",
-    "futures_minute_products",
-    "futures_minute_contracts",
-    "futures_minute_max_contracts",
 )
 #: Stored under its old attribute name so runs recorded before the backfill
 #: window became one value restore the same way.

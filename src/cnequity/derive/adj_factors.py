@@ -17,15 +17,16 @@ from cnequity.datasets.adj_factors.sina import (
 )
 from cnequity.sources.qmt_bridge import fetch_adj_factors_qmt
 from cnequity.domain.action_sessions import effective_session
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-from cnequity.domain.findings import finding
-from cnequity.domain.rate_limit import source_request
+from cnequity.domain.adjustment import STORED_ADJUST_TYPE
 from cnequity.domain.schemas import with_provenance
 from cnequity.domain.symbols import is_cdr_symbol, parse_symbol
 from cnequity.meta_layout import DECISIONS
 from cnequity.progress import sweep_progress
-from cnequity.storage.atomic import write_parquet_atomic
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.storage.state import StateStore
+from equitylake_core.files import write_parquet_atomic
+from equitylake_core.findings import finding
+from equitylake_core.rate_limit import source_request
 
 logger = logging.getLogger(__name__)
 
@@ -34,8 +35,6 @@ logger = logging.getLogger(__name__)
 # here escapes the changed-during-calculation and partial-input guards.
 INPUTS = ("daily_bars", "corporate_actions", "instruments", "share_structure")
 
-# Only hfq is persisted; qfq is derived at query time.
-STORED_ADJUST_TYPE = "hfq"
 #: The declared backup vendor for this dataset. Rows it produced say so.
 BACKUP_SOURCE = "baostock"
 
@@ -125,18 +124,18 @@ def _adj_factors_watermark(config: Config) -> date | None:
     is only its first day, which would read every session after the 1st as not
     yet derived; then the date comes from the rows of the newest period.
     """
-    # Lazy import: query.reader imports STORED_ADJUST_TYPE from this module.
-    from cnequity.query.parquet_scan import list_partitions, scan_parquet_root
+    from cnequity.query.parquet_scan import dataset_partitions
 
-    root = config.derived_root / "adj_factors"
-    parts = list_partitions(root, "trade_date")
+    parts = dataset_partitions(config, "adj_factors", "trade_date")
     if not parts:
         return None
     newest = parts[-1]
     if newest.start == newest.end:
         return newest.start
     latest = (
-        scan_parquet_root(root, partition_col="trade_date", start=newest.start, end=newest.end)
+        scan_dataset(
+            config, "adj_factors", partition_col="trade_date", start=newest.start, end=newest.end
+        )
         .select(pl.col("trade_date").max())
         .collect()
         .item()
@@ -206,17 +205,11 @@ def _load_daily_bar_dates(
     at *start* can hold only a suspension's zero-volume rows, which says nothing
     about whether the symbol ever traded; those symbols keep their rows.
     """
-    # Lazy import: query.reader imports STORED_ADJUST_TYPE from this module.
-    from cnequity.query.parquet_scan import collect_parquet_root
 
-    bars_path = config.curated_root / "daily_bars"
     try:
-        bars = collect_parquet_root(
-            bars_path,
-            partition_col="trade_date",
-            start=start,
-            symbols=symbols,
-        )
+        bars = scan_dataset(
+            config, "daily_bars", partition_col="trade_date", start=start, symbols=symbols
+        ).collect()
     except FileNotFoundError:
         return _EMPTY_BAR_DATES.clone()
     if bars.is_empty() or not {"symbol", "trade_date"}.issubset(bars.columns):
@@ -335,13 +328,11 @@ def _bars_missing_factor_partition(config: Config, watermark: date) -> pl.DataFr
 
 def _factor_partition_symbols(config: Config, day: date) -> set[str]:
     """Symbols with a published ``adj_factors`` row on *day*."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.derived_root / "adj_factors"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "adj_factors"):
         return set()
     return set(
-        scan_parquet_root(root, partition_col="trade_date", start=day, end=day)
+        scan_dataset(config, "adj_factors", partition_col="trade_date", start=day, end=day)
         .filter(pl.col("trade_date") == day)
         .select("symbol")
         .unique()
@@ -422,12 +413,11 @@ def _save_cache(config: Config, symbol: str, adjust_type: str, factors: pl.DataF
 
 def _symbols_dated(config: Config, dataset: str, column: str, trade_date: date) -> set[str]:
     """Symbols whose published *dataset* row carries *trade_date* in *column*."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
-    root = config.curated_root / dataset
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, dataset):
         return set()
-    scan = scan_parquet_root(root)
+    scan = scan_dataset(config, dataset)
     if not {"symbol", column}.issubset(scan.collect_schema().names()):
         return set()
     found = scan.filter(pl.col(column) == trade_date).select("symbol").unique().collect()
@@ -444,12 +434,10 @@ def _new_listing_symbols_on(config: Config, trade_date: date) -> set[str]:
 
 def _delisted_symbols(config: Config) -> set[str]:
     """Return symbols with a formal delist date in the canonical catalog."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "instruments"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "instruments"):
         return set()
-    instruments = dedupe_lazy_by_primary_key(scan_parquet_root(root), "instruments").collect()
+    instruments = scan_dataset(config, "instruments", canonical="instruments").collect()
     if "symbol" not in instruments.columns or "delist_date" not in instruments.columns:
         return set()
     return set(
@@ -483,12 +471,10 @@ def _uncovered_symbols(config: Config) -> set[str]:
     past its first session. Placeholders after a catalogue delisting are
     excluded, because the derive never writes them.
     """
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    bars_root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(bars_root):
+    if not has_dataset(config, "daily_bars"):
         return set()
-    bars = scan_parquet_root(bars_root, traded_only=True)
+    bars = scan_dataset(config, "daily_bars", traded_only=True)
     bar_span = (
         bars.group_by("symbol")
         .agg(
@@ -500,10 +486,9 @@ def _uncovered_symbols(config: Config) -> set[str]:
     if bar_span.is_empty():
         return set()
 
-    fac_root = config.derived_root / "adj_factors"
-    if not dataset_has_parquet(fac_root):
+    if not has_dataset(config, "adj_factors"):
         return set(bar_span["symbol"].to_list())
-    factor_rows = scan_parquet_root(fac_root)
+    factor_rows = scan_dataset(config, "adj_factors")
     factor_schema = set(factor_rows.collect_schema().names())
     if "adjust_type" in factor_schema:
         factor_rows = factor_rows.filter(pl.col("adjust_type") == STORED_ADJUST_TYPE)
@@ -548,7 +533,7 @@ def _uncovered_symbols(config: Config) -> set[str]:
             pl.min_horizontal(pl.col("_through"), pl.col("_delist")).alias("_through")
         )
     internal = (
-        scan_parquet_root(bars_root)
+        scan_dataset(config, "daily_bars")
         .select("symbol", "trade_date")
         .join(spans.select("symbol", "bar_first", "_through").lazy(), on="symbol", how="inner")
         .filter(pl.col("trade_date").is_between(pl.col("bar_first"), pl.col("_through")))
@@ -564,11 +549,8 @@ def _uncovered_symbols(config: Config) -> set[str]:
     # like stocks. CDRs go for the same reason as before: the task loop already
     # drops them, so they can never be covered.
     candidates = {s for s in uncovered["symbol"].to_list() if not _is_cdr(s)}
-    inst_root = config.curated_root / "instruments"
-    if dataset_has_parquet(inst_root):
-        instruments = dedupe_lazy_by_primary_key(
-            scan_parquet_root(inst_root), "instruments"
-        ).collect()
+    if has_dataset(config, "instruments"):
+        instruments = scan_dataset(config, "instruments", canonical="instruments").collect()
         if "asset_type" in instruments.columns:
             priced = set(
                 instruments.filter(pl.col("asset_type").is_in(["stock", "etf", "lof"]))[
@@ -608,11 +590,8 @@ def _stale_cache_symbols(config: Config, through: date) -> set[str]:
     """
     from datetime import datetime
 
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-
-    root = config.curated_root / "corporate_actions"
     cache_dir = config.meta_root / "adj_factors_cache"
-    if not dataset_has_parquet(root) or not cache_dir.is_dir():
+    if not has_dataset(config, "corporate_actions") or not cache_dir.is_dir():
         return set()
     written: dict[str, date] = {}
     backup_written: dict[str, date] = {}
@@ -645,7 +624,7 @@ def _stale_cache_symbols(config: Config, through: date) -> set[str]:
     if not written:
         return set()
     latest = (
-        dedupe_lazy_by_primary_key(scan_parquet_root(root), "corporate_actions")
+        scan_dataset(config, "corporate_actions", canonical="corporate_actions")
         .filter(pl.col("ex_date") <= through)
         .group_by("symbol")
         .agg(pl.col("ex_date").max())
@@ -759,7 +738,7 @@ def _resolve_factors(
             try:
                 factors = fetch_adj_factor_series(symbol, adjust_type, client=client)
             except httpx.HTTPStatusError as exc:
-                from cnequity.domain.http_policy import record_http_response
+                from equitylake_core.http_policy import record_http_response
 
                 # The Sina adapter already recorded this HTTP response at its
                 # wire boundary; this call only reinforces refusal handling.
@@ -1095,16 +1074,15 @@ def _prior_factor_rows(config: Config, out: pl.DataFrame) -> pl.DataFrame:
     pair today's row with one from that distant start, piling every action in
     between onto one step.
     """
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.derived_root / "adj_factors"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "adj_factors"):
         return pl.DataFrame()
     firsts = out.group_by("symbol").agg(pl.col("trade_date").min().alias("_first"))
     lookback = timedelta(days=CROSSCHECK_PRIOR_LOOKBACK_DAYS)
     prior = (
-        scan_parquet_root(
-            root,
+        scan_dataset(
+            config,
+            "adj_factors",
             partition_col="trade_date",
             start=firsts.get_column("_first").min() - lookback,
             symbols=sorted(firsts.get_column("symbol").to_list()),
@@ -1124,16 +1102,11 @@ def _prior_factor_rows(config: Config, out: pl.DataFrame) -> pl.DataFrame:
 
 def _closes_for(config: Config, symbols: list[str], start: date, end: date) -> pl.DataFrame:
     """Raw (unadjusted) closes over the compared window."""
-    from cnequity.query.parquet_scan import collect_parquet_root
 
     try:
-        bars = collect_parquet_root(
-            config.curated_root / "daily_bars",
-            partition_col="trade_date",
-            start=start,
-            end=end,
-            symbols=symbols,
-        )
+        bars = scan_dataset(
+            config, "daily_bars", partition_col="trade_date", start=start, end=end, symbols=symbols
+        ).collect()
     except FileNotFoundError:
         return pl.DataFrame()
     if bars.is_empty() or not {"symbol", "trade_date", "close"}.issubset(bars.columns):
@@ -1192,17 +1165,18 @@ def _action_terms(
     winner would drop the dividend whenever the vendor with the fuller dilution
     files no cash row, which is the divergence this was meant to silence.
     """
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-    from cnequity.storage.read_context import read_root
 
-    root = read_root(config, "corporate_actions", read_context)
-    if not dataset_has_parquet(root, committed=False):
+    if not has_dataset(config, "corporate_actions", context=read_context):
         return _EMPTY_ACTION_TERMS.clone()
-    actions = dedupe_lazy_by_primary_key(
-        scan_parquet_root(
-            root, partition_col="ex_date", start=start, end=end, symbols=symbols, committed=False
-        ),
+    actions = scan_dataset(
+        config,
         "corporate_actions",
+        context=read_context,
+        partition_col="ex_date",
+        start=start,
+        end=end,
+        symbols=symbols,
+        canonical="corporate_actions",
     ).collect()
     if actions.is_empty() or not {"symbol", "ex_date"}.issubset(actions.columns):
         return _EMPTY_ACTION_TERMS.clone()
@@ -1287,12 +1261,10 @@ def _drop_pre_exchange_actions(config: Config, terms: pl.DataFrame) -> pl.DataFr
     the prepended prior row would otherwise land one on the listing session.
     """
     from cnequity.domain.market_profile import otc_quote_expr
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "instruments"
     listing = pl.DataFrame(schema={"symbol": pl.Utf8, "list_date": pl.Date})
-    if dataset_has_parquet(root):
-        frame = dedupe_lazy_by_primary_key(scan_parquet_root(root), "instruments").collect()
+    if has_dataset(config, "instruments"):
+        frame = scan_dataset(config, "instruments", canonical="instruments").collect()
         if "list_date" in frame.columns:
             listing = frame.select("symbol", "list_date").unique("symbol")
     return (
@@ -1372,8 +1344,6 @@ def _corporate_action_crosscheck_findings(config: Config, out: pl.DataFrame) -> 
     if steps.is_empty():
         return []
 
-    from cnequity.query.parquet_scan import dataset_has_parquet
-
     # Whether this lake has an action feed at all decides what an unexplained
     # step *means*. The join below is a left join whose missing terms fill to
     # zero, so a lake that never ingested `corporate_actions` reads as "no
@@ -1383,7 +1353,7 @@ def _corporate_action_crosscheck_findings(config: Config, out: pl.DataFrame) -> 
     # and factors but no actions, so it reported every dividend in the window
     # as an error and refused to print the comparison it exists to show. The
     # divergence is still recorded — as a warning that names the missing feed.
-    has_action_feed = dataset_has_parquet(config.curated_root / "corporate_actions")
+    has_action_feed = has_dataset(config, "corporate_actions")
     funds = sorted(_fund_symbols_in(config, symbols))
 
     # An ex-date in a trading halt takes effect on the next traded session,
@@ -1542,20 +1512,20 @@ def _pre_close_step_findings(config: Config, out: pl.DataFrame) -> list[dict]:
     end = out.get_column("trade_date").max()
     if not symbols or start is None or end is None:
         return []
-    from cnequity.query.parquet_scan import collect_parquet_root
 
     series = out.select("symbol", "trade_date", "adjust_type", "factor")
     prior = _prior_factor_rows(config, out)
     if not prior.is_empty():
         series = pl.concat([prior.select(series.columns), series], how="vertical_relaxed")
     try:
-        bars = collect_parquet_root(
-            config.curated_root / "daily_bars",
+        bars = scan_dataset(
+            config,
+            "daily_bars",
             partition_col="trade_date",
             start=series.get_column("trade_date").min(),
             end=end,
             symbols=symbols,
-        )
+        ).collect()
     except FileNotFoundError:
         return []
     if bars.is_empty() or "pre_close" not in bars.columns:
@@ -1801,7 +1771,6 @@ def _apply_computed_factors(config: Config, out: pl.DataFrame) -> tuple[pl.DataF
     from cnequity.derive.action_factors import action_factor_series
     from cnequity.domain.action_sessions import effective_session
     from cnequity.domain.market_profile import COMPUTED_FACTOR_EXCHANGES, exchange_start
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
     suffixes = tuple(f".{e}" for e in COMPUTED_FACTOR_EXCHANGES)
     scope = out.filter(
@@ -1811,12 +1780,9 @@ def _apply_computed_factors(config: Config, out: pl.DataFrame) -> tuple[pl.DataF
     if scope.is_empty():
         return out, []
     symbols = sorted(scope.get_column("symbol").unique().to_list())
-    instruments_root = config.curated_root / "instruments"
     listing = pl.DataFrame(schema={"symbol": pl.Utf8, "list_date": pl.Date})
-    if dataset_has_parquet(instruments_root):
-        frame = dedupe_lazy_by_primary_key(
-            scan_parquet_root(instruments_root), "instruments"
-        ).collect()
+    if has_dataset(config, "instruments"):
+        frame = scan_dataset(config, "instruments", canonical="instruments").collect()
         if "list_date" in frame.columns:
             listing = frame.select("symbol", "list_date").unique("symbol")
     starts = (
@@ -1826,14 +1792,13 @@ def _apply_computed_factors(config: Config, out: pl.DataFrame) -> tuple[pl.DataF
         .select("symbol", "_start")
     )
     bars = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                config.curated_root / "daily_bars",
-                partition_col="trade_date",
-                symbols=symbols,
-                traded_only=True,
-            ),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            symbols=symbols,
+            traded_only=True,
+            canonical="daily_bars",
         )
         .select("symbol", "trade_date", "close")
         .collect()
@@ -1845,13 +1810,12 @@ def _apply_computed_factors(config: Config, out: pl.DataFrame) -> tuple[pl.DataF
     terms = _action_terms(
         config, symbols, bars.get_column("trade_date").min(), bars.get_column("trade_date").max()
     )
-    stored_root = config.derived_root / "adj_factors"
     stored = (
-        scan_parquet_root(stored_root, partition_col="trade_date", symbols=symbols)
+        scan_dataset(config, "adj_factors", partition_col="trade_date", symbols=symbols)
         .filter(pl.col("adjust_type") == STORED_ADJUST_TYPE)
         .select("symbol", "trade_date", "factor")
         .collect()
-        if dataset_has_parquet(stored_root)
+        if has_dataset(config, "adj_factors")
         else pl.DataFrame(schema={"symbol": pl.Utf8, "trade_date": pl.Date, "factor": pl.Float64})
     )
     levels = pl.concat(
@@ -2008,12 +1972,10 @@ def _write_adj_partitions(
     output,
 ) -> int:
     """Persist aligned factors. Append-only merges into existing partitions unless *replace*."""
-    # query.__init__ imports this module for STORED_ADJUST_TYPE, so keep this
-    # helper import lazy to avoid a derive↔query import cycle at module load.
     from cnequity.domain.canonical import dedupe_by_primary_key
     from cnequity.domain.datasets import DATASETS
-    from cnequity.domain.partitions import partition_value
     from cnequity.storage.parquet import write_partition_rows
+    from equitylake_core.partitions import partition_value
 
     total = 0
     # One group per partition in the registry's period: a day directory per

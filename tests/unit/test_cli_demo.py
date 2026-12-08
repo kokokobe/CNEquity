@@ -17,7 +17,7 @@ from cnequity.config import load_config, validate_config
 from cnequity.config.bootstrap import path_for_toml
 from cnequity.domain.schemas import validate_dataframe, with_provenance
 from cnequity.orchestrator.registry import STEP_REGISTRY, StepEntry
-from cnequity.query.parquet_scan import root_parquet_files
+from cnequity.query.parquet_scan import dataset_files
 
 
 def _inst_frame(symbols: list[str]) -> pl.DataFrame:
@@ -764,7 +764,7 @@ def _minute_frame(symbols: list[str], day: date, bars: int = 240) -> pl.DataFram
 def test_cne_demo_intraday_offline(tmp_path, monkeypatch):
     """`cne init --profile demo --intraday` adds a 7th step and prints a real session."""
     symbols = ["600519.SH", "000001.SZ"]
-    monkeypatch.setattr("cnequity.orchestrator.engine.shanghai_today", lambda: date(2024, 6, 28))
+    monkeypatch.setattr("cnequity.query.calendar.shanghai_today", lambda: date(2024, 6, 28))
     monkeypatch.setattr("cnequity.cli.demo._probe_tdx", lambda cfg: None)
     monkeypatch.setattr(
         "cnequity.datasets.instruments.tdx.fetch_instruments",
@@ -776,7 +776,7 @@ def test_cne_demo_intraday_offline(tmp_path, monkeypatch):
     )
 
     def fake_calendar(config, trade_date, run_id, context):
-        from cnequity.storage.atomic import write_parquet_atomic
+        from equitylake_core.files import write_parquet_atomic
 
         rows = []
         d = date(2024, 5, 1)
@@ -857,7 +857,9 @@ def test_cne_demo_intraday_offline(tmp_path, monkeypatch):
         assert "是完整的 240 根/日" in result.output
         assert "bar_time 是这一分钟的**收盘**时刻" in result.output
         assert 'load("minute_bars"' in result.output
-        assert root_parquet_files(data_root / "curated" / "minute_bars")
+        from cnequity.config import Config
+
+        assert dataset_files(Config(data_root=data_root), "minute_bars")
     finally:
         STEP_REGISTRY.update(originals)
 

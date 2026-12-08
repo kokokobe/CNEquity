@@ -10,8 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
-import shutil
 import stat
 import uuid
 from collections.abc import Mapping
@@ -22,21 +20,13 @@ from typing import Any
 
 from cnequity.config.retention import revision_keep
 from cnequity.domain.datasets import DATASETS
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.meta_layout import LEGACY_STATE, REVISION_RECORDS, STORAGE_RECORD
-from cnequity.storage.state import StateStore
+from cnequity.meta_layout import REVISION_RECORDS, STORAGE_RECORD
 
 logger = logging.getLogger(__name__)
 
-#: ``storage`` of a revision published into the lake catalog instead of a generation.
-
 
 class DiskSpaceError(RuntimeError):
-    """A publish would not fit, or a write ran out of space.
-
-    The unfinished generation is removed before this is raised. The current
-    pointer stays on the previous generation.
-    """
+    """A publish would not fit, or a write ran out of space (see ``storage.free_space``)."""
 
 
 class RevisionConsistencyError(RuntimeError):
@@ -51,18 +41,6 @@ class RevisionConsistencyError(RuntimeError):
 
 #: A revision whose rows only the lake catalog holds: its generation path is never created.
 STORAGE_CATALOG = "catalog"
-# Room for the receipt and the directory entries around the new files. The
-# receipt no longer carries the whole gap index, so this is a bound, not a
-# measurement of that old payload.
-_RECEIPT_ALLOWANCE_BYTES = 1024 * 1024
-
-
-#: Receipt metadata a new revision inherits from the previous one when its
-#: writer does not restate it. ``adj_factors``' reviewed source overrides and
-#: event proofs describe the dataset, not one derive run.
-_CARRIED_RECEIPT_METADATA: dict[str, tuple[str, ...]] = {
-    "adj_factors": ("factor_source_overrides", "factor_event_proofs"),
-}
 
 
 def _reject_symlink_path(path: Path, *, label: str = "path") -> None:
@@ -137,27 +115,13 @@ class DatasetRevision:
     changed_partitions: tuple[str, ...]
     files: tuple[RevisionFile, ...]
     metadata: dict[str, Any]
-    # The immutable copy-on-write generation selected by ``current.json``.
-    # These fields default so receipts written by older releases remain
-    # deserializable and continue to provide the old changed-file contract.
+    # Recorded for lineage only: the folder a revision had before 0.25.0
+    # kept rows in the catalog. Nothing reads it.
     generation_path: str = ""
-    generation_files: tuple[RevisionFile, ...] = ()
     pointer_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-def _free_bytes(path: Path) -> int | None:
-    try:
-        return shutil.disk_usage(path).free
-    except OSError:
-        return None
-
-
-def _partition_of(relative: Path) -> str:
-    """Top-level partition directory of a dataset-relative file ('' for root files)."""
-    return relative.parts[0] if len(relative.parts) > 1 else ""
 
 
 class RevisionStore:
@@ -187,89 +151,10 @@ class RevisionStore:
             if derived_root is not None
             else self.curated_root.parent / "derived"
         )
-        _reject_symlink_path(self.meta_root / LEGACY_STATE, label="state root")
         self.root = self.meta_root / REVISION_RECORDS
         _reject_symlink_path(self.root, label="revision root")
         if create:
             self.root.mkdir(parents=True, exist_ok=True)
-        # Leave the retired ``meta/state/`` directory alone. Constructing
-        # ``StateStore`` creates it, and reading a missing dataset file creates
-        # its lock. Open it only when an older release's file is still there.
-        self._state = None
-
-    @property
-    def state(self) -> StateStore:
-        if self._state is None:
-            self._state = StateStore(self.meta_root)
-        return self._state
-
-    def _layer_root(self, dataset: str) -> Path:
-        """Return the mutable layer root for *dataset*.
-
-        ``resolve_committed_root`` constructs a store with the logical layer
-        as its second argument (which may itself be ``derived``), while the
-        finalize path constructs one with both configured roots.  Supporting
-        both shapes keeps old callers working and makes a derived commit use
-        the right source bytes rather than accidentally copying curated data.
-        """
-
-        spec = DATASETS.get(dataset)
-        if spec is not None and spec.layer == "derived":
-            if self.curated_root.name == "derived":
-                return self.curated_root
-            return self.derived_root
-        return self.curated_root
-
-    @staticmethod
-    def _assert_regular(path: Path) -> os.stat_result:
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            raise FileNotFoundError(path) from None
-        if stat.S_ISLNK(info.st_mode):
-            raise RevisionConsistencyError(f"revision path is a symlink: {path}")
-        if not stat.S_ISREG(info.st_mode):
-            raise RevisionConsistencyError(f"revision path is not a regular file: {path}")
-        return info
-
-    @classmethod
-    def _walk_files(cls, root: Path) -> list[Path]:
-        """List parquet files under *root* without following symlinks."""
-
-        if not root.exists():
-            return []
-        try:
-            root_info = root.lstat()
-        except FileNotFoundError:
-            return []
-        if stat.S_ISLNK(root_info.st_mode):
-            raise RevisionConsistencyError(f"revision dataset root is a symlink: {root}")
-        if not stat.S_ISDIR(root_info.st_mode):
-            raise RevisionConsistencyError(f"revision dataset root is not a directory: {root}")
-        out: list[Path] = []
-
-        def visit(directory: Path) -> None:
-            try:
-                with os.scandir(directory) as iterator:
-                    entries = sorted(iterator, key=lambda entry: entry.name)
-            except FileNotFoundError:
-                raise RevisionConsistencyError(
-                    f"revision dataset disappeared: {directory}"
-                ) from None
-            for entry in entries:
-                info = entry.stat(follow_symlinks=False)
-                path = Path(entry.path)
-                if stat.S_ISLNK(info.st_mode):
-                    raise RevisionConsistencyError(f"revision path is a symlink: {path}")
-                if stat.S_ISDIR(info.st_mode):
-                    visit(path)
-                elif stat.S_ISREG(info.st_mode) and path.suffix == ".parquet":
-                    out.append(path)
-                elif not stat.S_ISREG(info.st_mode):
-                    raise RevisionConsistencyError(f"revision path is not regular: {path}")
-
-        visit(root)
-        return out
 
     def pointer_path(self, dataset: str) -> Path:
         """Path to the atomic committed-generation pointer for *dataset*."""
@@ -283,34 +168,6 @@ class RevisionStore:
         _reject_symlink_path(path, label="revision generation")
         return path
 
-    @staticmethod
-    def _safe_relative(raw: str) -> Path:
-        path = Path(raw)
-        if path.is_absolute() or not path.parts or ".." in path.parts:
-            raise RevisionConsistencyError(f"unsafe revision path: {raw}")
-        return path
-
-    def _safe_meta_path(self, relative: Path, *, label: str) -> Path:
-        """Resolve an internal metadata path while rejecting link ancestors."""
-
-        cursor = self.meta_root
-        for part in relative.parts:
-            cursor = cursor / part
-            try:
-                info = cursor.lstat()
-            except FileNotFoundError:
-                # The final existence/type check below produces the useful
-                # missing-generation/receipt error at the call site.
-                continue
-            if stat.S_ISLNK(info.st_mode):
-                raise RevisionConsistencyError(f"revision {label} path is a symlink: {cursor}")
-        resolved = cursor.resolve()
-        try:
-            resolved.relative_to(self.meta_root.resolve())
-        except ValueError as exc:
-            raise RevisionConsistencyError(f"revision {label} escapes meta root: {cursor}") from exc
-        return resolved
-
     def _catalog_records(self):
         """The catalog's record of this lake's revisions, or ``None`` while its files are read."""
         from cnequity.storage.revision_records import records_for
@@ -323,55 +180,46 @@ class RevisionStore:
         See :mod:`cnequity.storage.revision_records`; ``None`` before the lake
         has a catalog.
         """
+        from cnequity.storage.revision_records import pointer
+
         records = self._catalog_records()
         if records is None:
             return None
-        return records.pointer(dataset)
+        return pointer(records.current.get(dataset))
 
-    _read_pointer = current_pointer
+    def revision_id(self, dataset: str, *, revision: int | str | None = None) -> str | None:
+        """The id of the revision a read of *dataset* selects: the current one, or *revision*.
 
-    def current_root(self, dataset: str, *, revision: int | str | None = None) -> Path | None:
-        """Resolve the immutable root selected for a query.
-
-        ``revision=None`` is the current revision; a revision number or id
-        pins an earlier one. Answered from the lake catalog.
+        ``None`` when the lake has published none of it (or has no catalog).
+        Raises :class:`RevisionConsistencyError` for a *revision* the lake
+        does not retain.
         """
         records = self._catalog_records()
-        if records is None:
-            if revision is None:
-                return None
-            raise RevisionConsistencyError(f"unknown retained revision {revision!r} for {dataset}")
         if revision is None:
-            pointer = records.pointer(dataset)
-            if pointer is None:
-                return None
-            return self._safe_meta_path(
-                self._safe_relative(pointer["generation_path"]), label="generation"
-            )
+            current = None if records is None else records.current.get(dataset)
+            return None if current is None else str(current.revision_id)
         if isinstance(revision, bool):
             raise ValueError("revision must be a non-negative integer or revision id")
-        record = records.find(dataset, revision)
+        record = None if records is None else records.find(dataset, revision)
         if record is None:
             raise RevisionConsistencyError(f"unknown retained revision {revision!r} for {dataset}")
-        generation = self._safe_meta_path(
-            self._safe_relative(record.generation_path), label="generation"
-        )
         current = records.current.get(dataset)
-        in_catalog = (
-            (current is not None and current.revision_id == record.revision_id)
-            or record.metadata.get("storage") == STORAGE_CATALOG
-            or (dataset, record.revision_id) in records.archived()
-        )
-        if not generation.is_dir() and not in_catalog:
-            raise RevisionConsistencyError(f"revision generation is missing: {generation}")
-        is_current = current is not None and current.revision_id == record.revision_id
-        if not is_current and not generation.is_dir() and not _snapshot_live(records, record):
+        if current is not None and current.revision_id == record.revision_id:
+            return str(record.revision_id)
+        from cnequity.storage.catalog_bridge import archived_ids
+
+        archived = (dataset, record.revision_id) in archived_ids(records.root)
+        if record.metadata.get("storage") != STORAGE_CATALOG and not archived:
+            raise RevisionConsistencyError(
+                f"revision {record.revision} of {dataset} has no rows in the lake catalog"
+            )
+        if not _snapshot_live(records, record):
             raise RevisionConsistencyError(
                 f"revision {record.revision} of {dataset} is no longer retained: catalog "
                 "retention expired its snapshot (hold a revision with `cne storage hold` "
                 "to keep it)"
             )
-        return generation
+        return str(record.revision_id)
 
     def publishes_to_catalog(self) -> bool:
         """Whether this lake publishes new revisions into its catalog (``meta/storage.json``)."""
@@ -468,42 +316,11 @@ class RevisionStore:
             pointer_path=self.pointer_path(dataset).relative_to(self.meta_root).as_posix(),
         )
         if previous is not None:
-            for key in _CARRIED_RECEIPT_METADATA.get(dataset, ()):
+            spec = DATASETS.get(dataset)
+            for key in spec.carried_receipt_metadata if spec is not None else ():
                 if key not in receipt.metadata and key in previous.metadata:
                     receipt.metadata[key] = previous.metadata[key]
         return receipt
-
-    def index_catalog_revision(self, receipt: DatasetRevision) -> None:
-        """Bring the dataset's state file up to *receipt*, once the catalog has published it."""
-        self._index_state(receipt, None)
-
-    def _index_state(self, receipt: DatasetRevision, receipt_relative: str | None) -> None:
-        if receipt_relative is None:
-            # The catalog is this revision's only record; a copy in the state
-            # file would only go stale. Drop one a release before this left.
-            self._drop_state_revision(receipt.dataset)
-            return
-        with self.state.transaction(receipt.dataset) as state:
-            state.update(
-                {
-                    "revision": receipt.revision,
-                    "revision_id": receipt.revision_id,
-                    "revision_at": receipt.committed_at,
-                    "revision_run_id": receipt.run_id,
-                    "schema_version": receipt.schema_version,
-                    "contract_fingerprint": receipt.contract_fingerprint,
-                    "content_digest": receipt.content_digest,
-                    "changed_partitions": list(receipt.changed_partitions),
-                    "updated_at": receipt.committed_at,
-                }
-            )
-            if receipt_relative is None:
-                # The catalog is this revision's record: it has no receipt or pointer file.
-                state.pop("revision_receipt", None)
-                state.pop("revision_pointer", None)
-            else:
-                state["revision_receipt"] = receipt_relative
-                state["revision_pointer"] = receipt.pointer_path
 
     def latest(self, dataset: str) -> DatasetRevision | None:
         """The receipt of *dataset*'s current revision.
@@ -527,6 +344,8 @@ class RevisionStore:
         return None if record is None else self._revision_of(record)
 
     def _revision_of(self, record) -> DatasetRevision:
+        from cnequity.storage.revision_records import generation_path
+
         return DatasetRevision(
             dataset=record.dataset,
             revision=record.revision,
@@ -539,13 +358,9 @@ class RevisionStore:
             changed_partitions=record.changed_partitions,
             files=(),
             metadata=dict(record.metadata),
-            generation_path=record.generation_path,
+            generation_path=generation_path(record),
             pointer_path=self.pointer_path(record.dataset).relative_to(self.meta_root).as_posix(),
         )
-
-    def _legacy_state_file(self, dataset: str) -> Path:
-        """``meta/state/<dataset>.json`` from a release that copied the revision there."""
-        return self.meta_root / LEGACY_STATE / f"{dataset}.json"
 
     def history_after(self, dataset: str, revision_id: str) -> tuple[DatasetRevision, ...]:
         """Return every committed revision after *revision_id*, oldest first.
@@ -584,76 +399,15 @@ class RevisionStore:
                 )
         return tuple(reversed(out))
 
-    def _drop_state_revision(self, dataset: str) -> None:
-        # The catalog already holds the revision. A missing file has nothing
-        # to drop; opening it would create ``meta/state/`` and a lock.
-        if not self._legacy_state_file(dataset).is_file():
-            return
-        if not any(key in self.state.get_payload(dataset) for key in STATE_REVISION_FIELDS):
-            return
-        with self.state.transaction(dataset) as state:
-            for key in STATE_REVISION_FIELDS:
-                state.pop(key, None)
-
-    def sync_state(self, dataset: str) -> None:
-        """Repair the denormalised state file from the current revision."""
-        receipt = self.latest(dataset)
-        if receipt is None or receipt.revision == 0:
-            return
-        self._index_state(receipt, None)
-
-    def sweep(self, *, apply: bool = False) -> dict[str, Any]:
-        """Find, and with *apply* repair, a state file that names another revision.
-
-        A publish records its revision in the transaction that publishes its
-        rows and updates the dataset's state file afterwards; a process that
-        stops between the two leaves the state file one revision behind.
-        ``cne run maintain`` runs this daily.
-        """
-
-        report: dict[str, Any] = {"applied": apply, "state_synced": []}
-        records = self._catalog_records()
-        if records is None:
-            return report
-        with lake_mutation_lock(self.meta_root, blocking=True):
-            records = self._catalog_records()
-            for dataset, record in sorted((records.current if records else {}).items()):
-                if record is None or record.revision == 0:
-                    continue
-                # The catalog keeps the revision; only a stale copy left in
-                # the state file by an older release needs removing. A missing
-                # file is not one, and opening it would recreate the lock.
-                if not self._legacy_state_file(dataset).is_file():
-                    continue
-                if any(key in self.state.get_payload(dataset) for key in STATE_REVISION_FIELDS):
-                    report["state_synced"].append(dataset)
-                    if apply:
-                        self.sync_state(dataset)
-        return report
-
-
-#: Revision identity the state file once repeated from the catalog.
-STATE_REVISION_FIELDS = (
-    "revision",
-    "revision_id",
-    "revision_at",
-    "revision_run_id",
-    "schema_version",
-    "contract_fingerprint",
-    "content_digest",
-    "changed_partitions",
-    "revision_receipt",
-    "revision_pointer",
-)
-
 
 def _snapshot_live(records, record) -> bool:
     """Whether the catalog still holds the snapshot *record* was read from."""
-    from cnequity.storage.catalog_bridge import revision_snapshot
-    from cnequity.storage.revision_records import _with_reader
+    from cnequity.storage.catalog_bridge import archived_ids
     from equitylake_core.catalog import ALIAS
+    from equitylake_core.catalog_cache import read_with
+    from equitylake_core.records import revision_snapshot
 
-    if (record.dataset, record.revision_id) in records.archived():
+    if (record.dataset, record.revision_id) in archived_ids(records.root):
         return True  # an archived revision is a table of its own, outside the snapshots
 
     def live(catalog) -> bool:
@@ -667,52 +421,7 @@ def _snapshot_live(records, record) -> bool:
         ).fetchone()
         return bool(count)
 
-    return _with_reader(records.root, live)
-
-
-def resolve_committed_root(
-    dataset_root: Path | str,
-    *,
-    dataset: str | None = None,
-    meta_root: Path | str | None = None,
-    revision: int | str | None = None,
-) -> Path:
-    """Resolve a logical dataset directory to one immutable generation.
-
-    Old lakes have no ``meta/revisions/<dataset>/current.json`` and are
-    returned unchanged.  New lakes are resolved through the validated pointer;
-    the returned directory is safe to use with both Polars and DuckDB.  The
-    helper intentionally returns the logical path for an absent pointer rather
-    than requiring callers to know whether a deployment has been migrated.
-    """
-    logical = Path(dataset_root).expanduser().resolve()
-    name = dataset or logical.name
-    if meta_root is None:
-        # ``.../curated/<dataset>`` and ``.../derived/<dataset>`` are the two
-        # supported logical layouts, and any other ``<root>/<layer>/<dataset>``
-        # resolves the same way: meta sits beside the layer directory. A caller
-        # can pass meta_root explicitly for a custom root or a test fixture.
-        meta = logical.parent.parent / "meta"
-    else:
-        # Preserve the lexical path until RevisionStore performs its lstat
-        # boundary check.  Resolving first would turn a user-controlled
-        # metadata symlink into an apparently ordinary directory.
-        meta = Path(meta_root).expanduser()
-    store = RevisionStore(meta, logical.parent, create=False)
-    resolved = store.current_root(name, revision=revision)
-    if resolved is None and revision is not None:
-        raise RevisionConsistencyError(f"no retained revision {revision!r} for {name}")
-    if resolved is not None:
-        return resolved
-    # A lake reads only its catalog: a dataset it records no revision for has
-    # no rows, whatever a folder under curated/ or derived/ may still hold.
-    # A path that names no lake stays as it is.
-    return logical / UNPUBLISHED if is_lake_meta(meta) else logical
-
-
-#: What a dataset without a revision resolves to on a lake that reads only its
-#: catalog: a path that is never created, so every scan of it finds nothing.
-UNPUBLISHED = ".unpublished"
+    return read_with(records.root, live)
 
 
 class LakeFolderWrite(RuntimeError):
@@ -735,6 +444,27 @@ def refuse_lake_folder_write(path: Path | str) -> None:
                 f"{target} is under {folder}, which this lake never reads: it reads only "
                 "its catalog. Write into a checkout of the lake (LakeWrite.checkout) and "
                 "publish it."
+            )
+
+
+class LakeFolderRead(RuntimeError):
+    """A scan of a dataset folder of a lake that reads only its catalog."""
+
+
+def refuse_lake_folder_read(path: Path | str) -> None:
+    """Raise :class:`LakeFolderRead` when *path* is in a lake's ``curated/`` or ``derived/``.
+
+    Those folders hold no rows on a lake on its catalog, so scanning one as a
+    plain folder finds nothing, and a caller that treats that as "no data"
+    goes on quietly with an empty dataset. Read a published dataset by name
+    (``query.parquet_scan.scan_dataset``).
+    """
+    target = Path(path).expanduser().absolute()
+    for folder in (target, *target.parents):
+        if folder.name in ("curated", "derived") and is_lake_meta(folder.parent / "meta"):
+            raise LakeFolderRead(
+                f"{target} is under {folder}, which holds no rows: this lake keeps its "
+                "data in its catalog. Read the dataset by name (scan_dataset)."
             )
 
 

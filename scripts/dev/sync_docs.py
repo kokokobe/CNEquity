@@ -291,6 +291,10 @@ EFFECTS: dict[str, tuple[str, str]] = {
         "仅 --apply 时",
         "默认只读预览；--apply 请求 Baostock（--peer-review 另请求交易所历史、通达信与东财）整行替换成交额异常的沪深股票日线",
     ),
+    "repair ths-bars": (
+        "仅 --apply 时",
+        "默认只读预览；--apply 对与当天新浪行情对不上的同花顺日线重新请求同花顺，新取的与新浪一致才整行替换",
+    ),
     "repair bse-tip-turnover": (
         "仅 --apply 时",
         "默认只读预览；--apply 请求北交所行情板，只补最近一个交易日的成交额",
@@ -488,6 +492,7 @@ _CATALOG_HEADER = {
     "en": "| Dataset | Support | Primary source | History mode | Backfill source | Registry request limit |",
 }
 _SESSION_UNIT = {"zh": "个交易日", "en": "trading sessions"}
+_RETIRED = {"zh": "{start} 至 {end}（来源已停更）", "en": "{start} to {end} (source retired)"}
 
 
 def render_dataset_catalog(lang: str = "zh") -> str:
@@ -506,6 +511,8 @@ def render_dataset_catalog(lang: str = "zh") -> str:
             limit = str(spec.history_floor_date or spec.keyed_backfill_floor or "—")
             if spec.history_horizon_days is not None:
                 limit = f"{spec.history_horizon_days} {_SESSION_UNIT[lang]}"
+            if spec.source_retired_date is not None:
+                limit = _RETIRED[lang].format(start=limit, end=spec.source_retired_date)
             lines.append(
                 f"| {name} | {spec.support} | {spec.primary_source} | "
                 f"{history_mode_for(spec)} | {source or '—'} | {limit} |"

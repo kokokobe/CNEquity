@@ -14,9 +14,7 @@ from cnequity.datasets.trading_calendar.exchange_calendar import (
     calendar_coverage_end,
     calendar_forward_coverage_days,
 )
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.datasets import PARTITION_COLS, curated_dataset_names, is_dataset_enabled
-from cnequity.domain.findings import checked_findings
 from cnequity.domain.holidays_cn import session_expr
 from cnequity.i18n import N_
 from cnequity.progress import step_scope
@@ -48,6 +46,7 @@ from cnequity.quality.cross_checks import (
     valuation_bars_coverage_findings,
 )
 from cnequity.quality.dataset_checks import (
+    FooterLedger,
     audit_curated_dataset,
     check_mixed_partition_granularity,
     check_partition_fragmentation,
@@ -69,14 +68,19 @@ from cnequity.quality.unit_checks import (
     valuation_ratio_unit_findings,
 )
 from cnequity.query.calendar import last_trading_day
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
 from cnequity.query.universe import (
     coverage_end_date,
     coverage_start_date,
     st_coverage_start,
     trading_status_coverage_start,
 )
-from cnequity.storage.atomic import write_json_atomic
+from cnequity.storage.locator import logical_root
+from equitylake_core.files import write_json_atomic
+from equitylake_core.findings import checked_findings
 
 logger = logging.getLogger(__name__)
 
@@ -117,15 +121,16 @@ _KNOWN_INDEX_SOURCE_GAPS: dict[str, frozenset[date]] = {
 def _index_bars_coverage_findings(config: Config, trade_date: date) -> list[dict]:
     """index_bars vs trading_calendar within each symbol's covered span."""
     findings: list[dict] = []
-    cal_root = config.curated_root / "trading_calendar"
-    ib_root = config.curated_root / "index_bars"
-    if not dataset_has_parquet(cal_root) or not dataset_has_parquet(ib_root):
+    if not has_dataset(config, "trading_calendar") or not has_dataset(config, "index_bars"):
         return findings
 
     cal = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(cal_root, partition_col="trade_date", end=trade_date),
+        scan_dataset(
+            config,
             "trading_calendar",
+            partition_col="trade_date",
+            end=trade_date,
+            canonical="trading_calendar",
         )
         .filter(session_expr())
         .select("trade_date")
@@ -137,7 +142,7 @@ def _index_bars_coverage_findings(config: Config, trade_date: date) -> list[dict
         return findings
 
     ib = (
-        scan_parquet_root(ib_root, partition_col="trade_date", end=trade_date)
+        scan_dataset(config, "index_bars", partition_col="trade_date", end=trade_date)
         .select("symbol", "trade_date")
         .unique()
         .collect(engine="streaming")
@@ -230,32 +235,42 @@ def _stale_dataset_names(config: Config, trade_date: date) -> set[str]:
     partition stops part-way through a period for good, which is not a shrink
     (2026-10-31: sector_fund_flow, removed on 09-21, warned on its September).
 
-    Best effort: a lake too young or too damaged to answer must not stop the
-    audit, so an unreadable inventory means "nothing known to be stale" rather
-    than an exception.
+    Only the watermarked, enabled, owed datasets with published rows are
+    looked at, and only for the one date their freshness is judged by; the
+    full ``list_datasets`` inventory cost the audit 18 s for this.
+
+    Best effort: a dataset too young or too damaged to answer must not stop
+    the audit, so an unreadable one is "not known to be stale" rather than an
+    exception.
     """
     from cnequity.domain.datasets import DATASETS, is_dataset_enabled, removed_from_schedule
-    from cnequity.quality.freshness import is_stale
-    from cnequity.query.reader import list_datasets
+    from cnequity.quality.freshness import freshness_owed, is_stale
+    from cnequity.quality.planned_coverage import last_answered_days
+    from cnequity.query.reader import freshness_date
 
-    try:
-        rows = list_datasets(config=config).iter_rows(named=True)
-    except Exception:  # noqa: BLE001 — freshness is an input here, not the subject
-        return set()
     anchor = last_trading_day(config, trade_date)
+    try:
+        answered = last_answered_days(config)
+    except (OSError, ValueError):
+        answered = {}
     out: set[str] = set()
-    for row in rows:
-        name = row["dataset"]
-        if name not in DATASETS or not row.get("has_data") or not row.get("watermarked"):
+    for name, spec in DATASETS.items():
+        if not spec.watermark or not is_dataset_enabled(name, config):
             continue
-        if not is_dataset_enabled(name, config):
-            continue
-        if removed_from_schedule(config, name):
-            out.add(name)
-            continue
-        mark = row.get("watermark") or row.get("coverage_end")
-        if mark is not None and is_stale(name, mark, anchor, config):
-            out.add(name)
+        try:
+            if not has_dataset(config, name):
+                continue
+            if removed_from_schedule(config, name):
+                out.add(name)
+                continue
+            # Not owed a daily update: never stale, whatever its date says.
+            if not freshness_owed(config, name):
+                continue
+            mark = freshness_date(config, name)
+            if mark is not None and is_stale(name, mark, anchor, config, answered=answered):
+                out.add(name)
+        except Exception:  # noqa: BLE001 — freshness is an input here, not the subject
+            logger.debug("freshness of %s unavailable to the audit", name, exc_info=True)
     return out
 
 
@@ -280,6 +295,24 @@ def _collect_lake_findings(
     their structural findings could only cancel out. Cross-dataset checks
     always run.
     """
+    from equitylake_core.catalog import pinned_snapshots
+
+    # Every check asks the catalog for its latest snapshot, thousands of times
+    # per audit, only to confirm nothing moved (about 2.5 ms each). Pinned, the
+    # whole audit also judges one consistent snapshot.
+    with pinned_snapshots():
+        return _lake_findings(config, trade_date, context, full=full, offline=offline, scope=scope)
+
+
+def _lake_findings(
+    config: Config,
+    trade_date: date,
+    context: dict | None,
+    *,
+    full: bool,
+    offline: bool,
+    scope: Mapping[str, frozenset[str] | None] | None,
+) -> list[dict]:
     findings: list[dict] = []
     context = context or {}
 
@@ -316,13 +349,16 @@ def _collect_lake_findings(
     # for a lake that had done exactly what it promised, so a new user's first
     # health check read as a broken install. Judge what this lake holds.
     demo_lake = getattr(config, "lake_profile", None) in {"demo", "sample"}
+    # The full audit reads every footer anyway; a per-run audit reads only the
+    # footers that changed since one last read cleanly.
+    footers = (
+        None if full else FooterLedger(config.meta_root / "quality" / "readable-footers.parquet")
+    )
     for ds, pcol in PARTITION_COLS.items():
         if scope is not None and ds not in scope:
             continue
-        root = config.curated_root / ds
-        # The path names the dataset; its published rows may live only in the
-        # lake catalog, with no directory here.
-        present = root.exists() or dataset_has_parquet(root)
+        # A folder still on disk counts: its rows are what the audit reports on.
+        present = logical_root(config, ds).exists() or has_dataset(config, ds)
         if demo_lake and not present:
             continue
         # An opt-in capture that was never switched on has nothing to audit;
@@ -333,14 +369,15 @@ def _collect_lake_findings(
         with step_scope(f"audit {ds}"):
             logger.debug("auditing dataset %s", ds)
             dataset_findings = audit_curated_dataset(
+                config,
                 ds,
                 pcol,
-                root,
                 trade_date,
                 full=full,
                 stale=ds in stale_datasets,
                 partitions=None if scope is None else scope[ds],
                 resources=resources_for(config, "audit"),
+                footers=footers,
             )
         findings.extend(dataset_findings)
         if any(
@@ -357,15 +394,21 @@ def _collect_lake_findings(
             # re-confirm a layout nobody touched. They belong to the weekly
             # whole-lake sweep, which is also when a repartition would be
             # reviewed.
-            mixed = check_mixed_partition_granularity(ds, pcol, root)
+            mixed = check_mixed_partition_granularity(config, ds, pcol)
             if mixed is not None:
                 findings.append(mixed)
             # A demo or sample lake holds a handful of symbols, so near-empty
             # day partitions are by construction, not a layout problem.
-            fragmented = None if demo_lake else check_partition_fragmentation(ds, pcol, root)
+            fragmented = None if demo_lake else check_partition_fragmentation(config, ds, pcol)
             if fragmented is not None:
                 findings.append(fragmented)
 
+    if footers is not None:
+        try:
+            footers.save()
+        except OSError:
+            # Losing the ledger costs the next audit its footer reads, nothing else.
+            logger.warning("could not save the footer ledger", exc_info=True)
     findings.extend(_unregistered_curated_dirs(config))
     # Derived checks are independent of the curated cross-dataset scans. Keep
     # them visible even when a corrupt curated file forces those broader scans
@@ -852,6 +895,7 @@ def lake_health(
     from cnequity.quality.freshness import is_stale
     from cnequity.quality.gate import audit_verdict
     from cnequity.quality.historical_validity import historical_universe_validity
+    from cnequity.quality.planned_coverage import last_answered_days
     from cnequity.query.reader import list_datasets
 
     anchor = last_trading_day(config, trade_date)
@@ -878,6 +922,10 @@ def lake_health(
     with step_scope("audit dataset inventory"):
         catalog = list_datasets(config=config)
     stale: list[str] = []
+    try:
+        answered = last_answered_days(config)
+    except (OSError, ValueError):
+        answered = {}
     empty: list[str] = []
     expected_empty: list[str] = []
     for row in catalog.iter_rows(named=True):
@@ -895,7 +943,7 @@ def lake_health(
         ):
             continue
         mark = row["watermark"] or row["coverage_end"]
-        if is_stale(row["dataset"], mark, anchor, config):
+        if is_stale(row["dataset"], mark, anchor, config, answered=answered):
             stale.append(row["dataset"])
 
     historical_validity = historical_universe_validity(

@@ -1,3 +1,4 @@
+from cnequity.domain.adjustment import ExchangeAdjustment
 from cnequity.domain.pit import PitMode, PitQuality
 from cnequity.domain.universe_profiles import (
     UniverseProfile,
@@ -7,6 +8,11 @@ from cnequity.domain.universe_profiles import (
     resolve_universe_profile,
     scope_hash,
     show_universe_profile,
+)
+from cnequity.query.market import (
+    register_adjustment,
+    register_read_scope,
+    register_unpublished_rows,
 )
 from cnequity.query.profile import ProfileError, load_profile
 from cnequity.query.reader import (
@@ -26,6 +32,14 @@ from cnequity.query.state import (
     dataset_revisions,
     dataset_state,
 )
+from cnequity.query.universe import ExchangeReadScope
+from cnequity.storage.bar_preview import read_daily_bar_preview
+
+# How this market adjusts prices; the reader asks it for every adjust= load.
+register_adjustment(ExchangeAdjustment())
+register_read_scope(ExchangeReadScope())
+# Daily bars a sweep has sealed per symbol, before the market-wide publish.
+register_unpublished_rows("daily_bars", read_daily_bar_preview)
 
 __all__ = [
     "DatasetState",

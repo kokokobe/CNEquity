@@ -15,6 +15,7 @@ from cnequity.domain.symbols import (
     is_baostock_stock,
     parse_symbol,
 )
+from cnequity.query.parquet_scan import scan_dataset
 from cnequity.steps.bars import bar_scope
 from cnequity.steps.bars._base import _EXCHANGE_BULK_GAPFILL_MAX_SESSIONS, logger
 from cnequity.steps.common import (
@@ -323,6 +324,145 @@ def _gapfill_fund_keys_via_exchange_dayk(
     }
 
 
+# A THS bar for a session still being settled can stop mid-session: on
+# 2026-12-02 its year files served 144 bars at 18:00 Shanghai with a fraction of
+# the day's volume (worst close 897 bps off); the same files were final hours
+# later. Sina's after-close quotes for the session settle it.
+_THS_CLOSE_TOLERANCE = 0.001
+_THS_DEAD_STREAK = 12
+_THS_MIN_VOLUME_SHARE = 0.99
+
+
+def _confirmed_ths_rows(
+    config: Config, rows: list[dict], *, today: date | None = None
+) -> tuple[list[dict], list[tuple[str, date]]]:
+    """THS rows the session's Sina quotes agree with, and the keys set aside.
+
+    A row with a Sina quote must match its close and carry its volume. A row
+    without one is kept for a past session and set aside for today's, which
+    nothing can vouch for yet.
+    """
+    from cnequity.domain.market_time import shanghai_today
+    from cnequity.storage.source_snapshots import SnapshotStore
+
+    store = SnapshotStore(config.meta_root)
+    today = today or shanghai_today()
+    quotes: dict[date, dict[str, tuple[float, float]]] = {}
+    kept: list[dict] = []
+    dropped: list[tuple[str, date]] = []
+    for row in rows:
+        day = row["trade_date"]
+        if day not in quotes:
+            try:
+                frame = store.read_session("daily_bars", source="sina", trade_date=day)
+            except Exception:  # noqa: BLE001 — unreadable quotes are no quotes
+                frame = pl.DataFrame()
+            quotes[day] = (
+                {
+                    symbol: (float(close), float(volume or 0))
+                    for symbol, close, volume in frame.select(
+                        "symbol", "close", "volume"
+                    ).iter_rows()
+                    if close
+                }
+                if {"symbol", "close", "volume"} <= set(frame.columns)
+                else {}
+            )
+        quote = quotes[day].get(row["symbol"])
+        if quote is None:
+            ok = day < today
+        else:
+            close, volume = quote
+            ok = (
+                row.get("close") is not None
+                and abs(row["close"] / close - 1) <= _THS_CLOSE_TOLERANCE
+                and float(row.get("volume") or 0) >= _THS_MIN_VOLUME_SHARE * volume
+            )
+        if ok:
+            kept.append(row)
+        else:
+            dropped.append((row["symbol"], day))
+    return kept, sorted(dropped)
+
+
+def repair_unfinished_ths_bars(
+    config: Config,
+    start: date,
+    end: date,
+    run_id: str,
+    symbols: list[str] | None,
+) -> dict:
+    """Replace stored THS bars that the session's Sina quotes contradict.
+
+    Before the gap-fill checked them, THS bars fetched hours after the close
+    could still stop mid-session. Each one the saved Sina quotes contradict is
+    fetched from THS again and replaced only when the new bar passes the same
+    check; the rest keep their stored value and are counted.
+    """
+    from cnequity.datasets.daily_bars.ths import fetch_stock_bars
+
+    stored = scan_dataset(
+        config, "daily_bars", partition_col="trade_date", start=start, end=end, symbols=symbols
+    ).collect()
+    stored = (
+        dedupe_by_primary_key(stored, "daily_bars").filter(pl.col("source") == "ths")
+        if not stored.is_empty()
+        else stored
+    )
+    rows = stored.select("symbol", "trade_date", "close", "volume").to_dicts()
+    # Every stored session is past, so only a contradicting quote sets a row aside.
+    _, contradicted = _confirmed_ths_rows(config, rows, today=date.max)
+    by_symbol: dict[str, set[date]] = {}
+    for symbol, day in contradicted:
+        by_symbol.setdefault(symbol, set()).add(day)
+    fresh: list[dict] = []
+    failed: dict[str, str] = {}
+    for symbol, days in sorted(by_symbol.items()):
+        try:
+            fetched = fetch_stock_bars(symbol, min(days), max(days), config=config)
+        except Exception as exc:  # noqa: BLE001 — one symbol's failure keeps its stored bar
+            failed[symbol] = type(exc).__name__
+            logger.warning("THS bar repair failed for %s: %s", symbol, exc)
+            continue
+        fresh.extend(row for row in fetched if row["trade_date"] in days)
+    confirmed, still_wrong = _confirmed_ths_rows(config, fresh, today=date.max)
+    frame = pl.DataFrame(confirmed) if confirmed else pl.DataFrame()
+    written = _stage_daily_gap_batch(
+        config,
+        run_id,
+        batch_id="ths-bar-repair",
+        source="ths",
+        frame=frame,
+        symbols=sorted(by_symbol),
+        start=start,
+        end=end,
+    )
+    left = len(contradicted) - len(confirmed)
+    findings = [
+        {
+            "dataset": "daily_bars",
+            "severity": "warning" if left else "info",
+            "check": "daily_bars_ths_bar_repair",
+            "message": (
+                f"{len(contradicted)} stored THS bar(s) contradicted by Sina; replaced "
+                f"{len(confirmed)}, left {left} (still unconfirmed {len(still_wrong)}, "
+                f"failed symbols {len(failed)})"
+            ),
+            "rows_checked": len(rows),
+            "rows_contradicted": len(contradicted),
+            "rows_replaced": len(confirmed),
+            "rows_left": left,
+            "failed_symbols": sorted(failed),
+        }
+    ]
+    return {
+        "rows_read": len(fresh),
+        "rows_written": written,
+        "context_updates": {"audit_findings": findings},
+        **({"status": "warning"} if left else {}),
+    }
+
+
 def _gapfill_missing_keys_via_ths(
     config: Config,
     run_id: str,
@@ -360,16 +500,20 @@ def _gapfill_missing_keys_via_ths(
     rows: list[dict] = []
     empty: list[str] = []
     failed: dict[str, str] = {}
-    skipped: list[str] = []
-    consecutive_failures = 0
-    for symbol, required_dates in sorted(by_symbol.items()):
-        if consecutive_failures >= _THS_CONSECUTIVE_FAILURE_LIMIT:
-            # A blocked endpoint fails every symbol the same way, and each try
-            # spends a full retry round (about ten seconds). Several in a row
-            # says the endpoint is down, not that the next symbol differs; the
-            # rest stays missing for the next run instead of burning an hour.
-            skipped.append(symbol)
-            continue
+    streak = 0
+    queue = sorted(by_symbol.items())
+    for index, (symbol, required_dates) in enumerate(queue):
+        if streak >= _THS_DEAD_STREAK:
+            # THS stopped answering; the rest stay missing for the retry run
+            # instead of each waiting out its own connection failure.
+            left = [name for name, _ in queue[index:]]
+            failed.update(dict.fromkeys(left, "CircuitOpen"))
+            logger.warning(
+                "THS final fallback: stopping after %d consecutive failures; %d symbol(s) left",
+                streak,
+                len(left),
+            )
+            break
         try:
             fetched = fetch_stock_bars(
                 symbol,
@@ -379,24 +523,17 @@ def _gapfill_missing_keys_via_ths(
             )
         except Exception as exc:  # noqa: BLE001 — final fallback is isolated per symbol
             failed[symbol] = type(exc).__name__
-            consecutive_failures += 1
+            streak += 1
             logger.warning("THS final daily-bar fallback failed for %s: %s", symbol, exc)
             continue
-        consecutive_failures = 0
+        streak = 0
         selected = [row for row in fetched if (symbol, row.get("trade_date")) in missing_keys]
         if not selected:
             empty.append(symbol)
             continue
         rows.extend(selected)
 
-    if skipped:
-        logger.warning(
-            "THS final daily-bar fallback stopped after %d consecutive failure(s); "
-            "%d symbol(s) left for the next run (e.g. %s)",
-            _THS_CONSECUTIVE_FAILURE_LIMIT,
-            len(skipped),
-            skipped[:5],
-        )
+    rows, unconfirmed = _confirmed_ths_rows(config, rows)
     frame = pl.DataFrame(rows) if rows else pl.DataFrame()
     written = _stage_daily_gap_batch(
         config,
@@ -410,6 +547,21 @@ def _gapfill_missing_keys_via_ths(
     )
     status = "success" if written else ("failed" if failed else "empty")
     findings: list[dict] = []
+    if unconfirmed:
+        findings.append(
+            {
+                "dataset": "daily_bars",
+                "severity": "warning",
+                "check": "daily_bars_ths_unfinished",
+                "message": (
+                    f"THS served {len(unconfirmed)} bar(s) the session's Sina quotes do not "
+                    "confirm; left missing for a later run instead of storing a bar that "
+                    "may stop mid-session"
+                ),
+                "keys": [f"{symbol}@{day.isoformat()}" for symbol, day in unconfirmed[:20]],
+                "count": len(unconfirmed),
+            }
+        )
     if written or failed or empty:
         findings.append(
             {

@@ -60,13 +60,10 @@ def _setting(config, name):
         ),
         ("margin_trading", {"margin_trading_source": "eastmoney", "_backfill_workers": 2}),
         (
-            "futures_minute_bars",
+            "futures_bars",
             {
                 "futures_enabled": True,
-                "futures_minute_enabled": True,
-                "futures_minute_contracts": ["CU2407.SHF"],
-                "futures_minute_products": [],
-                "futures_minute_max_contracts": 150,
+                "futures_options": False,
                 "futures_exchanges": ["SHF"],
             },
         ),
@@ -111,7 +108,7 @@ def test_retry_from_fresh_config_replays_one_off_scope(tmp_path, monkeypatch, da
         return {"rows_written": 0, "already_covered": True, "coverage_complete": True}
 
     original = module.get_step
-    monkeypatch.setattr(module, "shanghai_today", lambda: DAY)
+    monkeypatch.setattr("cnequity.query.calendar.shanghai_today", lambda: DAY)
     monkeypatch.setattr(
         module,
         "get_step",

@@ -32,8 +32,8 @@ from cnequity.domain.schemas import validate_dataframe, with_provenance
 from cnequity.i18n import _
 from cnequity.orchestrator.engine import JobEngine
 from cnequity.run_scope import set_backfill
-from cnequity.storage.atomic import replace_with_retry
 from cnequity.storage.layout import init_data_layout
+from equitylake_core.files import replace_with_retry
 from equitylake_core.lock import LockIOError, LockUnavailable
 
 logger = logging.getLogger(__name__)
@@ -932,10 +932,9 @@ def run_demo(
     research_summary = None
     if research:
         _banner(f"7/{steps}", _("Research view: unadjusted vs hfq returns"))
-        from cnequity.query.parquet_scan import dataset_has_parquet
-        from cnequity.storage.read_context import read_root
+        from cnequity.query.parquet_scan import has_dataset
 
-        if dataset_has_parquet(read_root(cfg, "daily_bars")):
+        if has_dataset(cfg, "daily_bars"):
             research_summary = _run_research_demo(cfg, kept, start, end)
         else:
             click.echo(

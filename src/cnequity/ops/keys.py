@@ -17,9 +17,9 @@ from pathlib import Path
 import httpx
 
 from cnequity.config.keyed_sources import KEYED_SOURCES
-from cnequity.file_replace import replace_with_retry
 from cnequity.i18n import _
 from cnequity.storage.key_checks import configured_key, last_check, save_check
+from equitylake_core.files import replace_with_retry
 
 PAID_SOURCES = tuple(KEYED_SOURCES)
 
@@ -178,10 +178,10 @@ def _edit_config(
 
     from cnequity.config import load_config
     from cnequity.config.upgrade import _table_span, tomllib
-    from cnequity.file_lock import LockUnavailable, exclusive_lock
     from cnequity.ops.catalog import OpsError
     from cnequity.ops.scheduler import replace_config, state_dir
     from cnequity.ops.settings import _assignment, _backup, _read, _set_assignment
+    from equitylake_core.lock import LockUnavailable, exclusive_lock
 
     path = Path(config_path)
     name = f"{keyed.key}_file"

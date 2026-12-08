@@ -31,50 +31,47 @@ import sys
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2] / "src" / "cnequity"
+CORE_ROOT = PACKAGE_ROOT.parent / "equitylake_core"
 BASELINE = Path(__file__).with_name("core_boundary_baseline.txt")
 
 # Modules another market would take as they are. A package name covers every
 # module below it.
 CORE: tuple[str, ...] = (
-    # Process and file utilities.
-    "cnequity.file_lock",
-    "cnequity.file_replace",
-    "cnequity.fd_limit",
-    "cnequity.json_codec",
-    # Publication: atomic writes, generations, receipts, watermarks, raw archive.
-    "cnequity.storage.atomic",
-    "cnequity.storage.file_copy",
-    "cnequity.storage.revisions",
-    "cnequity.storage.state",
-    "cnequity.storage.raw_archive",
-    "cnequity.storage.provenance",
-    "cnequity.storage.parquet",
-    "cnequity.storage.read_context",
-    "cnequity.storage.partition_cache",
-    "cnequity.storage.snapshots",
-    "cnequity.storage.lake_write",
+    # Catalog upkeep (key checks, retention, export), until it merges into the core.
     "cnequity.storage.catalog_bridge",
-    "cnequity.storage.revision_records",
-    "cnequity.storage.resume_units",
+    "cnequity.storage.partition_cache",
     # Scheduling: the step registry, the run ledger, the job engine.
     "cnequity.orchestrator.registry",
     "cnequity.orchestrator.manifest",
     "cnequity.orchestrator.outcomes",
     "cnequity.orchestrator.run_lock",
     "cnequity.orchestrator.engine",
-    "cnequity.orchestrator.worker_pool",
-    # Reading: partition scans, the load() core, SQL views.
-    "cnequity.query.catalog_read",
-    "cnequity.query.parquet_scan",
-    "cnequity.query.reader",
-    "cnequity.query.views",
-    # Policy with no market in it: partition naming, pacing, findings, row order.
-    "cnequity.domain.partitions",
-    "cnequity.domain.rate_limit",
-    "cnequity.domain.http_policy",
-    "cnequity.domain.findings",
+    # Row order.
     "cnequity.domain.canonical",
 )
+
+# Left out of CORE on purpose: they stay in this package for good, so the rule
+# above does not bind them.
+#
+# * storage.lake_write, storage.parquet: this package's folder-style writer and
+#   its adapter onto the core's Write. They go away once the writer hands files
+#   to the core directly; they will not become core.
+# * storage.snapshots: backup and restore of this lake's meta/ and catalog; the
+#   catalog backup itself is the core's backup_sqlite.
+# * storage.resume_units, storage.provenance, storage.state: backfill resume
+#   points, run identity in publication records, and small JSON records under
+#   meta/; every caller is a step or command of this market.
+# * storage.raw_archive: overlaps equitylake_core.raw, but this lake's archive
+#   layout and its callers live here. Whether to merge is a separate
+#   comparison of the two layouts.
+# * storage.revisions, storage.revision_records, storage.read_context: the
+#   revision store's receipts and pointers, and read pinning by revision id,
+#   made from the core's records (equitylake_core.records) for this market's
+#   steps and readers.
+# * query.reader, query.parquet_scan, query.catalog_read, query.views,
+#   query.market: this market's read facade. Rows are read by
+#   equitylake_core.read.scan; what stays is choosing the revision, adjustment,
+#   universe and PIT rules, and the SQL views built on them.
 
 # Packages that exist only for this market.
 _MARKET_PACKAGES: tuple[str, ...] = (
@@ -90,13 +87,16 @@ _MARKET_DOMAIN: frozenset[str] = frozenset(
     {
         "action_evidence",
         "action_sessions",
+        "adjustment",
         "announced_halts",
         "bse_codes",
         "cash_entitlements",
         "central_banks",
         "decision_evidence",
         "derivatives",
+        "evidence_rules",
         "financial_statements",
+        "flash_news",
         "futures_products",
         "holidays_cn",
         "industry_levels",
@@ -106,6 +106,7 @@ _MARKET_DOMAIN: frozenset[str] = frozenset(
         "option_pricing",
         "security_identifiers",
         "sentiment",
+        "source_defaults",
         "symbols",
         "trading_status",
         "universe_profiles",
@@ -236,6 +237,22 @@ def test_the_baseline_only_shrinks():
     assert not gone, (
         f"these entries no longer occur; delete them from {BASELINE.name}:\n  " + "\n  ".join(gone)
     )
+
+
+def test_the_core_imports_no_market_package():
+    """EquityLake Core is the dependency, never the dependent."""
+    offenders = []
+    for path in sorted(CORE_ROOT.rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and not node.level:
+                names = [node.module or ""]
+            offenders += [
+                f"{path.name}: {name}" for name in names if name.split(".")[0] == "cnequity"
+            ]
+    assert not offenders, offenders
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ from cnequity.orchestrator.backfill_scope import capture_backfill_scope, restore
 from cnequity.run_scope import RunFlags, run_flags_of, set_run_flags
 
 PACKAGE_ROOT = Path(cnequity.__file__).resolve().parent
+# The core is handed a config too (the request pacer asks it for slots).
+SCANNED = (PACKAGE_ROOT, PACKAGE_ROOT.parent / "equitylake_core")
 
 
 def _config(tmp_path) -> Config:
@@ -107,15 +109,14 @@ def test_a_legacy_scope_keeps_unrecorded_flags_as_they_are(tmp_path):
 
 #: What may still be read or written as a private attribute of a config.
 #: The run caches are shared on purpose and initialised atomically through
-#: ``run_scope.ensure_run_scoped``; ``_rate_limiters`` is a declared runtime
-#: field; ``_validate_source_limits`` is a Config method. Adding to this set
+#: ``run_scope.ensure_run_scoped``; ``_validate_source_limits`` is a Config
+#: method. Adding to this set
 #: means adding loose state to Config — put it in a frozen value instead.
 _ALLOWED_PRIVATE = {
     "_derivative_blocked_hosts",
     "_derivative_refreshed_requests",
     "_learned_suspensions",
     "_sina_bar_circuit",
-    "_rate_limiters",
     "_validate_source_limits",
 }
 _CONFIG_NAMES = {"config", "cfg", "step_config", "pipeline_config", "self.config"}
@@ -133,8 +134,8 @@ def _dotted(node: ast.AST) -> str | None:
 
 def _private_config_attributes() -> dict[str, set[str]]:
     found: dict[str, set[str]] = {}
-    for path in sorted(PACKAGE_ROOT.rglob("*.py")):
-        rel = path.relative_to(PACKAGE_ROOT).as_posix()
+    for base, path in sorted((pkg, p) for pkg in SCANNED for p in pkg.rglob("*.py")):
+        rel = path.relative_to(base).as_posix()
         if rel in _SKIP:
             continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -184,7 +185,7 @@ def test_the_config_fingerprint_does_not_depend_on_hash_order(tmp_path):
     script = (
         "from pathlib import Path\n"
         "from cnequity.config import Config\n"
-        "from cnequity.storage.provenance import config_fingerprint\n"
+        "from cnequity.config.provenance import config_fingerprint\n"
         "cfg = Config(data_root=Path('/tmp/x'))\n"
         "cfg.best_effort_enabled = frozenset({'fund_flow', 'hot_rank', 'news_headlines',"
         " 'broker_forecasts', 'chip_distribution', 'share_repurchases'})\n"

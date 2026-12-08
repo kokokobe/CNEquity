@@ -9,12 +9,12 @@ import polars as pl
 
 from cnequity.config import Config
 from cnequity.domain.frames import with_columns_unless_blank
-from cnequity.domain.rate_limit import (
-    source_request,
-)
 from cnequity.domain.schemas import MOCK_SOURCE
 from cnequity.sources.tdx_protocol.session import TDX_DISCOVERY_LOCK, close_quotes_client
 from equitylake_core.lock import LockIOError, LockUnavailable
+from equitylake_core.rate_limit import (
+    source_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,14 +41,18 @@ class TdxSourceError(RuntimeError):
 # candidate by actually fetching a known bar before trusting it.
 _TDX_SERVER_CACHE: dict[tuple[int, ...], tuple[str, int]] = {}
 _TDX_TCP_TIMEOUT = 1.5
-_TDX_PROBE_SYMBOL = "000001"  # SSE composite on market 1; 平安银行 on market 0
-# One listed code per board. A probe that only asked market 1 (the 2026-10-31
-# lesson) let a partial mirror pass discovery and then return nothing for the
-# market it does not serve. BJ (market 2) is probed only when a batch actually
-# needs it — the current host pool serves none of it, and the wire contract
-# is 沪深 ("市场代码错误, 目前只支持沪深市场").
+# One listed code per board. Probing only market 1 (the 2026-10-31 lesson) let a
+# partial mirror pass discovery and then return nothing for the market it does
+# not serve. BJ (market 2) is probed only when a batch actually needs it — the
+# current host pool serves none of it, and the wire contract is 沪深
+# ("市场代码错误, 目前只支持沪深市场").
 _TDX_PROBE_SYMBOLS: dict[int, str] = {1: "000001", 0: "000001", 2: "833533"}
 _TDX_DEFAULT_MARKETS = (1, 0)
+# One daily_bars page (``datasets.daily_bars.tdx.PAGE_SIZE``); the composite
+# has decades of history, so a healthy server always fills it. A server seen
+# answering one bar while every 800-bar page came back as a count with no
+# bars passed the old probe and then failed every daily_bars symbol.
+_TDX_PROBE_BARS = 800
 _TDX_MAX_CANDIDATES = 16
 _TDX_PROBE_CONCURRENCY = 8  # parallel probes; first live responder wins
 _TDX_FETCH_ATTEMPTS = 3  # server rotations before a bar fetch fails loud
@@ -119,8 +123,13 @@ def _serves_data(
     try:
         client = Quotes.factory(server=(host, int(port)), timeout=timeout, heartbeat=False)
         for market in markets:
-            rows = client.bars(_TDX_PROBE_SYMBOLS[market], market=market, start=0, offset=1)
-            if not rows:
+            # 沪深 probe a full page; BJ only needs a real row (the host pool
+            # serves none of it, and a short BJ history never fills 800).
+            want = _TDX_PROBE_BARS if market in (1, 0) else 1
+            rows = client.bars(
+                _TDX_PROBE_SYMBOLS[market], market=market, start=0, offset=want
+            )
+            if not rows or (want > 1 and len(rows) != want):
                 return False
         return True
     except Exception:
@@ -199,7 +208,7 @@ def _pick_reachable_server(
         # Discovery is a real TDX wire request too.  Bound it with the same
         # source lease as ordinary pages so a concurrent DAG wave cannot probe
         # an unbounded number of hosts while workers are already in flight.
-        from cnequity.domain.rate_limit import source_request
+        from equitylake_core.rate_limit import source_request
 
         with source_request(config, "tdx_protocol"):
             return _probe(host, port, timeout, markets)

@@ -9,6 +9,7 @@ from tests.catalog_seed import commit_tree, publish_rows
 from cnequity.config import Config
 from cnequity.derive.stock_factors import _reform_share_counts, stock_event_series
 from cnequity.quality.factor_policy import advisory_factor_findings
+from cnequity.query.parquet_scan import scan_dataset
 from cnequity.storage.repairs.adj_factors import repair_adj_factors
 from cnequity.storage.revisions import RevisionStore
 
@@ -253,7 +254,7 @@ def test_stale_plan_cannot_change_the_lake(tmp_path):
 def test_publish_failure_preserves_source_and_generation(tmp_path, monkeypatch):
     cfg = _lake(tmp_path)
     store = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root)
-    old = store.current_root("adj_factors")
+    old = store.revision_id("adj_factors")
 
     def fail(*args, **kwargs):
         raise RuntimeError("publication failed")
@@ -261,7 +262,7 @@ def test_publish_failure_preserves_source_and_generation(tmp_path, monkeypatch):
     monkeypatch.setattr("cnequity.quality.publication.check_repair_publication", fail)
     with pytest.raises(RuntimeError, match="publication failed"):
         repair_adj_factors(cfg, symbols=["600001.SH"], apply=True)
-    assert store.current_root("adj_factors") == old
+    assert store.revision_id("adj_factors") == old
     assert (
         pl.scan_parquet(str(cfg.derived_root / "adj_factors" / "**/*.parquet"))
         .collect()["factor"]
@@ -385,7 +386,7 @@ def test_refresh_failure_keeps_cached_and_other_supported_repairs_available(tmp_
 def test_explicit_scope_does_not_replace_historical_cursor(tmp_path, monkeypatch):
     import json
 
-    from cnequity.storage.atomic import write_json_atomic
+    from equitylake_core.files import write_json_atomic
 
     cfg = _lake(tmp_path)
     path = cfg.meta_root / "quality" / "factor_repairs" / "cursor.json"
@@ -548,11 +549,40 @@ def test_daily_slice_does_not_step_on_a_correction_older_than_stored_history(tmp
         (cfg.derived_root / "adj_factors" / f"trade_date={day}" / "part.parquet").unlink()
     out, findings = _daily_slice(cfg, DAYS[8:])
     # Stored DAYS[3..7] still carry the uncorrected 2.0, so the new sessions
-    # must continue that level rather than jump by the 10/9 correction.
+    # must continue that level rather than jump by the 10/9 correction. The
+    # slice holds no event and shares its week with the stored tip, so it is
+    # continued without a rebuild and says nothing new.
     assert out["factor"].to_list() == [2.0, 2.0]
     assert out["source"].to_list() == ["sina", "sina"]
+    assert findings == []
+
+
+def test_the_first_slice_of_a_week_rebuilds_and_reports_a_pending_correction(tmp_path):
+    cfg = _lake(tmp_path)
+    # Stored through Thursday 2024-01-11; the next Monday starts a new week.
+    out, findings = _daily_slice(cfg, [date(2024, 1, 15)])
+    assert out["factor"].to_list() == [2.0]
     pending = [f for f in findings if "pending_scale" in f]
     assert pending and pending[0]["pending_scale"] == pytest.approx(10 / 9)
+
+
+def test_a_continued_slice_carries_a_stored_correction_forward_exactly(tmp_path):
+    cfg = _lake(tmp_path)
+    corrected = 2.0 * 10 / 9
+    stored = scan_dataset(cfg, "adj_factors", partition_col="trade_date").collect()
+    last = pl.col("trade_date") == DAYS[-1]
+    publish_rows(
+        cfg,
+        "adj_factors",
+        stored.with_columns(
+            pl.when(last).then(corrected).otherwise(pl.col("factor")).alias("factor"),
+            pl.when(last).then(pl.lit("derived_stock_actions")).otherwise("source").alias("source"),
+        ),
+    )
+    out, _ = _daily_slice(cfg, [date(2024, 1, 12)])
+    # The vendor did not step since the tip, so the stored level is kept bit for bit.
+    assert out["factor"].to_list() == [corrected]
+    assert out["_vendor"].to_list() == ["derived_stock_actions"]
 
 
 def test_daily_slice_keeps_a_correction_dated_inside_it(tmp_path):

@@ -33,11 +33,10 @@ from cnequity.domain.datasets import (
 from cnequity.domain.market_time import SHANGHAI_TZ
 from cnequity.domain.symbols import filter_ingest_universe, is_subscription_placeholder
 from cnequity.domain.trading_status import independent_suspension_keys
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.meta_layout import LAKE_DIR
+from cnequity.meta_layout import LAKE_DIR, lake_dir
 from cnequity.query.calendar import list_trading_dates
 from cnequity.sqlite_readonly import connect_readonly
-from cnequity.storage.catalog_bridge import lake_root, revision_snapshots
+from cnequity.storage.catalog_bridge import lake_root
 from cnequity.storage.fund_no_print import approved_no_print_keys, quiet_fund_keys
 from cnequity.storage.instrument_catalog import (
     listed_fund_symbols,
@@ -46,9 +45,12 @@ from cnequity.storage.instrument_catalog import (
 )
 from equitylake_core import coverage as cov
 from equitylake_core.catalog import ALIAS, CATALOG_FILE, Catalog, quote_literal
+from equitylake_core.catalog_cache import per_snapshot, reading
 from equitylake_core.coverage import Coverage
+from equitylake_core.lock import lake_mutation_lock
 from equitylake_core.market import Calendar, Universe
 from equitylake_core.plan import Declared, Scope, plan_all
+from equitylake_core.records import revision_snapshots
 
 _EMPTY_LAKE: Path | None = None
 _EMPTY_LAKE_PARENT: Path | None = None
@@ -83,7 +85,7 @@ def ledger(config) -> Iterator[Catalog]:
             _EMPTY_LAKE_PARENT = parent
             _EMPTY_LAKE = made
         root = _EMPTY_LAKE
-    with Catalog(root, read_only=True) as catalog:
+    with reading(root) as catalog:
         yield catalog
 
 
@@ -145,6 +147,11 @@ class LakeCalendar(Calendar):
             self._span = (low, high)
         first, after = bisect_left(self._days, start), bisect_right(self._days, end)
         return self._days[first:after]
+
+    def today(self) -> date:
+        from cnequity.domain.market_time import shanghai_today
+
+        return shanghai_today()
 
 
 class BarUniverse(Universe):
@@ -524,14 +531,44 @@ def last_answered(config, dataset: str) -> date | None:
     Only cells kept per day (not per entity) count: a day a fetch walked and
     the sweeps it ran (``:recheck:``), and refreshes of a whole dataset.
     """
-    with ledger(config) as catalog:
-        rows = cov.attempted(catalog, dataset)
-    days = rows.filter(
-        (pl.col("entity") == "")
-        & pl.col("outcome").is_in(["empty", "complete"])
-        & pl.col("period").str.contains(r"^\d{4}-\d{2}-\d{2}$")
-    )["period"]
-    return None if days.is_empty() else date.fromisoformat(days.max())
+    return last_answered_days(config).get(dataset)
+
+
+def last_answered_days(config) -> dict[str, date]:
+    """:func:`last_answered` for every dataset the ledger holds, from one read.
+
+    Reading the attempts costs the same for one dataset as for all of them, so
+    the answer is kept until the next commit: a pass judging every dataset
+    reads them once.
+    """
+    root = lake_root(config)
+    if not (root / CATALOG_FILE).exists():
+        return {}
+    return dict(per_snapshot(root, "last_answered_days", _last_answered_days))
+
+
+def _last_answered_days(catalog: Catalog) -> dict[str, date]:
+    if not catalog.has_table(cov.ATTEMPTS):
+        return {}
+    rows = catalog.records(cov.ATTEMPTS, "*, snapshot_id")
+    if rows.is_empty():
+        return {}
+    # As ``cov.attempted``: a cell's answer is its latest attempt's, and a row
+    # written before attempts carried an outcome said "empty".
+    outcome = pl.col("outcome").fill_null("empty") if "outcome" in rows.columns else pl.lit("empty")
+    answered = (
+        rows.filter(
+            (pl.col("entity") == "") & pl.col("period").str.contains(r"^\d{4}-\d{2}-\d{2}$")
+        )
+        .with_columns(outcome=outcome)
+        .sort(["asked_at", "snapshot_id"], nulls_last=True, maintain_order=True)
+        .group_by("dataset", "period", maintain_order=True)
+        .agg(pl.col("outcome").last())
+        .filter(pl.col("outcome").is_in(["empty", "complete"]))
+        .group_by("dataset")
+        .agg(pl.col("period").max())
+    )
+    return {dataset: date.fromisoformat(day) for dataset, day in answered.iter_rows()}
 
 
 def unanswered_keys(config, dataset: str, start: date | None, end: date) -> pl.DataFrame:
@@ -681,7 +718,7 @@ def record_run_answers(config, run_id: str, findings: Iterable[dict]) -> int:
     has_refreshes = bool(refreshes(config.manifest_path, run_id=run_id))
     if not has_answers and not has_refreshes:
         return 0
-    with lake_mutation_lock(config.meta_root, blocking=True):
+    with lake_mutation_lock(lake_dir(config.meta_root), blocking=True):
         with Catalog(lake_root(config), create=True) as catalog:
             write = Write(catalog)
             count = attach_answers(write, run_id, findings) if has_answers else 0
@@ -699,7 +736,10 @@ def record_answers(config, run_id: str, findings: Iterable[dict]) -> int:
     findings = list(findings)
     if not any(item.get("check") in {ANSWER_CHECK, RECHECK_CHECK} for item in findings):
         return 0
-    with lake_mutation_lock(config.meta_root), Catalog(lake_root(config), create=True) as catalog:
+    with (
+        lake_mutation_lock(lake_dir(config.meta_root)),
+        Catalog(lake_root(config), create=True) as catalog,
+    ):
         write = Write(catalog)
         count = attach_answers(write, run_id, findings)
         if count:
@@ -729,7 +769,7 @@ def record_cell_answers(
     ]
     if not rows:
         return 0
-    with lake_mutation_lock(config.meta_root, blocking=True):
+    with lake_mutation_lock(lake_dir(config.meta_root), blocking=True):
         with Catalog(lake_root(config), create=True) as catalog:
             cov.record(catalog, pl.DataFrame(rows), message=f"{run}:answers")
     return len(rows)
@@ -758,6 +798,6 @@ def record_seeds(config, found: Iterable[Seed], *, run: str = "seed:meta-state")
     ]
     if not rows:
         return None
-    with lake_mutation_lock(config.meta_root, blocking=True):
+    with lake_mutation_lock(lake_dir(config.meta_root), blocking=True):
         with Catalog(lake_root(config), create=True) as catalog:
             return cov.record(catalog, pl.DataFrame(rows), message=run)

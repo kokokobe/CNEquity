@@ -11,8 +11,8 @@ import polars as pl
 from cnequity.config import Config, FailoverDatasetSpec
 from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.schemas import PRIMARY_KEYS
-from cnequity.storage.atomic import write_json_atomic
 from cnequity.storage.source_snapshots import SnapshotStore
+from equitylake_core.files import write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -194,28 +194,26 @@ def diff_dataset(
     sample_limit: int = 500,
     candidate_root: Path | None = None,
 ) -> list[dict]:
-    curated_root = config.curated_root / spec.name
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+    from cnequity.query.parquet_scan import (
+        folder_has_parquet,
+        has_dataset,
+        scan_dataset,
+        scan_folder,
+    )
 
-    read_root = Path(candidate_root) if candidate_root is not None else curated_root
-    committed = candidate_root is None
-    curated_has_data = dataset_has_parquet(
-        read_root,
-        dataset=spec.name,
-        meta_root=config.meta_root,
-        committed=committed,
+    curated_has_data = (
+        has_dataset(config, spec.name)
+        if candidate_root is None
+        else folder_has_parquet(Path(candidate_root))
     )
 
     date_col = _date_column(spec.name)
     if curated_has_data:
-        lf = scan_parquet_root(
-            read_root,
-            partition_col=date_col,
-            start=trade_date,
-            end=trade_date,
-            dataset=spec.name,
-            meta_root=config.meta_root,
-            committed=committed,
+        window = {"partition_col": date_col, "start": trade_date, "end": trade_date}
+        lf = (
+            scan_dataset(config, spec.name, **window)
+            if candidate_root is None
+            else scan_folder(Path(candidate_root), **window)
         )
         if "source" in lf.collect_schema().names():
             lf = lf.filter(pl.col("source") == spec.primary)
@@ -223,7 +221,19 @@ def diff_dataset(
     else:
         primary = pl.DataFrame()
 
-    backup = SnapshotStore(config.meta_root).read_latest(spec.name, source=spec.backup)
+    store = SnapshotStore(config.meta_root)
+    # The session's every run: a full capture is often followed by a small
+    # repair run, and the newest run alone held 1 to 500 of a session's ~7,660
+    # quotes (2026-11-25..12-03), leaving 0 to 21 keys to compare. With no
+    # snapshot for the session, the newest run still tells "never captured"
+    # from "not captured for this date".
+    backup = (
+        pl.DataFrame()
+        if trade_date is None
+        else store.read_session(spec.name, source=spec.backup, trade_date=trade_date)
+    )
+    if backup.is_empty():
+        backup = store.read_latest(spec.name, source=spec.backup)
     if backup.is_empty():
         if not curated_has_data:
             return [

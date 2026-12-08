@@ -20,6 +20,7 @@ from cnequity.progress import sweep_progress
 from cnequity.steps.compact_hooks import hooks_for
 from cnequity.storage import StagingWriter, compact_dataset
 from cnequity.storage.instruments import compact_instruments
+from cnequity.storage.staged_rows import staged_rows_for
 
 logger = logging.getLogger(__name__)
 
@@ -276,8 +277,8 @@ def _record_resume_units(
     """Record complete resume units when compact had no changed files to publish."""
     if not datasets:
         return []
-    from cnequity.domain.findings import finding
     from cnequity.storage import resume_units
+    from equitylake_core.findings import finding
 
     try:
         resume_units.record(config, run_id, findings, datasets)
@@ -301,8 +302,8 @@ def _record_answers(config: Config, run_id: str, answers: list[dict]) -> list[di
     they asked about and how it was answered. Refreshes of datasets refreshed
     as a whole come from the run records and are recorded beside them.
     """
-    from cnequity.domain.findings import finding
     from cnequity.quality.planned_coverage import record_run_answers
+    from equitylake_core.findings import finding
 
     try:
         record_run_answers(config, run_id, answers)
@@ -375,7 +376,6 @@ def _compact_datasets(
         gap_summary,
     )
     from cnequity.storage.provenance import runtime_lineage
-    from cnequity.storage.revisions import RevisionStore
 
     manifest = Manifest(config.manifest_path)
     writer = StagingWriter(config.staging_root)
@@ -389,7 +389,6 @@ def _compact_datasets(
     pending: list[tuple] = []
     skipped: list[dict] = []
     audit_findings: list[dict] = []
-    revisions = RevisionStore(config.meta_root, config.curated_root)
     lineage = runtime_lineage(config)
 
     # Compacting a full init's staging is a read-merge-write over every
@@ -447,15 +446,11 @@ def _compact_datasets(
         change_log: list[dict] = []
         # The partitions this run changes, checked out of the catalog: the
         # merge reads and writes them in place, and only they publish.
-        from cnequity.storage.read_context import read_root
-
         checkout = lake_write.checkout_staged(ds, selected_files)
-        committed_root = read_root(config, ds)
         merge_base, out_root, candidate_root = checkout.root, checkout.layer_root, checkout.root
         if ds == "instruments":
             rows, inst_findings = compact_instruments(
-                config.staging_root,
-                config.curated_root,
+                config,
                 run_id,
                 trade_date,
                 changed_files=changed_files,
@@ -470,14 +465,14 @@ def _compact_datasets(
             if inst_findings:
                 audit_findings.extend(inst_findings)
             if changed_files:
-                from cnequity.query.parquet_scan import collect_parquet_root
+                from cnequity.query.parquet_scan import collect_folder, scan_dataset
                 from cnequity.storage.changes import summarize_changes
 
                 try:
-                    previous = collect_parquet_root(committed_root, hive=False, committed=False)
+                    previous = scan_dataset(config, ds, hive=False).collect()
                 except FileNotFoundError:
                     previous = pl.DataFrame()
-                current = collect_parquet_root(candidate_root, hive=False, committed=False)
+                current = collect_folder(candidate_root, hive=False)
                 change_log.append({"partition": None, **summarize_changes(previous, current, ds)})
         else:
             hooks = hooks_for(ds)
@@ -486,8 +481,6 @@ def _compact_datasets(
                     config,
                     run_id,
                     lambda name: publication_files(manifest, run_id, name, config.staging_root),
-                    revisions,
-                    committed_root,
                     selected_files,
                 )
                 audit_findings.extend(checked.findings)
@@ -507,6 +500,7 @@ def _compact_datasets(
                 change_log=change_log,
                 staging_files=selected_files,
                 out_root=out_root,
+                staged_rows=staged_rows_for(ds),
             )
             if rows:
                 compacted.add(ds)

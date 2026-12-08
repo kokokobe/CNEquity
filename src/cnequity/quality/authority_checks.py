@@ -38,10 +38,12 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
 from cnequity.domain.trading_status import STATUS_DELISTED, normalize_legacy
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-from cnequity.storage.atomic import write_json_atomic
+from cnequity.query.parquet_scan import (
+    has_dataset,
+    scan_dataset,
+)
+from equitylake_core.files import write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -72,13 +74,16 @@ class AuthorityCheckOutcome:
 
 
 def _curated_value(config: Config, indicator_id: str, obs_date: date) -> float | None:
-    root = config.curated_root / "macro_indicators"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "macro_indicators"):
         return None
     out = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(root, partition_col="obs_date", start=obs_date, end=obs_date),
+        scan_dataset(
+            config,
             "macro_indicators",
+            partition_col="obs_date",
+            start=obs_date,
+            end=obs_date,
+            canonical="macro_indicators",
         )
         .filter(pl.col("indicator_id") == indicator_id)
         .select("value")
@@ -140,18 +145,16 @@ def macro_pmi_vs_nbs(config: Config, trade_date: date) -> list[dict]:
 
 def _curated_status(config: Config, trade_date: date) -> tuple[set[str], set[str]] | None:
     """``(every symbol covered that day, the ST-labeled subset)``."""
-    root = config.curated_root / "trading_status"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "trading_status"):
         return None
     out = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                root,
-                partition_col="trade_date",
-                start=trade_date,
-                end=trade_date,
-            ),
+        scan_dataset(
+            config,
             "trading_status",
+            partition_col="trade_date",
+            start=trade_date,
+            end=trade_date,
+            canonical="trading_status",
         )
         .filter(pl.col("trade_date") == pl.lit(trade_date))
         .collect()
@@ -174,6 +177,47 @@ def _curated_status(config: Config, trade_date: date) -> tuple[set[str], set[str
     return covered, labeled
 
 
+def _session_board_st(config: Config, trade_date: date) -> dict[str, bool] | None:
+    """Each SH/SZ stock's ST designation from the boards the daily run already read.
+
+    The ``trading_status`` step saves what the exchange boards said this
+    session (``snapshot_trading_status_exchange``), ST read from each
+    简称 by the same ``is_st_name`` the listing comparison uses. Reading
+    that saves the audit two downloads (about 7 s), and the download had
+    been failing for SZSE. Measured 2026-12-03: the same 78 ST names as the
+    SSE listing over the 2,320 symbols both carry.
+
+    ``None`` when no snapshot holds the session's equity rows for both
+    exchanges; the caller then asks the exchanges itself.
+    """
+    from cnequity.domain.symbols import is_etf_symbol, parse_symbol
+    from cnequity.storage.source_snapshots import SnapshotStore
+
+    try:
+        rows = SnapshotStore(config.meta_root).read_session(
+            "trading_status", source="exchange", trade_date=trade_date
+        )
+    except (OSError, pl.exceptions.PolarsError, ValueError) as exc:
+        logger.debug("exchange board snapshot unreadable: %s", exc)
+        return None
+    if rows.is_empty() or not {"symbol", "trade_date", "risk_warning"} <= set(rows.columns):
+        return None
+    designated: dict[str, bool] = {}
+    exchanges: set[str] = set()
+    session = rows.filter(pl.col("trade_date").cast(pl.Date) == pl.lit(trade_date))
+    for symbol, flag in session.select("symbol", "risk_warning").iter_rows():
+        try:
+            info = parse_symbol(symbol)
+        except ValueError:
+            continue
+        # The listings compared against otherwise carry stocks only.
+        if info.exchange not in ("SH", "SZ") or is_etf_symbol(info.code, info.exchange):
+            continue
+        designated[symbol] = bool(flag)
+        exchanges.add(info.exchange)
+    return designated if exchanges == {"SH", "SZ"} else None
+
+
 def _st_labels_vs_exchange_outcome(config: Config, trade_date: date) -> AuthorityCheckOutcome:
     """Curated ST labels against the 简称 the exchanges publish.
 
@@ -190,29 +234,31 @@ def _st_labels_vs_exchange_outcome(config: Config, trade_date: date) -> Authorit
         return AuthorityCheckOutcome("skipped_no_curated", [])
     covered, labeled = status
 
-    from cnequity.datasets.trading_status.exchange_names import (
-        fetch_exchange_names_with_status,
-        is_st_name,
-    )
+    designated = _session_board_st(config, trade_date)
+    if designated is None:
+        from cnequity.datasets.trading_status.exchange_names import (
+            fetch_exchange_names_with_status,
+            is_st_name,
+        )
 
-    exchange_result = fetch_exchange_names_with_status(config=config)
-    if exchange_result.failures:
-        # A comparison over one exchange cannot establish that the other
-        # exchange agrees. Persist the status, but do not turn a publisher
-        # outage into a data disagreement finding.
-        if not exchange_result.names:
-            return AuthorityCheckOutcome("unavailable", [])
-        return AuthorityCheckOutcome("skipped_partial", [])
-    names = exchange_result.names
-    if not names:
+        exchange_result = fetch_exchange_names_with_status(config=config)
+        if exchange_result.failures:
+            # A comparison over one exchange cannot establish that the other
+            # exchange agrees. Persist the status, but do not turn a publisher
+            # outage into a data disagreement finding.
+            if not exchange_result.names:
+                return AuthorityCheckOutcome("unavailable", [])
+            return AuthorityCheckOutcome("skipped_partial", [])
+        designated = {sym: is_st_name(name) for sym, name in exchange_result.names.items()}
+    if not designated:
         return AuthorityCheckOutcome("unavailable", [])
 
     # Both directions are judged only on symbols both sides carry. Restricting
     # one side is not enough: SSE designates two names as ST that no quote feed
     # still lists, which would otherwise register as a permanent shortfall and
     # burn most of the tolerance before any real disagreement appeared.
-    shared = set(names) & covered
-    by_exchange = {sym for sym in shared if is_st_name(names[sym])}
+    shared = set(designated) & covered
+    by_exchange = {sym for sym in shared if designated[sym]}
     labeled_shared = labeled & shared
 
     missing = sorted(by_exchange - labeled_shared)
@@ -229,7 +275,7 @@ def _st_labels_vs_exchange_outcome(config: Config, trade_date: date) -> Authorit
                 "severity": "error",
                 "check": "st_labels_vs_exchange",
                 "message": (
-                    f"ST labels disagree with the exchange listings on {trade_date.isoformat()}: "
+                    f"ST labels disagree with the exchange on {trade_date.isoformat()}: "
                     f"{len(missing)} designated ST by the exchange but not labeled, "
                     f"{len(extra)} labeled but not designated"
                 ),
@@ -250,18 +296,16 @@ def st_labels_vs_exchange(config: Config, trade_date: date) -> list[dict]:
 
 def _curated_daily_bars(config: Config, trade_date: date) -> pl.DataFrame:
     """Curated bars for one session, one row per symbol."""
-    root = config.curated_root / "daily_bars"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "daily_bars"):
         return pl.DataFrame()
     out = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                root,
-                partition_col="trade_date",
-                start=trade_date,
-                end=trade_date,
-            ),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            start=trade_date,
+            end=trade_date,
+            canonical="daily_bars",
         )
         .filter(pl.col("trade_date") == pl.lit(trade_date))
         .select("symbol", "trade_date", *_BAR_PRICE_FIELDS, *_BAR_TURNOVER_FIELDS)

@@ -7,6 +7,7 @@ from datetime import date
 import polars as pl
 
 from cnequity.config import Config
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.steps.bars import bar_scope
 from cnequity.steps.common import (
     list_trading_dates,
@@ -59,6 +60,31 @@ def _staged_daily_bar_partial_symbols(
         symbol
         for symbol, _day in _staged_daily_bar_missing_keys(config, run_id, symbols, start, end)
     }
+
+
+def _published_daily_bar_keys(
+    config: Config, symbols: list[str], start: date, end: date
+) -> set[tuple[str, date]]:
+    """Keys the lake already holds: a re-fetch that omits one opens no hole.
+
+    TDX's range answer leaves out the sessions a thin fund did not trade,
+    while the tip answer for that day is a flat zero-volume bar. The Monday
+    deep sweep then read every published no-trade day as an interior gap and
+    left failed retry batches that no source could fill (2026-11-23: 237
+    keys; 2026-11-30: 159, all published).
+    """
+
+    if not symbols or not has_dataset(config, "daily_bars"):
+        return set()
+    try:
+        frame = scan_dataset(
+            config, "daily_bars", partition_col="trade_date", start=start, end=end, symbols=symbols
+        ).collect()
+    except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError):
+        return set()
+    if frame.is_empty():
+        return set()
+    return set(frame.select("symbol", "trade_date").iter_rows())
 
 
 def _staged_daily_bar_missing_keys(
@@ -117,6 +143,7 @@ def _staged_daily_bar_missing_keys(
         if isinstance(learned, dict) and learned.get("run_id") == run_id and learned.get("keys")
         else set()
     )
+    published = _published_daily_bar_keys(config, sorted(observed_symbols), start, end)
     observed = staged.group_by("symbol").agg(pl.col("trade_date").unique().alias("dates"))
     for row in observed.iter_rows(named=True):
         span = metadata.get(row["symbol"], (None, None, None))
@@ -130,6 +157,7 @@ def _staged_daily_bar_missing_keys(
             if (row["symbol"], day) not in suspended
             and (row["symbol"], day) not in learned_suspensions
             and (row["symbol"], day) not in no_print
+            and (row["symbol"], day) not in published
         )
     # A symbol with no rows at all is handled by the explicit no-data/unknown
     # classifier.  This helper is specifically the interior partial-evidence

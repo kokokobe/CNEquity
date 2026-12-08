@@ -8,6 +8,7 @@ from datetime import date
 import polars as pl
 import pytest
 from click.testing import CliRunner
+from tests.catalog_seed import revision_rows
 
 from cnequity.cli.backfill_cmds import _backfill_chunked, _backfill_once, _run_delisted_profile
 from cnequity.cli.main import cli
@@ -18,7 +19,6 @@ from cnequity.orchestrator.engine import JobEngine
 from cnequity.orchestrator.outcomes import SourceUnavailableError
 from cnequity.orchestrator.registry import StepEntry
 from cnequity.quality.planned_coverage import partial_days, settled_days
-from cnequity.query.parquet_scan import root_parquet_files
 from cnequity.run_scope import backfill_of, set_backfill
 from cnequity.steps.common import walk_day_backfill
 from cnequity.storage.parquet import StagingWriter
@@ -70,8 +70,7 @@ def test_date_walk_publishes_before_an_outage_and_clears_the_gap_after_repair(
     assert result["fallback"][0]["retry_command"]
     # The failed day was not answered: the planner still owes it.
     assert settled_days(cfg, "market_breadth", start, end) == {start}
-    root = RevisionStore(cfg.meta_root, cfg.curated_root).current_root("market_breadth")
-    assert pl.read_parquet(root_parquet_files(root)).get_column("trade_date").to_list() == [start]
+    assert revision_rows(cfg, "market_breadth").get_column("trade_date").to_list() == [start]
 
     recovering = True
     again = _backfill_once(cfg, "market_breadth")
@@ -79,8 +78,7 @@ def test_date_walk_publishes_before_an_outage_and_clears_the_gap_after_repair(
     assert again["execution_status"] == "completed"
     assert again["status"] == "success"
     assert settled_days(cfg, "market_breadth", start, end) == {start, end}
-    root = RevisionStore(cfg.meta_root, cfg.curated_root).current_root("market_breadth")
-    assert set(pl.read_parquet(root_parquet_files(root))["trade_date"]) == {start, end}
+    assert set(revision_rows(cfg, "market_breadth")["trade_date"]) == {start, end}
 
 
 def test_empty_source_backfill_cli_finishes_with_truthful_fallback(tmp_path, monkeypatch):
@@ -156,8 +154,7 @@ def test_valid_days_publish_when_remaining_days_are_unavailable(tmp_path, monkey
     assert result["status"] == "degraded"
     assert result["rows_written"] == 1
     assert result["publication_status"] == "partial"
-    root = RevisionStore(cfg.meta_root, cfg.curated_root).current_root("market_breadth")
-    assert pl.read_parquet(root_parquet_files(root)).height == 1
+    assert revision_rows(cfg, "market_breadth").height == 1
     # Only the published day is settled; the unavailable ones stay owed.
     assert settled_days(cfg, "market_breadth", date(2024, 6, 24), DAY) == {date(2024, 6, 24)}
 
@@ -347,8 +344,7 @@ def test_partial_index_bars_publish_without_advancing_complete_coverage(tmp_path
     result = _backfill_once(cfg, "index_bars")
     assert result["status"] == "degraded"
     assert result["publication_status"] == "partial"
-    store = RevisionStore(cfg.meta_root, cfg.curated_root)
-    assert pl.read_parquet(root_parquet_files(store.current_root("index_bars"))).height == 1
+    assert revision_rows(cfg, "index_bars").height == 1
     assert result["results"][0]["missing_keys"] == len(INDEX_SCOPE_SYMBOLS) - 1
     # The session some index is missing from is answered in part: it stays owed.
     assert partial_days(cfg, "index_bars") == {DAY}
@@ -418,7 +414,7 @@ def test_partial_init_recovery_cannot_hide_a_daily_bar_failure(tmp_path, monkeyp
     engine = JobEngine(cfg)
     run_id = engine.manifest.start_run("init", {})
 
-    def recovery(parent_run, day, context):
+    def recovery(engine, parent_run, day, context):
         context["init_delisted_recovery"] = {"coverage_status": "partial"}
 
     _entries(
@@ -427,10 +423,10 @@ def test_partial_init_recovery_cannot_hide_a_daily_bar_failure(tmp_path, monkeyp
             "daily_bars": StepEntry(
                 fn=lambda *a: {"status": "failed", "reason_code": "invariant_violation"},
                 group="core",
+                init_prelude=recovery,
             )
         },
     )
-    monkeypatch.setattr(engine, "_recover_init_delisted_bars", recovery)
     result = engine.run_step("daily_bars", DAY, run_id)
     assert result["status"] == "failed"
     assert result["execution_status"] == "failed"

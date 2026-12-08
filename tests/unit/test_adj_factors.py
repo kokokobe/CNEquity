@@ -16,12 +16,13 @@ from cnequity.datasets.adj_factors.sina import (
 from cnequity.derive.adj_factors import (
     _align_factors_to_bars,
     _cache_path,
+    _factor_finding,
     _load_daily_bar_dates,
     _resolve_factors,
     _write_adj_partitions,
     compute_adj_factors,
 )
-from cnequity.query.parquet_scan import root_parquet_files
+from cnequity.query.parquet_scan import dataset_files
 from cnequity.storage.lake_record import start_on_catalog
 from cnequity.storage.revisions import RevisionStore
 
@@ -69,7 +70,7 @@ def _derive(cfg, **kwargs):
 
 def _factor_files(cfg, day: date | None = None) -> list:
     """The published adj_factors files, only those holding *day*'s rows when given."""
-    files = root_parquet_files(cfg.derived_root / "adj_factors")
+    files = dataset_files(cfg, "adj_factors")
     if day is None:
         return files
     return [
@@ -2257,3 +2258,23 @@ def test_baostock_factors_do_not_move_when_the_tip_moves_by_a_float_bit(monkeypa
     moved = math.nextafter(tip, 0.0)
     assert moved / 10.0 != tip / 10.0  # the anchor really moves by a bit
     assert run(tip) == run(moved)
+
+
+def test_factor_findings_say_what_happened():
+    """They had no message at all and printed as blank audit lines."""
+    kept = _factor_finding(
+        "stock_event_factor",
+        {"symbol": "600000.SH", "trade_date": "2024-06-03", "reason": "ambiguous event reference"},
+    )
+    assert kept["severity"] == "warning"
+    assert (
+        kept["message"]
+        == "600000.SH 2024-06-03: ambiguous event reference; vendor factor left as is"
+    )
+    fixed = _factor_finding(
+        "fund_share_factor", {"symbol": "510300.SH", "trade_date": "2024-06-03", "correction": 2.0}
+    )
+    assert fixed["severity"] == "info" and fixed["correction"] == 2.0
+    assert fixed["message"] == "510300.SH 2024-06-03: vendor step corrected by x2"
+    confirmed = _factor_finding("stock_event_factor", {"confirmed": "vendor step matches"})
+    assert confirmed["message"] == "vendor step matches"

@@ -30,7 +30,6 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
-from pathlib import Path
 
 import polars as pl
 import pyarrow as pa
@@ -47,13 +46,12 @@ from cnequity.domain.datasets import (
 )
 from cnequity.quality.freshness import freshness_mark, is_stale
 from cnequity.query.parquet_scan import (
-    dataset_has_parquet,
-    list_partitions,
-    partition_dir,
-    scan_parquet_root,
-    uses_hive_partitions,
+    dataset_loose_files,
+    dataset_partition_files,
+    dataset_partitions,
+    has_dataset,
+    scan_dataset,
 )
-from cnequity.storage.locator import logical_root
 from cnequity.storage.published import catalog_published, published
 from equitylake_core.catalog import CATALOG_FILE
 
@@ -138,17 +136,14 @@ def _effective_anchor(spec: DatasetSpec, anchor: date) -> date:
     return anchor
 
 
-def _dataset_root(config: Config, spec: DatasetSpec):
-    return logical_root(config, spec)
-
-
-def _nonempty_day_partition_dates(root, partition_col: str) -> list[date]:
+def _nonempty_day_partition_dates(config: Config, spec: DatasetSpec) -> list[date]:
     """Return day partitions whose Parquet footer contains at least one row."""
     covered: list[date] = []
-    for partition in list_partitions(root, partition_col):
+    partition_col = spec.partition_col
+    for partition in dataset_partitions(config, spec.name, partition_col):
         if partition.start != partition.end:
             continue
-        files = sorted(partition_dir(root, partition_col, partition.value).rglob("*.parquet"))
+        files = dataset_partition_files(config, spec.name, partition_col, partition.value)
         has_rows = False
         for path in files:
             try:
@@ -157,9 +152,9 @@ def _nonempty_day_partition_dates(root, partition_col: str) -> list[date]:
                     break
             except (OSError, pa.ArrowException, ValueError) as exc:
                 logger.warning(
-                    "verify: skipping unreadable file %s under %s: %s",
+                    "verify: skipping unreadable file %s of %s: %s",
                     path,
-                    root,
+                    spec.name,
                     exc,
                 )
         if has_rows:
@@ -178,23 +173,22 @@ def _covered_days(config: Config, spec: DatasetSpec) -> list[date]:
     """
     if spec.partition_col is None or not _is_daily_by_date(spec):
         return []
-    root = _dataset_root(config, spec)
     if spec.name in {"market_breadth", "industry_index"}:
         return _complete_derived_days(config, spec)
     if (
         spec.name != "daily_bars"
         and spec.partition_granularity == "day"
         and catalog_published(config, spec.name) is None
-        and uses_hive_partitions(root, spec.partition_col)
-        and not list(root.glob("*.parquet"))
+        and dataset_partitions(config, spec.name, spec.partition_col)
+        and not dataset_loose_files(config, spec.name)
     ):
-        return _nonempty_day_partition_dates(root, spec.partition_col)
-    if not dataset_has_parquet(root):
+        return _nonempty_day_partition_dates(config, spec)
+    if not has_dataset(config, spec.name):
         return []
-    return _scanned_covered_days(config, spec, root)
+    return _scanned_covered_days(config, spec)
 
 
-def _scanned_covered_days(config: Config, spec: DatasetSpec, root) -> list[date]:
+def _scanned_covered_days(config: Config, spec: DatasetSpec) -> list[date]:
     """Dates present in a dense dataset, one partition at a time, cached.
 
     The key of every dense dataset includes its partition column, so a date's
@@ -237,10 +231,9 @@ def _scanned_covered_days(config: Config, spec: DatasetSpec, root) -> list[date]
 
 def _complete_derived_days(config: Config, spec: DatasetSpec) -> list[date]:
     """Return dates whose derived primary groups are structurally complete."""
-    root = _dataset_root(config, spec)
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, spec.name):
         return []
-    lf = scan_parquet_root(root, partition_col=spec.partition_col, hive=False)
+    lf = scan_dataset(config, spec.name, partition_col=spec.partition_col, hive=False)
     names = set(lf.collect_schema().names())
     if spec.name == "market_breadth":
         required = {"trade_date", "metric_id", "value"}
@@ -352,11 +345,10 @@ def verify_dataset(
 ) -> list[Gap]:
     """Coverage gaps for one dataset. Read-only."""
     gaps: list[Gap] = []
-    root = _dataset_root(config, spec)
     repairable = _backfillable(spec)
     anchor = _effective_anchor(spec, anchor)
 
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, spec.name):
         # An optional dataset with nothing in it is a configuration choice, not
         # a gap — minute bars are off by default and saying otherwise every run
         # is how a report gets ignored.
@@ -483,13 +475,11 @@ def max_published_date(config: Config, dataset: str, partition_col: str) -> date
     the year the data goes, and taking the period start as the watermark would
     rewind it by up to a year and re-fetch everything since.
     """
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-    from cnequity.storage.read_context import read_root
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
-    root = Path(read_root(config, dataset))
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, dataset):
         return None
-    scan = scan_parquet_root(root)
+    scan = scan_dataset(config, dataset)
     if partition_col not in scan.collect_schema().names():
         return None
     return scan.select(pl.col(partition_col).max()).collect().item()
@@ -515,9 +505,8 @@ def watermark_date(config: Config, dataset: str, partition_col: str) -> date | N
         # snapshot make the next incremental run start after an unobserved
         # valuation day. A bars-less first run has no independent universe to
         # reconcile against, so it may still establish an initial watermark.
-        from cnequity.query.parquet_scan import dataset_has_parquet
 
-        if dataset_has_parquet(config.curated_root / "daily_bars"):
+        if has_dataset(config, "daily_bars"):
             return None
         # No dense day yet — fall through to raw max so a brand-new lake can
         # still establish a watermark from its first complete EM snapshot.
@@ -547,14 +536,14 @@ def last_published_day(config, dataset: str) -> date | None:
     """
     from cnequity.quality.planned_coverage import MARKET_ZONE, last_written
     from cnequity.storage.catalog_bridge import lake_root
-    from equitylake_core.catalog import Catalog
+    from equitylake_core.catalog_cache import reading
 
     root = lake_root(config)
     if not (root / CATALOG_FILE).exists():
         return None
     from equitylake_core import coverage as cov
 
-    with Catalog(root, read_only=True) as catalog:
+    with reading(root) as catalog:
         # A capture that found nothing new publishes no revision but is
         # recorded as a refresh in ``_attempts``.
         moments = [last_written(catalog).get(dataset)]

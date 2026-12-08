@@ -963,6 +963,27 @@ def repair_qmt_bars(config_path, start_str, end_str, symbols_str, apply):
     )
 
 
+@repair.command("ths-bars")
+@config_option
+@_with(*_window_options)
+@comma_option("--symbols", "symbols_str", help=N_("Comma-separated symbols."))
+@apply_option
+def repair_ths_bars(config_path, start_str, end_str, symbols_str, apply):
+    """Replace stored THS daily_bars rows that the session's saved Sina quotes contradict.
+
+    THS can serve a bar that stops mid-session hours after the close. Each contradicted bar is
+    fetched again and replaced only when it now matches Sina's close and volume.
+    """
+    _run_repair(
+        "ths-bars",
+        config_path,
+        apply,
+        start_str=start_str,
+        end_str=end_str,
+        symbols_str=symbols_str,
+    )
+
+
 @repair.command("bse-tip-turnover")
 @config_option
 @comma_option("--symbols", "symbols_str", required=True, help=N_("Comma-separated symbols."))

@@ -47,7 +47,7 @@ from cnequity.domain.financial_statements import (
     reconstruct_disclosures,
     unchanged_republications,
 )
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.run_scope import backfill_of
 from cnequity.sources.eastmoney_client import EastMoneyClient
 from cnequity.sources.eastmoney_common import (
@@ -534,24 +534,33 @@ def fetch_financial_statement_items(
                 existing = None
                 held = None
                 if config is not None:
-                    context = ReadContext.capture(config, ("financial_statement_items",), {})
-                    root = context.roots["financial_statement_items"]
-                    if dataset_has_parquet(root, committed=False):
-                        existing = (
-                            scan_parquet_root(root, committed=False).select(_PK).unique().collect()
-                        )
+                    fsi = "financial_statement_items"
+                    context = ReadContext.capture(config, (fsi,), {})
+                    if has_dataset(config, fsi, context=context):
                         known = original_disclosures(
-                            scan_parquet_root(root, committed=False)
+                            scan_dataset(config, fsi, context=context)
                         ).collect()
                         dates.update({(sym, period): day for sym, period, day in known.iter_rows()})
                         # The lake's rows for the periods this window touched:
                         # what a republished comparative is compared against.
                         touched = pl.DataFrame(rows).select("symbol", "report_period").unique()
+                        # Narrowed first so the scan skips other symbols and
+                        # periods; the bare join read the whole dataset (+1.4 GB).
                         held = (
-                            scan_parquet_root(root, committed=False)
+                            scan_dataset(config, fsi, context=context)
+                            .filter(
+                                pl.col("symbol").is_in(touched["symbol"].unique().to_list())
+                                & pl.col("report_period").is_in(
+                                    touched["report_period"].unique().to_list()
+                                )
+                            )
                             .join(touched.lazy(), on=["symbol", "report_period"])
                             .collect()
                         )
+                        # Reconstructions only carry this window's periods, so
+                        # the stored keys they must not repeat are all in
+                        # ``held``; reading every key held ~4 GB for 42M rows.
+                        existing = held.select(_PK).unique()
                 for report, raw in daily_raw:
                     if report.authoritative_announce_date:
                         for key, day in _announce_date_map(raw).items():
@@ -620,10 +629,12 @@ def fetch_financial_statement_items(
         else:
             known_dates = {}
             if isinstance(config, Config):
-                context = ReadContext.capture(config, ("financial_statement_items",), {})
-                root = context.roots["financial_statement_items"]
-                if dataset_has_parquet(root, committed=False):
-                    known = original_disclosures(scan_parquet_root(root, committed=False)).collect()
+                fsi = "financial_statement_items"
+                context = ReadContext.capture(config, (fsi,), {})
+                if has_dataset(config, fsi, context=context):
+                    known = original_disclosures(
+                        scan_dataset(config, fsi, context=context)
+                    ).collect()
                     known_dates = {(sym, period): day for sym, period, day in known.iter_rows()}
             range_start = backfill_of(config).start if config else None
             range_end = backfill_of(config).end if config else None
@@ -750,4 +761,14 @@ def fetch_financial_statement_items(
     # LICO rows come first: where a statement report repeats one of its items
     # under the same key (a backfill dates both from LICO), the first-announced
     # figure must not be replaced by a restated one.
-    return pl.DataFrame(rows).unique(subset=_PK, keep="first", maintain_order=True)
+    return _rows_frame(rows).unique(subset=_PK, keep="first", maintain_order=True)
+
+
+def _rows_frame(rows: list[dict]) -> pl.DataFrame:
+    """*rows* as one frame over every key any of them has.
+
+    Reconstructed disclosures carry PIT columns (``available_at``, ``source``…)
+    the parsed rows lack; inferring from the first rows alone rejected the
+    later ones ("extra key in dict") and failed the whole daily step.
+    """
+    return pl.DataFrame(rows, infer_schema_length=None)

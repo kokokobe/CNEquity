@@ -139,11 +139,6 @@ def is_packed(path: Path) -> bool:
     return entry is not None and path.name in entry[1]
 
 
-def packed_names(directory: Path, kind: str) -> list[str]:
-    entry = _index(directory / kind)
-    return [] if entry is None else sorted(entry[1])
-
-
 def packed_entries(directory: Path, kind: str) -> Iterator[tuple[str, bytes]]:
     """Every ``(name, bytes)`` of one pack of *directory*, a row group at a time."""
     pack = directory / kind
@@ -255,7 +250,7 @@ def pack_day(directory: Path) -> dict[str, Any]:
             continue
         target = directory / kind
         temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-        from cnequity.file_replace import replace_with_retry
+        from equitylake_core.files import replace_with_retry
 
         _write(target, entries)
         try:
@@ -292,7 +287,7 @@ def pack_candidates(meta_root: Path, *, after_days: int, today: date | None = No
 
 def pack_raw_archive(config, *, apply: bool, today: date | None = None) -> dict[str, Any]:
     """Preview, or with *apply* pack, every day of the archive older than ``pack_after_days``."""
-    from cnequity.file_lock import exclusive_lock
+    from equitylake_core.lock import exclusive_lock
 
     after = int(getattr(config, "raw_archive_pack_after_days", 7) or 0)
     meta = Path(config.meta_root)

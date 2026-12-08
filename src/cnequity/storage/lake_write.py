@@ -40,20 +40,13 @@ import polars as pl
 
 from cnequity.config.resources import resources_for
 from cnequity.domain.datasets import DATASETS
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.meta_layout import LAKE_DIR
+from cnequity.meta_layout import LAKE_DIR, lake_dir
 from cnequity.storage.catalog_bridge import (
-    _ensure_sync_table,
     _partition_key_column,
     _partition_predicate,
-    _record_sync,
     _table_keys_unique,
     files_have_duplicate_keys,
-    keys_unique,
     lake_root,
-    prepare_record_tables,
-    synced_revision_id,
-    synced_revision_ids,
 )
 from cnequity.storage.locator import layer_name
 from cnequity.storage.parquet import emit_partition, merge_group_keys
@@ -69,7 +62,17 @@ from equitylake_core.catalog import (
     quote_identifier,
     quote_literal,
 )
-from equitylake_core.lock import lake_read
+from equitylake_core.catalog_cache import reading
+from equitylake_core.lock import lake_mutation_lock, lake_read
+from equitylake_core.records import (
+    READS_TABLE,
+    current_revision_id,
+    current_revision_ids,
+    keys_unique,
+    prepare_record_tables,
+    receipt_columns,
+    set_current,
+)
 from equitylake_core.write import (
     Write,
     WriteRejected,
@@ -114,12 +117,6 @@ def _place(source: Path, target: Path) -> None:
         os.link(source, target)
     except OSError:
         shutil.copy2(source, target)
-
-
-def _protect(path: Path) -> None:
-    """A published file is never written again; make an attempt fail instead of corrupt it."""
-    if os.name != "nt":  # a read-only file cannot be deleted on Windows, and the catalog must
-        path.chmod(0o444)
 
 
 class InputChanged(WriteRejected):
@@ -170,8 +167,8 @@ def planned_on(config) -> Iterator[PlanScope | None]:
     if not (root / CATALOG_FILE).exists():
         yield None
         return
-    with Catalog(root, read_only=True) as catalog:
-        scope = PlanScope(synced_revision_ids(catalog))
+    with reading(root) as catalog:
+        scope = PlanScope(current_revision_ids(catalog))
     token = _SCOPE.set(scope)
     try:
         yield scope
@@ -255,7 +252,7 @@ class Checkout:
         if self._folders is not False:
             return self._folders
         from cnequity.domain.datasets import granularity_for_dataset
-        from cnequity.domain.partitions import parse_partition, partition_value
+        from equitylake_core.partitions import parse_partition, partition_value
 
         catalog = self._write.catalog
         table = catalog.table_dir(self.dataset)
@@ -709,7 +706,7 @@ class LakeWrite:
         if not changes:
             return {}
         root = lake_root(self.config)
-        with lake_mutation_lock(self.config.meta_root, blocking=True):
+        with lake_mutation_lock(lake_dir(self.config.meta_root), blocking=True):
             with Catalog(
                 root, **resources_for(self.config, "write").options(scratch=root / "tmp")
             ) as catalog:
@@ -802,9 +799,8 @@ class LakeWrite:
             # Placed in the lake's own data directory for a copy of its catalog:
             # they belong to no snapshot of the lake, and go when the copy does.
             self._rehearsed.extend(write.placed)
-        for dataset, receipt in receipts.items():
-            store.index_catalog_revision(receipt)
-            if advance and self._scope is not None:
+        if advance and self._scope is not None:
+            for dataset, receipt in receipts.items():
                 self._scope.revisions[dataset] = receipt.revision_id
         return receipts
 
@@ -971,8 +967,7 @@ def _sync_recorder(dataset: str, receipt: DatasetRevision, where: str, files: li
             unique = not files_have_duplicate_keys(catalog, dataset, files)
         else:
             unique = _table_keys_unique(catalog, dataset)
-        _ensure_sync_table(catalog)
-        _record_sync(catalog, dataset, receipt.revision_id, {}, unique)
+        set_current(catalog, dataset, receipt.revision_id, unique)
         return None
 
     return record
@@ -1032,8 +1027,6 @@ def verify_revisions(catalog: Catalog, dataset: str | None = None) -> list[Revis
             f"SELECT snapshot_id FROM ducklake_snapshots('{ALIAS}')"
         ).fetchall()
     }
-    from cnequity.storage.catalog_bridge import READS_TABLE
-
     overrides: dict[tuple[str, str], int] = {}
     if catalog.has_table(READS_TABLE):
         overrides = {
@@ -1063,8 +1056,6 @@ def verify_revisions(catalog: Catalog, dataset: str | None = None) -> list[Revis
 
 
 def _revision_row(receipt: DatasetRevision) -> dict[str, object]:
-    from cnequity.storage.revision_records import receipt_columns
-
     return {
         "dataset": receipt.dataset,
         "revision_id": receipt.revision_id,
@@ -1073,18 +1064,7 @@ def _revision_row(receipt: DatasetRevision) -> dict[str, object]:
 
 
 def _catalog_revision(catalog: Catalog, dataset: str) -> str | None:
-    return synced_revision_id(catalog, dataset)
-
-
-def catalog_revision(store: RevisionStore, dataset: str) -> str | None:
-    """The revision id the catalog holds for *dataset*, or ``None`` without a catalog."""
-    from equitylake_core.catalog import CATALOG_FILE
-
-    root = Path(store.meta_root.parent) / LAKE_DIR
-    if not (root / CATALOG_FILE).exists():
-        return None
-    with Catalog(root, read_only=True) as catalog:
-        return _catalog_revision(catalog, dataset)
+    return current_revision_id(catalog, dataset)
 
 
 def publish_frames(config, frames: dict[str, pl.DataFrame], *, run_id: str, message: str) -> dict:

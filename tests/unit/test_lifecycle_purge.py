@@ -11,6 +11,7 @@ from tests.catalog_seed import publish_rows
 from tests.unit.test_lake_write import _bars
 
 from cnequity.config import Config
+from cnequity.meta_layout import lake_dir
 from cnequity.storage.lifecycle import LifecycleError, LifecycleStore, digest
 
 DAY = date(2024, 6, 18)
@@ -81,6 +82,13 @@ def test_a_deletion_plan_names_its_versions(lake):
     assert plan["explicit_selection"] is True
 
 
+def test_every_version_reports_the_size_of_its_files(lake):
+    _cfg, store = lake
+    sizes = [o["logical_bytes"] for o in store.inventory()]
+    assert len(sizes) == 5 and all(size > 0 for size in sizes)
+    assert matured(store)["logical_bytes_to_purge"] > 0
+
+
 def test_purge_keeps_current_and_is_idempotent(lake):
     cfg, store = lake
     plan = matured(store)
@@ -130,11 +138,11 @@ def test_running_ingestion_and_invalid_manifest_block_purge(lake):
 def test_publication_lock_blocks_purge(lake):
     from concurrent.futures import ThreadPoolExecutor
 
-    from cnequity.file_lock import LockUnavailable, lake_mutation_lock
+    from equitylake_core.lock import LockUnavailable, lake_mutation_lock
 
     cfg, store = lake
     plan = matured(store)
-    with lake_mutation_lock(cfg.meta_root), ThreadPoolExecutor(max_workers=1) as pool:
+    with lake_mutation_lock(lake_dir(cfg.meta_root)), ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(store.purge, plan["plan_id"], maintenance=True)
         with pytest.raises(LockUnavailable):
             future.result(timeout=5)

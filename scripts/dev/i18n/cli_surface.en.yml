@@ -28,6 +28,7 @@ repair delisted-actions: ["only with --apply", "Read-only preview by default; --
 repair ex-dates: ["only with --apply", "Read-only preview by default; --apply requests historical ex-rights rows from EastMoney day by day for the given ex-dates and writes the lake"]
 repair bar-amounts: ["only with --apply", "Read-only preview by default; --apply requests TDX to cross-check Sina-filled daily bars and fills turnover only, never prices or volumes"]
 repair bar-turnover: ["only with --apply", "Read-only preview by default; --apply requests Baostock (with --peer-review also exchange history, TDX and EastMoney) and replaces whole Shanghai/Shenzhen stock bars with bad turnover"]
+repair ths-bars: ["only with --apply", "Read-only preview by default; --apply refetches THS bars that the session's Sina quotes contradict and replaces a whole bar only when the new one matches Sina"]
 repair bse-tip-turnover: ["only with --apply", "Read-only preview by default; --apply requests the BSE quote board and fills turnover for the latest session only"]
 repair qmt-amounts: ["only with --apply", "Read-only preview by default; --apply requests the BigQMT bridge to cross-check Sina rows' OHLC and volume and fills turnover only, never prices or volumes"]
 repair qmt-bars: ["only with --apply", "Read-only preview by default; --apply fills missing Beijing daily bars from the BigQMT bridge and writes only keys the curated lake lacks"]

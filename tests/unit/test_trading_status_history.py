@@ -6,7 +6,7 @@ from tests.catalog_seed import compact_into_lake, publish_folders
 
 from cnequity.config import Config
 from cnequity.derive.trading_status_history import derive_suspension_history
-from cnequity.query.parquet_scan import root_parquet_files, scan_parquet_root
+from cnequity.query.parquet_scan import dataset_files, scan_dataset
 from cnequity.run_scope import set_backfill
 from cnequity.storage.lake_record import start_on_catalog
 from cnequity.storage.lake_write import LakeWrite
@@ -62,7 +62,7 @@ def _derive_and_publish(cfg, *, run_id: str = "run-derive", **window) -> int:
 
 def _status_files(cfg) -> list:
     """The files of the published trading_status."""
-    return root_parquet_files(cfg.curated_root / "trading_status")
+    return dataset_files(cfg, "trading_status")
 
 
 def _status(cfg, month: str) -> pl.DataFrame:
@@ -816,7 +816,7 @@ def _halt_lake(tmp_path):
         "000002.SZ": "stock",  # ST imposed mid-halt: unknown
         "000003.SZ": "stock",  # clean on both sides: carried as clean
         "000004.SZ": "stock",  # only a restated snapshot after: unknown
-        "510300.SH": "etf",  # funds are never ST
+        "510300.SH": "etf",  # a fund without a print is untraded, not halted
     }
     for day in days:
         _write(
@@ -891,7 +891,7 @@ def _halt_lake(tmp_path):
 
 def _derived_labels(cfg):
     published = (
-        scan_parquet_root(cfg.curated_root / "trading_status", partition_col="trade_date")
+        scan_dataset(cfg, "trading_status", partition_col="trade_date")
         .filter(pl.col("source") == "derived_bar_gap")
         .collect()
     )
@@ -906,7 +906,7 @@ def _derived_labels(cfg):
 def test_a_halt_carries_risk_warning_only_when_both_sides_agree(tmp_path):
     """2018-06-29: ten *ST names were halted and the lake read them as clean."""
     cfg = _halt_lake(tmp_path)
-    assert _derive_and_publish(cfg) == 15
+    assert _derive_and_publish(cfg) == 12
     by_symbol: dict[str, set] = {}
     for (symbol, _day), value in _derived_labels(cfg).items():
         by_symbol.setdefault(symbol, set()).add(value)
@@ -915,7 +915,6 @@ def test_a_halt_carries_risk_warning_only_when_both_sides_agree(tmp_path):
         "000002.SZ": {None},
         "000003.SZ": {False},
         "000004.SZ": {None},
-        "510300.SH": {False},
     }
 
 
@@ -947,4 +946,5 @@ def test_name_history_dates_a_label_imposed_mid_halt(tmp_path):
     assert {labels[("000004.SZ", date(2024, 6, d))] for d in (25, 26, 27)} == {True}
     # Symbols the history does not list still fall back to their brackets.
     assert {labels[("000001.SZ", date(2024, 6, d))] for d in (25, 26, 27)} == {True}
-    assert {labels[("510300.SH", date(2024, 6, d))] for d in (25, 26, 27)} == {False}
+    # A fund's missing prints are not read as a halt at all.
+    assert not any(symbol == "510300.SH" for symbol, _day in labels)

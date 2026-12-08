@@ -51,6 +51,16 @@ def publish_rows(config, dataset: str, rows: pl.DataFrame, *, run_id: str = "see
     return published.get(dataset)
 
 
+def layer_root(store, dataset: str) -> Path:
+    """The ``curated/`` or ``derived/`` folder a hand-written *dataset* tree sits in."""
+    from cnequity.domain.datasets import DATASETS
+
+    spec = DATASETS.get(dataset)
+    return (
+        store.derived_root if spec is not None and spec.layer == "derived" else store.curated_root
+    )
+
+
 def commit_tree(
     store,
     dataset: str,
@@ -86,7 +96,7 @@ def commit_tree(
     changed_files = [Path(path) for path in changed_files]
     if not changed_files and not removed_partitions:
         return None
-    tree = store._layer_root(dataset) / dataset
+    tree = layer_root(store, dataset) / dataset
     column = DATASETS[dataset].partition_col
 
     def read(paths) -> pl.DataFrame:
@@ -196,6 +206,7 @@ def compact_into_lake(config, dataset: str, run_id: str, **kwargs) -> int:
     from cnequity.storage.lake_record import start_on_catalog
     from cnequity.storage.lake_write import DatasetPublish, LakeWrite
     from cnequity.storage.parquet import StagingWriter, compact_dataset
+    from cnequity.storage.staged_rows import staged_rows_for
 
     Path(config.meta_root).mkdir(parents=True, exist_ok=True)
     start_on_catalog(config)
@@ -209,8 +220,7 @@ def compact_into_lake(config, dataset: str, run_id: str, **kwargs) -> int:
             from cnequity.storage.instruments import compact_instruments
 
             rows, _findings = compact_instruments(
-                config.staging_root,
-                config.curated_root,
+                config,
                 run_id,
                 kwargs.pop("trade_date", date.today()),
                 base_root=checkout.root,
@@ -227,6 +237,7 @@ def compact_into_lake(config, dataset: str, run_id: str, **kwargs) -> int:
                 base_root=checkout.root,
                 staging_files=staged,
                 out_root=checkout.layer_root,
+                staged_rows=staged_rows_for(dataset),
                 **kwargs,
             )
         if checkout.changed():
@@ -273,3 +284,15 @@ def derive_into_lake(config, dataset: str, derive, *args, run_id: str = "test-de
             )
     catalog_read.close(config)
     return result
+
+
+def revision_rows(lake, dataset: str, revision: int | str | None = None) -> pl.DataFrame:
+    """The rows of *dataset*'s current revision, or of *revision* (a number or id).
+
+    *lake* is a config or a ``RevisionStore`` of a lake in the usual layout.
+    """
+    from cnequity.config import Config
+    from cnequity.query.parquet_scan import scan_dataset
+
+    config = lake if hasattr(lake, "data_root") else Config(data_root=Path(lake.meta_root).parent)
+    return scan_dataset(config, dataset, revision=revision).collect()

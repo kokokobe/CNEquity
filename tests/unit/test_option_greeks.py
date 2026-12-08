@@ -17,7 +17,8 @@ from cnequity.derive.option_greeks import (
 )
 from cnequity.domain.option_pricing import baw, black76
 from cnequity.domain.schemas import validate_dataframe, with_provenance
-from cnequity.query.parquet_scan import root_parquet_files
+from cnequity.meta_layout import lake_dir
+from cnequity.query.parquet_scan import dataset_files
 from cnequity.storage.lake_record import start_on_catalog
 
 DAY = date(2026, 9, 24)
@@ -169,7 +170,7 @@ def test_sessions_recompute_when_their_bars_are_rewritten(tmp_path):
     assert stale_sessions(config) == []
     assert _derive(config)["rows"] == 0
     # Touching files without changing rows is not a reason to recompute.
-    greeks = root_parquet_files(config.derived_root / "option_greeks")
+    greeks = dataset_files(config, "option_greeks")
     held = pl.concat([pl.read_parquet(file, columns=["trade_date"]) for file in greeks])
     assert set(held["trade_date"]) == {date(2026, 9, 23), DAY}
     _age(greeks, 60)
@@ -185,6 +186,16 @@ def test_sessions_recompute_when_their_bars_are_rewritten(tmp_path):
     ).write_parquet(month / "part-000.parquet")
     publish_folders(config, "futures_bars")
     assert stale_sessions(config) == [date(2026, 9, 23), DAY]
+
+
+def test_recomputing_the_same_greeks_leaves_every_session_current(tmp_path):
+    config = _lake(tmp_path)
+    _derive(config)
+    # Same inputs, a new fetched_at: the published partitions are kept as they
+    # are, and their receipts must describe those rows, not the discarded frame.
+    assert _derive(config, full=True)["sessions"] == 2
+    assert stale_sessions(config) == []
+    assert _derive(config)["rows"] == 0
 
 
 def test_rewriting_an_earlier_window_keeps_the_watermark(tmp_path):
@@ -260,7 +271,7 @@ def test_a_newly_listed_contract_leaves_settled_sessions_alone(tmp_path):
 
 def test_the_derive_does_not_hold_the_lake_lock_while_computing(tmp_path, monkeypatch):
     from cnequity.derive import option_greeks as module
-    from cnequity.file_lock import LockUnavailable, lake_mutation_lock
+    from equitylake_core.lock import LockUnavailable, lake_mutation_lock
 
     cfg = _lake(tmp_path)
     seen: list[bool] = []
@@ -273,7 +284,7 @@ def test_the_derive_does_not_hold_the_lake_lock_while_computing(tmp_path, monkey
             # Another thread stands in for another process: lock re-entry is
             # tracked per thread, the file lock itself is not.
             try:
-                with lake_mutation_lock(cfg.meta_root, blocking=False):
+                with lake_mutation_lock(lake_dir(cfg.meta_root), blocking=False):
                     seen.append(True)
             except LockUnavailable:
                 seen.append(False)

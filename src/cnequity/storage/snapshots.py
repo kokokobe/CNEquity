@@ -25,17 +25,17 @@ from typing import Any
 from cnequity.config import Config
 from cnequity.domain.contracts import contract_fingerprint, dataset_contract
 from cnequity.domain.datasets import DATASETS
-from cnequity.file_lock import lake_mutation_lock
+from cnequity.meta_layout import lake_dir
 from cnequity.progress import sweep_progress
-from cnequity.storage.atomic import (
-    replace_with_retry,
-    swap_with_backup,
-    write_json_atomic,
-    write_parquet_atomic,
-)
 from cnequity.storage.lake_record import read_lake
 from cnequity.storage.provenance import runtime_lineage
 from cnequity.storage.raw_archive import RawArchiveError, RawPayloadArchive
+from equitylake_core.files import (
+    replace_with_retry,
+    swap_with_backup,
+    write_json_atomic,
+)
+from equitylake_core.lock import lake_mutation_lock
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +70,6 @@ MAX_ARCHIVE_MEMBER_BYTES = 1 << 30  # 1 GiB per member
 MAX_ARCHIVE_TOTAL_BYTES = 8 << 30  # 8 GiB across the complete tar stream
 
 # More explicit aliases for integrations that describe this as tar safety.
-MAX_TAR_MEMBERS = MAX_ARCHIVE_MEMBERS
-MAX_TAR_MEMBER_BYTES = MAX_ARCHIVE_MEMBER_BYTES
-MAX_TAR_TOTAL_BYTES = MAX_ARCHIVE_TOTAL_BYTES
 
 
 def _check_manifest_format(manifest: Mapping[str, Any], path: Path) -> None:
@@ -427,42 +424,6 @@ def _tree_files_no_follow(
     if root_info is not None and stat.S_ISDIR(root_info.st_mode):
         visit(root, Path())
     return actual, unsafe
-
-
-def _safe_target_path(root: Path, relative: Path) -> Path:
-    """Validate all existing target ancestors and return a safe destination.
-
-    ``Path.resolve`` alone is insufficient for a dangling symlink: a missing
-    final component makes ``exists()`` false even though ``mkdir`` would still
-    follow its symlink parent.  Walk with lstat first, then verify the resolved
-    parent remains below the target root.
-    """
-
-    root = Path(root)
-    _reject_symlink_path(root, label="delta target root")
-    target = root.resolve(strict=False)
-    destination = target / relative
-    cursor = target
-    for index, part in enumerate(relative.parts):
-        cursor = cursor / part
-        info = _lstat(cursor)
-        if info is None:
-            # Once an ancestor is absent, all later components are absent for
-            # this preflight.  The parent resolve check below still catches a
-            # pre-existing link if the filesystem changed during the walk.
-            break
-        if stat.S_ISLNK(info.st_mode):
-            raise ValueError(f"delta target contains symlink ancestor: {cursor}")
-        if index < len(relative.parts) - 1 and not stat.S_ISDIR(info.st_mode):
-            raise ValueError(f"delta target ancestor is not a directory: {cursor}")
-
-    parent = destination.parent
-    try:
-        resolved_parent = parent.resolve(strict=False)
-        resolved_parent.relative_to(target)
-    except ValueError as exc:
-        raise ValueError(f"delta target parent escapes lake root: {relative}") from exc
-    return destination
 
 
 def _safe_relative(raw: str) -> Path:
@@ -868,7 +829,7 @@ class SnapshotStore:
         from equitylake_core.lock import lake_read
 
         with lake_read(lake_root(self.config)):
-            with lake_mutation_lock(self.config.meta_root, blocking=True):
+            with lake_mutation_lock(lake_dir(self.config.meta_root), blocking=True):
                 plan = self._plan_locked(name, datasets)
             return self._copy_and_publish(plan)
 
@@ -952,51 +913,50 @@ class SnapshotStore:
                         stored = temp / "data" / layer / dataset / label / stored_name
                         copies.append(_planned_copy(source_file, stored, dataset, layer))
 
-            # Adjustment-factor HTTP responses are a hot, sparse cache rather
-            # than the query-facing derived table.  It is cheap to include it
-            # when an adjustment snapshot is requested and doing so turns a
-            # restored lake into a warm lake immediately.  Older snapshots
-            # did not carry this directory; restore below can rebuild it from
-            # the aligned ``derived/adj_factors`` rows instead.
-            if "adj_factors" in selected:
-                cache_source = self.config.meta_root / "adj_factors_cache"
-                cache_entries, unsafe = (
-                    _tree_files_no_follow(cache_source, reject_hardlinks=True)
-                    if cache_source.is_dir()
-                    else (set(), set())
-                )
-                if unsafe:
-                    raise ValueError(
-                        f"adjustment cache contains unsupported link or special file(s): "
-                        f"{', '.join(sorted(unsafe)[:8])}"
+            # A dataset's declared meta folders: source state rather than the
+            # query-facing table, cheap to carry, and it turns a restored lake
+            # into a warm one. With none to copy, the restored lake refetches
+            # that state the way a new lake would.
+            for dataset in selected:
+                spec = DATASETS[dataset]
+                for cache_dir in spec.snapshot_meta_dirs:
+                    cache_source = self.config.meta_root / cache_dir
+                    cache_entries, unsafe = (
+                        _tree_files_no_follow(cache_source, reject_hardlinks=True)
+                        if cache_source.is_dir()
+                        else (set(), set())
                     )
-                cache_files = sorted(
-                    cache_source / relative
-                    for relative in map(Path, cache_entries)
-                    if relative.suffix == ".parquet" and len(relative.parts) == 1
-                )
-                copied_cache = 0
-                for source_file in cache_files:
-                    _reject_link_or_non_regular(source_file, hardlink=True)
-                    relative = Path("meta") / "adj_factors_cache" / source_file.name
-                    stored = temp / relative
-                    stored.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source_file, stored)
-                    records.append(
-                        SnapshotFile(
-                            dataset="adj_factors",
-                            layer="meta",
-                            path=relative.as_posix(),
-                            size_bytes=stored.stat().st_size,
-                            sha256=_sha256(stored),
+                    if unsafe:
+                        raise ValueError(
+                            f"{cache_dir} contains unsupported link or special file(s): "
+                            f"{', '.join(sorted(unsafe)[:8])}"
                         )
+                    cache_files = sorted(
+                        cache_source / relative
+                        for relative in map(Path, cache_entries)
+                        if relative.suffix == ".parquet" and len(relative.parts) == 1
                     )
-                    copied_cache += 1
-                runtime_state["adj_factors_cache"] = {
-                    "mode": "included" if copied_cache else "rebuildable",
-                    "files": copied_cache,
-                    "rebuild_from": "derived/adj_factors",
-                }
+                    copied_cache = 0
+                    for source_file in cache_files:
+                        _reject_link_or_non_regular(source_file, hardlink=True)
+                        relative = Path("meta") / cache_dir / source_file.name
+                        stored = temp / relative
+                        stored.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(source_file, stored)
+                        records.append(
+                            SnapshotFile(
+                                dataset=dataset,
+                                layer="meta",
+                                path=relative.as_posix(),
+                                size_bytes=stored.stat().st_size,
+                                sha256=_sha256(stored),
+                            )
+                        )
+                        copied_cache += 1
+                    runtime_state[cache_dir] = {
+                        "mode": "included" if copied_cache else "empty",
+                        "files": copied_cache,
+                    }
 
             # Critical source payload archives are part of a portable baseline
             # for the datasets that requested them. Keep the exact compressed
@@ -1235,7 +1195,7 @@ class SnapshotStore:
         """
         snapshot, _ = self._manifest(name)
         meta = self.config.meta_root
-        with lake_mutation_lock(meta):
+        with lake_mutation_lock(lake_dir(meta)):
             doomed = snapshot.with_name(f".deleting-{snapshot.name}-{uuid.uuid4().hex[:8]}")
             absolute = snapshot.absolute()
             replace_with_retry(snapshot, doomed)
@@ -1717,7 +1677,6 @@ class SnapshotStore:
                 report(index)
             meta = temp / "meta"
             meta.mkdir(parents=True, exist_ok=True)
-            self._rebuild_runtime_state(temp, manifest, data_root=temp / landing)
             self._start_restored_lake(temp, manifest)
             write_json_atomic(
                 meta / "restored-snapshot.json", manifest, indent=2, ensure_ascii=False
@@ -1886,71 +1845,3 @@ class SnapshotStore:
                 if wrote:
                     write.commit(message="restore snapshot ledger")
         shutil.rmtree(ledger_dir, ignore_errors=True)
-
-    @staticmethod
-    def _rebuild_runtime_state(
-        target: Path, manifest: Mapping[str, Any], *, data_root: Path | None = None
-    ) -> int:
-        """Recreate runtime caches omitted by old snapshots.
-
-        The adjustment cache is a source-response optimisation, not a second
-        authority.  A snapshot made before cache files were included can still
-        be restored without network access by converting the persisted aligned
-        hfq table back into the cache shape (``trade_date``, ``factor``).
-        Returning the number of files written keeps this helper useful to
-        diagnostics while preserving the old ``restore() -> Path`` API.
-        """
-
-        runtime = manifest.get("runtime_state", {})
-        cache_state = runtime.get("adj_factors_cache") if isinstance(runtime, Mapping) else None
-        if not isinstance(cache_state, Mapping):
-            # v1 snapshots predating ``runtime_state`` may still contain the
-            # aligned derived table.  Treat that shape as rebuildable rather
-            # than forcing the first restored derive to hit Sina again.
-            if ((data_root or target) / "derived" / "adj_factors").is_dir():
-                cache_state = {"mode": "rebuildable"}
-            else:
-                return 0
-        if cache_state.get("mode") == "included":
-            return 0
-
-        derived = (data_root or target) / "derived" / "adj_factors"
-        files = sorted(derived.rglob("*.parquet")) if derived.is_dir() else []
-        if not files:
-            return 0
-
-        # Import lazily.  snapshots.py is part of storage's low-level import
-        # surface and importing Polars/derive at module load would introduce a
-        # storage -> query -> derive cycle for users that only verify hashes.
-        try:
-            import polars as pl
-        except ImportError:  # pragma: no cover - Polars is a hard dependency
-            return 0
-
-        frames = []
-        for path in files:
-            try:
-                frame = pl.read_parquet(path)
-            except Exception:
-                continue
-            required = {"symbol", "trade_date", "factor"}
-            if not required.issubset(frame.columns):
-                continue
-            if "adjust_type" in frame.columns:
-                frame = frame.filter(pl.col("adjust_type") == "hfq")
-            if not frame.is_empty():
-                frames.append(frame.select(["symbol", "trade_date", "factor"]))
-        if not frames:
-            return 0
-
-        all_factors = pl.concat(frames, how="diagonal_relaxed").unique(
-            subset=["symbol", "trade_date"], keep="last"
-        )
-        written = 0
-        for symbol, frame in all_factors.partition_by("symbol", as_dict=True).items():
-            key = symbol[0] if isinstance(symbol, tuple) else symbol
-            safe = str(key).replace(".", "_")
-            destination = target / "meta" / "adj_factors_cache" / f"{safe}_hfq.parquet"
-            write_parquet_atomic(destination, frame.sort("trade_date"), compression="zstd")
-            written += 1
-        return written

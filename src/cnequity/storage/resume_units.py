@@ -17,9 +17,11 @@ from datetime import UTC, datetime, timedelta
 
 import polars as pl
 
-from cnequity.file_lock import lake_mutation_lock
+from cnequity.meta_layout import lake_dir
 from cnequity.storage.catalog_bridge import lake_root
 from equitylake_core.catalog import CATALOG_FILE, Catalog
+from equitylake_core.catalog_cache import reading
+from equitylake_core.lock import lake_mutation_lock
 from equitylake_core.write import Write
 
 TABLE = "_resume_units"
@@ -81,7 +83,10 @@ def record(config, run_id: str, findings: Iterable[dict], datasets: Iterable[str
     findings = list(findings)
     if not any(item.get("check") == CHECK for item in findings):
         return 0
-    with lake_mutation_lock(config.meta_root), Catalog(lake_root(config), create=True) as catalog:
+    with (
+        lake_mutation_lock(lake_dir(config.meta_root)),
+        Catalog(lake_root(config), create=True) as catalog,
+    ):
         write = Write(catalog)
         count = attach(write, run_id, findings, datasets)
         if count:
@@ -94,7 +99,7 @@ def published(config, dataset: str, scope: str, *, now: datetime | None = None) 
     root = lake_root(config)
     if not (root / CATALOG_FILE).exists():
         return set()
-    with Catalog(root, read_only=True) as catalog:
+    with reading(root) as catalog:
         if not catalog.has_table(TABLE):
             return set()
         rows = catalog.records(TABLE)

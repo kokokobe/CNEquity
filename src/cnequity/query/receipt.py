@@ -18,15 +18,15 @@ from typing import Any
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.market_profile import OTC_SCOPED_DATASETS
+from cnequity.query.market import market_read_scope
 from cnequity.query.reader import (
     ADJUSTABLE_DATASETS,
     DATE_COLUMNS,
     PIT_DATASETS,
-    _has_listing_dates,
     _merge_revision_selection,
     _revision_for_dataset,
     load,
+    read_dependencies,
     resolve_config,
 )
 from cnequity.query.state import DatasetState, dataset_state
@@ -46,22 +46,17 @@ class ReadResult:
 
 
 def _dependencies(dataset: str, options: Mapping[str, Any], config: Config) -> set[str]:
-    dependencies = {dataset}
-    if dataset == "flash_news_wire":
-        dependencies.add("news_headlines")
-    if dataset in ADJUSTABLE_DATASETS and options.get("adjust"):
-        dependencies.add("adj_factors")
-    if options.get("adjust") == "total_return":
-        dependencies.update({"corporate_actions", "instruments"})
-    if options.get("universe") or options.get("profile"):
-        dependencies.update({"instruments", "trading_status", "trading_calendar"})
-    if (
-        dataset in OTC_SCOPED_DATASETS
-        and not options.get("include_otc")
-        and _has_listing_dates(config)
-    ):
-        dependencies.add("instruments")
-    return dependencies
+    """What ``load`` with *options* reads, as the market interfaces declare it."""
+    scope = market_read_scope().resolve(
+        options.get("universe"), options.get("profile"), bool(options.get("strict_universe"))
+    )
+    return read_dependencies(
+        dataset,
+        config,
+        adjust=options.get("adjust"),
+        scope=scope,
+        include_otc=bool(options.get("include_otc")),
+    )
 
 
 def _receipt_for_revision(
@@ -176,10 +171,10 @@ def load_with_receipt(
     for name in sorted(dependencies):
         state = states[name]
         if name in pins:
-            root = store.current_root(name, revision=pins[name])
-            if root is None:
-                raise ReadReceiptError(f"revision generation unavailable: {name}/{pins[name]}")
-            identities[name] = _receipt_for_revision(cfg, name, root.name, state)
+            revision_id = store.revision_id(name, revision=pins[name])
+            if revision_id is None:
+                raise ReadReceiptError(f"revision unavailable: {name}/{pins[name]}")
+            identities[name] = _receipt_for_revision(cfg, name, revision_id, state)
         else:
             identities[name] = {
                 "revision": None,
@@ -267,7 +262,7 @@ def load_with_receipt(
                 pass  # Optional diagnostics cannot invalidate a successful read.
         try:
             payload["adjustment"] = factor_read_quality(
-                cfg, frame, factor_root=context.roots["adj_factors"], factors=factors
+                cfg, frame, factor_revision=context.revisions["adj_factors"], factors=factors
             )
         except Exception as exc:  # noqa: BLE001 — diagnostics never fail a read
             logger.warning("factor diagnostics unavailable for this read: %s", exc)

@@ -17,7 +17,6 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 
@@ -37,7 +36,7 @@ class BeforeMerge:
 
 @dataclass(frozen=True)
 class CompactHooks:
-    #: ``(config, run_id, staged_files, revisions, committed_root, files) -> BeforeMerge``;
+    #: ``(config, run_id, staged_files, files) -> BeforeMerge``;
     #: ``staged_files(dataset)`` lists that dataset's publishable staging in this run.
     before_merge: Callable[..., BeforeMerge] | None = None
     #: ``(config, merged_files) -> None``, after the mutable candidate is written.
@@ -50,8 +49,6 @@ def _daily_bar_contracts(
     config: Config,
     run_id: str,
     staged_files: Callable[[str], list[Path]],
-    revisions: Any,
-    committed_root: Path,
     files: list[Path],
 ) -> BeforeMerge:
     # Rules that need the previous close or the corporate actions
@@ -64,10 +61,6 @@ def _daily_bar_contracts(
         config,
         run_id,
         files,
-        committed_root=committed_root,
-        actions_root=revisions.current_root("corporate_actions"),
-        instruments_root=revisions.current_root("instruments"),
-        status_root=revisions.current_root("trading_status"),
         staged_status=(
             pl.concat(
                 [
@@ -94,7 +87,7 @@ def _daily_bar_contracts(
 def _retire_daily_bar_previews(config: Config, merged_files: list[Path]) -> None:
     if not merged_files:
         return
-    from cnequity.research.preview import retire_preview_symbols
+    from cnequity.storage.bar_preview import retire_preview_symbols
 
     try:
         published_symbols = (

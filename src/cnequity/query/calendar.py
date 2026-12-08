@@ -10,9 +10,8 @@ import polars as pl
 
 from cnequity.config import Config
 from cnequity.domain.holidays_cn import exchange_may_open, session_expr
-from cnequity.domain.market_time import is_session_final
-from cnequity.query.parquet_scan import dataset_has_parquet, root_parquet_files
-from cnequity.storage.read_context import read_root
+from cnequity.domain.market_time import is_session_final, shanghai_today
+from cnequity.query.parquet_scan import dataset_files, has_dataset, scan_dataset
 
 logger = logging.getLogger(__name__)
 
@@ -25,26 +24,19 @@ def _load_trading_calendar_df(
     include_staging: bool = False,
 ) -> pl.DataFrame | None:
     """Load trading_calendar, preferring a lazy hive scan with optional date prune."""
-    curated = read_root(config, "trading_calendar")
-    if dataset_has_parquet(curated, committed=False):
+    if has_dataset(config, "trading_calendar"):
         from cnequity.domain.canonical import dedupe_by_primary_key
 
         try:
-            from cnequity.query.parquet_scan import collect_parquet_root
-
             return dedupe_by_primary_key(
-                collect_parquet_root(
-                    curated, partition_col="trade_date", start=start, end=end, committed=False
-                ),
+                scan_dataset(
+                    config, "trading_calendar", partition_col="trade_date", start=start, end=end
+                ).collect(),
                 "trading_calendar",
             )
         except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError) as exc:
-            logger.warning(
-                "trading_calendar scan failed for %s; salvaging readable files: %s",
-                curated,
-                exc,
-            )
-        files = root_parquet_files(curated, resolve=False)
+            logger.warning("trading_calendar scan failed; salvaging readable files: %s", exc)
+        files = dataset_files(config, "trading_calendar")
         if files:
             try:
                 lf = pl.scan_parquet([str(f) for f in files])
@@ -55,9 +47,7 @@ def _load_trading_calendar_df(
                 return dedupe_by_primary_key(lf.collect(), "trading_calendar")
             except (FileNotFoundError, OSError, pl.exceptions.PolarsError, ValueError) as exc:
                 logger.warning(
-                    "mixed trading_calendar scan failed for %s; reading files individually: %s",
-                    curated,
-                    exc,
+                    "mixed trading_calendar scan failed; reading files individually: %s", exc
                 )
                 frames: list[pl.DataFrame] = []
                 for path in files:
@@ -132,7 +122,7 @@ def list_trading_dates(
         start,
         end,
         seed_path=seed_path if seed_path.exists() else None,
-        curated_root=config.curated_root,
+        lake=config,
         known=cal,
     )
     return calendar.filter(session_expr())["trade_date"].sort().to_list()
@@ -143,6 +133,25 @@ def is_trading_day(config: Config, trade_date: date, *, include_staging: bool = 
     return exchange_may_open(trade_date) and bool(
         list_trading_dates(config, trade_date, trade_date, include_staging=include_staging)
     )
+
+
+class ExchangeCalendar:
+    """The exchange calendar as the job engine asks it (``equitylake_core.market.Calendar``).
+
+    A day staged but not yet published counts, as ``is_trading_day`` with
+    ``include_staging`` does: a run must not skip a session whose calendar
+    row arrived earlier in the same run.
+    """
+
+    def __init__(self, config: Config):
+        self._config = config
+
+    def sessions(self, start: date, end: date) -> list[date]:
+        days = list_trading_dates(self._config, start, end, include_staging=True)
+        return [day for day in days if exchange_may_open(day)]
+
+    def today(self) -> date:
+        return shanghai_today()
 
 
 def last_trading_day(

@@ -27,7 +27,7 @@ import polars as pl
 import pyarrow.parquet as pq
 
 from cnequity.domain.datasets import DATASETS
-from cnequity.domain.partitions import parse_partition
+from equitylake_core.partitions import parse_partition
 
 
 @dataclass(frozen=True)
@@ -124,15 +124,13 @@ def _as_date(value: str | None, *, upper: bool) -> date | None:
         return period.end if upper else period.start
 
 
-def _from_catalog(config, dataset: str, generation: Path) -> Published | None:
-    from cnequity.query.catalog_read import generation_identity, published_stats
+def _from_catalog(config, dataset: str, revision: str) -> Published | None:
+    from cnequity.query.catalog_read import published_stats
     from cnequity.storage.catalog_bridge import lake_root
     from cnequity.storage.lake_write import _LAID_OUT
     from equitylake_core.catalog import lake_data_root
 
-    identity = generation_identity(generation)
-    if identity is None:
-        return None
+    identity = (dataset, revision)
     table = lake_data_root(lake_root(config)) / "main" / dataset
     column = DATASETS[dataset].partition_col
     found = published_stats(config, *identity, column=None)
@@ -232,17 +230,28 @@ def _from_generation(dataset: str, root: Path) -> Published:
 
 def catalog_published(config, dataset: str, read_context=None) -> Published | None:
     """*dataset*'s published files when the lake catalog holds them, else ``None``."""
-    from cnequity.storage.read_context import read_root
+    from cnequity.storage.read_context import selected_revision
 
-    return _from_catalog(config, dataset, Path(read_root(config, dataset, read_context)))
+    revision = selected_revision(config, dataset, read_context)
+    return None if revision is None else _from_catalog(config, dataset, revision)
 
 
 def published(config, dataset: str, read_context=None) -> Published:
-    """*dataset*'s published files, pinned by *read_context* when one is given."""
-    from cnequity.storage.read_context import read_root
+    """*dataset*'s published files, pinned by *read_context* when one is given.
 
-    root = Path(read_root(config, dataset, read_context))
-    return _from_catalog(config, dataset, root) or _from_generation(dataset, root)
+    A lake reads only its catalog; a folder without one is read as it is.
+    """
+    from cnequity.storage.locator import logical_root
+    from cnequity.storage.revisions import is_lake_meta
+
+    found = catalog_published(config, dataset, read_context)
+    if found is not None:
+        return found
+    root = logical_root(config, dataset)
+    if is_lake_meta(config.meta_root):
+        # A lake that has published none of it holds no rows.
+        return Published(dataset, root, (), False, False)
+    return _from_generation(dataset, root)
 
 
 #: Bump when the digest computation changes; every cached answer is then recomputed.
@@ -353,49 +362,3 @@ def _duckdb_major_minor() -> int:
 
     major, minor, *_ = (int(part) for part in duckdb.__version__.split(".")[:2] + ["0"])
     return major * 100 + minor
-
-
-def export_partitioned(config, dataset: str, destination: Path, read_context=None) -> list[Path]:
-    """Write *dataset*'s published rows under *destination* in its own partition layout.
-
-    One file per partition, ``<column>=<value>/part-merged.parquet`` (or one
-    ``part-merged.parquet`` for an unpartitioned dataset), holding exactly the
-    table's columns: what a generation of this dataset looks like after a
-    file merge. Snapshots of a revision published only into the lake catalog
-    are taken this way, so verifying and restoring them works as for any other.
-    """
-    from cnequity.domain.partitions import partition_value
-
-    store = published(config, dataset, read_context)
-    scan = store.scan()
-    if scan is None:
-        return []
-    spec = DATASETS[dataset]
-    column = spec.partition_col
-    frame = scan.collect()
-    if column is None or column not in frame.columns:
-        target = destination / "part-merged.parquet"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        frame.write_parquet(target)
-        return [target]
-    dtype = frame.schema[column]
-    if dtype == pl.String:
-        labels = frame[column]
-    else:
-        granularity = spec.partition_granularity
-        labels = pl.Series(
-            [
-                None if day is None else partition_value(day, granularity)
-                for day in frame[column].cast(pl.Date)
-            ]
-        )
-    written: list[Path] = []
-    frame = frame.with_columns(labels.alias("__partition"))
-    for (label,), group in frame.partition_by("__partition", as_dict=True).items():
-        if label is None:
-            continue
-        target = destination / f"{column}={label}" / "part-merged.parquet"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        group.drop("__partition").write_parquet(target)
-        written.append(target)
-    return sorted(written)

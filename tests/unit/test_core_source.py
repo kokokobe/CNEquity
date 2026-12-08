@@ -154,6 +154,7 @@ def test_a_request_can_keep_its_answer_out_of_the_archive(tmp_path):
     assert fetcher.requests == {"vendor": 2}
 
 
+@pytest.mark.real_backoff
 def test_several_requests_are_in_flight_but_their_starts_keep_their_distance():
     import threading
     import time
@@ -501,3 +502,27 @@ def test_a_replay_answers_each_key_in_capture_order_and_repeats_the_last():
         ReplayFetcher({"bars/2024-01-02": [b"x"]}).fetch(REQUEST, check=never)
     with pytest.raises(FetchError, match="no saved answer"):
         ReplayFetcher({}).fetch(REQUEST)
+
+
+def test_raw_archive_masks_credentials_but_keeps_cursors(tmp_path):
+    archive = RawArchive(tmp_path / "raw")
+    archive.put(
+        "vendor",
+        "k",
+        "https://user:pw@example.test/v1?symbols=A,B&apiKey=s3cret&page_token=abc",
+        {"apiKey": "s3cret", "access_token": "t", "page_token": "abc", "symbols": "A,B"},
+        200,
+        b"{}",
+    )
+    archive.put("vendor", "k2", "https://example.test/v1?symbols=A,B", {"limit": "5"}, 200, b"{}")
+    first, second = archive.entries("vendor")
+    assert first["params"] == {
+        "apiKey": "<redacted>",
+        "access_token": "<redacted>",
+        "page_token": "abc",
+        "symbols": "A,B",
+    }
+    assert "s3cret" not in first["url"] and "pw" not in first["url"]
+    assert "page_token=abc" in first["url"]
+    assert second["url"] == "https://example.test/v1?symbols=A,B"
+    assert archive.latest("vendor", "k") == b"{}"

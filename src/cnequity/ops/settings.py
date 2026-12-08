@@ -23,11 +23,11 @@ from typing import Any
 
 from cnequity.config import load_config
 from cnequity.config.upgrade import _table_span, tomllib
-from cnequity.file_lock import LockUnavailable, exclusive_lock
 from cnequity.i18n import N_, _, use_language
 from cnequity.ops.catalog import OpsError, config_file
 from cnequity.ops.scheduler import replace_config, state_dir
 from cnequity.serve.display import en, zh
+from equitylake_core.lock import LockUnavailable, exclusive_lock
 
 HOME_NOTE = N_(
     "These switches affect all future fetching, including scheduled daily updates and closing catch-up. Saving does not start fetching. Instrument lists, frequencies and exchanges stay in the config file."
@@ -98,15 +98,6 @@ def _futures_scope(config) -> str:
     return _(
         "The scope stays in the config file: exchanges {exchanges}, {options}, DCE route {route}."
     ).format(exchanges=exchanges, options=options, route=config.futures_dce_route)
-
-
-def _futures_minute_scope(config) -> str:
-    products = _listed(config.futures_minute_products, empty=_("no products listed"))
-    contracts = _listed(config.futures_minute_contracts, empty=_("no contracts listed"))
-    return _(
-        "The scope stays in the config file: products {products}, contracts {contracts}, "
-        "limit {limit}."
-    ).format(products=products, contracts=contracts, limit=config.futures_minute_max_contracts)
 
 
 _INGEST = (
@@ -271,17 +262,6 @@ SETTINGS: tuple[Setting, ...] = (
         N_("Off by default. When on, the daily update fetches futures and options."),
         False,
         scope=_futures_scope,
-    ),
-    Setting(
-        "futures_minute",
-        "capture",
-        "futures",
-        "minute_enabled",
-        "bool",
-        N_("Futures minute bars"),
-        N_("Off by default. When on, the daily update fetches futures minute bars."),
-        False,
-        scope=_futures_minute_scope,
     ),
     Setting(
         "ingest",

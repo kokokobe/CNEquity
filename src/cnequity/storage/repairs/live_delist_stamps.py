@@ -33,7 +33,8 @@ from cnequity.domain.contracts import contract_fingerprint, dataset_contract
 from cnequity.domain.schemas import with_provenance
 from cnequity.file_lock import lake_mutation_lock
 from cnequity.quality.publication import check_repair_publication
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
+from cnequity.query.parquet_scan import scan_dataset
+from cnequity.storage.repairs.publish import publish_staged
 from cnequity.storage.parquet import StagingWriter, compact_dataset
 from cnequity.storage.read_context import ReadContext
 from cnequity.storage.revisions import RevisionStore
@@ -43,19 +44,20 @@ _BAR_COLUMNS = ("symbol", "trade_date", "open", "high", "low", "close", "volume"
 
 
 def stamped_symbols(
-    context, *, start: date | None = None, end: date | None = None, symbols=None
+    config, context, *, start: date | None = None, end: date | None = None, symbols=None
 ) -> pl.DataFrame:
     """``symbol / asset_type / delist_date`` for the stamps this repair may touch."""
-    if not dataset_has_parquet(context.roots["instruments"], committed=False):
+    try:
+        frame = (
+            scan_dataset(config, "instruments", context=context)
+            .select("symbol", "asset_type", "delist_date")
+            .filter(pl.col("delist_date").is_not_null())
+            .collect()
+        )
+    except FileNotFoundError:
         return pl.DataFrame(
             schema={"symbol": pl.Utf8, "asset_type": pl.Utf8, "delist_date": pl.Date}
         )
-    frame = (
-        scan_parquet_root(context.roots["instruments"], committed=False)
-        .select("symbol", "asset_type", "delist_date")
-        .filter(pl.col("delist_date").is_not_null())
-        .collect()
-    )
     if symbols is not None:
         frame = frame.filter(pl.col("symbol").is_in(list(symbols)))
     if start is not None:
@@ -65,15 +67,18 @@ def stamped_symbols(
     return frame.sort("symbol")
 
 
-def _existing_keys(context, symbols: list[str]) -> pl.DataFrame:
-    if not symbols or not dataset_has_parquet(context.roots["daily_bars"], committed=False):
+def _existing_keys(config, context, symbols: list[str]) -> pl.DataFrame:
+    if not symbols:
         return pl.DataFrame(schema={"symbol": pl.Utf8, "trade_date": pl.Date})
-    return (
-        scan_parquet_root(context.roots["daily_bars"], committed=False)
-        .select("symbol", "trade_date")
-        .filter(pl.col("symbol").is_in(symbols))
-        .collect()
-    )
+    try:
+        return (
+            scan_dataset(config, "daily_bars", context=context)
+            .select("symbol", "trade_date")
+            .filter(pl.col("symbol").is_in(symbols))
+            .collect()
+        )
+    except FileNotFoundError:
+        return pl.DataFrame(schema={"symbol": pl.Utf8, "trade_date": pl.Date})
 
 
 def repair_bars_after_stamp(
@@ -96,7 +101,7 @@ def repair_bars_after_stamp(
     if end < start:
         raise ValueError("end must not be before start")
     context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
-    targets = stamped_symbols(context, start=start, end=end, symbols=symbols)
+    targets = stamped_symbols(config, context, start=start, end=end, symbols=symbols)
     names = sorted(targets["symbol"].to_list())
     report = {
         "applied": False,
@@ -137,7 +142,7 @@ def repair_bars_after_stamp(
 
     with lake_mutation_lock(config.meta_root):
         context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
-        targets = stamped_symbols(context, start=start, end=end, symbols=symbols)
+        targets = stamped_symbols(config, context, start=start, end=end, symbols=symbols)
         names = sorted(targets["symbol"].to_list())
         if not names:
             report.update(rows=0, written_symbols=[])
@@ -163,7 +168,7 @@ def repair_bars_after_stamp(
             # EastMoney's kline does not carry the previous close; the column
             # stays null rather than being copied from today's open.
             fetched = fetched.with_columns(pl.lit(None, dtype=pl.Float64).alias("pre_close"))
-        existing = _existing_keys(context, names)
+        existing = _existing_keys(config, context, names)
         if not existing.is_empty():
             fetched = fetched.join(
                 existing.with_columns(pl.lit(True).alias("_present")),
@@ -182,60 +187,47 @@ def repair_bars_after_stamp(
         )
         run_id = "live-delist-bars-" + uuid4().hex
         store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        store.ensure_current("daily_bars")
-        store.materialize_current("daily_bars")
-        changed: list[Path] = []
-        with TemporaryDirectory(prefix="cne-live-delist-bars-") as directory:
-            staging = Path(directory)
-            StagingWriter(staging).write_batch("daily_bars", run_id, "repair-0", rows)
-            compact_dataset(
-                staging,
-                config.curated_root,
-                "daily_bars",
-                run_id,
-                changed_files=changed,
-                base_root=context.roots["daily_bars"],
-            )
-        publication = check_repair_publication(config, "daily_bars", run_id, changed)
-        contract = dataset_contract("daily_bars")
-        revision = store.commit(
+        published = publish_staged(
+            config,
+            store,
             "daily_bars",
+            rows,
             run_id=run_id,
-            changed_files=changed,
-            schema_version=int(contract["schema_version"]),
-            contract_fingerprint=contract_fingerprint(contract),
             metadata={
                 "reason": "bars_after_unproven_delist_stamp",
                 **{k: v for k, v in report.items() if k != "applied"},
-                "publication_audit": publication["report_path"],
             },
+            partition_col="trade_date",
         )
-        if revision is None:
+        if published is None:
             raise RuntimeError("bars-after-stamp repair produced no revision")
-        report.update(applied=True, revision=revision.revision)
+        report.update(applied=True, revision=published["revision"])
         return report
 
 
-def last_printed(context, symbols: list[str]) -> dict[str, date]:
+def last_printed(config, context, symbols: list[str]) -> dict[str, date]:
     """``symbol -> last positive-volume session`` in the committed lake."""
-    if not symbols or not dataset_has_parquet(context.roots["daily_bars"], committed=False):
+    if not symbols:
         return {}
-    frame = (
-        scan_parquet_root(context.roots["daily_bars"], committed=False)
-        .filter(pl.col("symbol").is_in(symbols) & (pl.col("volume") > 0))
-        .group_by("symbol")
-        .agg(pl.col("trade_date").max())
-        .collect()
-    )
+    try:
+        frame = (
+            scan_dataset(config, "daily_bars", context=context)
+            .filter(pl.col("symbol").is_in(symbols) & (pl.col("volume") > 0))
+            .group_by("symbol")
+            .agg(pl.col("trade_date").max())
+            .collect()
+        )
+    except FileNotFoundError:
+        return {}
     return {row["symbol"]: row["trade_date"] for row in frame.iter_rows(named=True)}
 
 
 def repair_live_delist_stamps(config, *, apply: bool = False, sample: int = 15) -> dict:
     """Clear ``instruments.delist_date`` where a later positive-volume bar exists."""
     context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
-    stamps = stamped_symbols(context)
+    stamps = stamped_symbols(config, context)
     names = sorted(stamps["symbol"].to_list())
-    printed = last_printed(context, names)
+    printed = last_printed(config, context, names)
     clears = {
         row["symbol"]: str(row["delist_date"])
         for row in stamps.iter_rows(named=True)
@@ -254,8 +246,8 @@ def repair_live_delist_stamps(config, *, apply: bool = False, sample: int = 15) 
         return report
     with lake_mutation_lock(config.meta_root):
         context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
-        stamps = stamped_symbols(context)
-        printed = last_printed(context, sorted(stamps["symbol"].to_list()))
+        stamps = stamped_symbols(config, context)
+        printed = last_printed(config, context, sorted(stamps["symbol"].to_list()))
         clears = {
             row["symbol"]: str(row["delist_date"])
             for row in stamps.iter_rows(named=True)
@@ -266,7 +258,7 @@ def repair_live_delist_stamps(config, *, apply: bool = False, sample: int = 15) 
         if not clears:
             return report
         rows = (
-            scan_parquet_root(context.roots["instruments"], committed=False)
+            scan_dataset(config, "instruments", context=context)
             .filter(pl.col("symbol").is_in(list(clears)))
             .collect()
             .with_columns(
@@ -276,35 +268,19 @@ def repair_live_delist_stamps(config, *, apply: bool = False, sample: int = 15) 
         )
         run_id = "live-delist-stamps-" + uuid4().hex
         store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-        store.ensure_current("instruments")
-        store.materialize_current("instruments")
-        changed: list[Path] = []
-        with TemporaryDirectory(prefix="cne-live-delist-stamps-") as directory:
-            staging = Path(directory)
-            StagingWriter(staging).write_batch("instruments", run_id, "repair-0", rows)
-            compact_dataset(
-                staging,
-                config.curated_root,
-                "instruments",
-                run_id,
-                changed_files=changed,
-                base_root=context.roots["instruments"],
-            )
-        publication = check_repair_publication(config, "instruments", run_id, changed)
-        contract = dataset_contract("instruments")
-        revision = store.commit(
+        published = publish_staged(
+            config,
+            store,
             "instruments",
+            rows,
             run_id=run_id,
-            changed_files=changed,
-            schema_version=int(contract["schema_version"]),
-            contract_fingerprint=contract_fingerprint(contract),
             metadata={
                 "reason": "delist_stamp_contradicted_by_bar",
                 **{k: v for k, v in report.items() if k != "applied"},
-                "publication_audit": publication["report_path"],
             },
+            partition_col=None,
         )
-        if revision is None:
+        if published is None:
             raise RuntimeError("live delist stamp repair produced no revision")
-        report.update(applied=True, revision=revision.revision)
+        report.update(applied=True, revision=published["revision"])
         return report

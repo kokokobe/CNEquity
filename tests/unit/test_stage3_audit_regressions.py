@@ -22,7 +22,6 @@ from cnequity.storage.layout import init_data_layout
 from cnequity.storage.lifecycle import LifecycleStore
 from cnequity.storage.revisions import apply_configured_revision_retention
 from cnequity.storage.snapshots import SnapshotStore
-from cnequity.storage.state import StateStore
 from equitylake_core import coverage as cov
 from equitylake_core.catalog import Catalog, copy_catalog
 from equitylake_core.coverage import Coverage
@@ -72,22 +71,6 @@ def _instruments(symbol: str = "600519.SH", list_date: date = date(2001, 8, 27))
         ),
         "instruments",
     )
-
-
-def test_get_missing_dates_expands_multiday_ranges(tmp_path):
-    store = StateStore(tmp_path / "meta")
-    path = tmp_path / "meta" / "state" / "fund_flow.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"missing_ranges": [{"start": "2026-10-12", "end": "2026-10-15"}]}),
-        encoding="utf-8",
-    )
-    assert store.get_missing_dates("fund_flow") == {
-        date(2026, 10, 12),
-        date(2026, 10, 13),
-        date(2026, 10, 14),
-        date(2026, 10, 15),
-    }
 
 
 def test_owed_cells_respect_lake_history_start(tmp_path):
@@ -318,10 +301,11 @@ def test_capture_derive_inputs_uses_explicit_trade_date(tmp_path, monkeypatch):
     assert seen and all(day == target for day in seen)
 
 
-def test_core_registry_and_open_lake_unify_cnequity_onto_equitylake_core(tmp_path):
+def test_core_registry_and_lake_unify_cnequity_onto_equitylake_core(tmp_path):
     from cnequity.domain.core_registry import core_registry, core_spec
     from cnequity.domain.datasets import DATASETS
-    from cnequity.storage.catalog_bridge import open_lake
+    from cnequity.storage.catalog_bridge import lake_root
+    from equitylake_core.lake import Lake
     from equitylake_core.spec import DatasetSpec
 
     reg = core_registry()
@@ -349,7 +333,7 @@ def test_core_registry_and_open_lake_unify_cnequity_onto_equitylake_core(tmp_pat
     init_data_layout(cfg)
     publish_rows(cfg, "daily_bars", _bars(date(2024, 6, 28)), run_id="u1")
 
-    lake = open_lake(cfg)
+    lake = Lake(lake_root(cfg), reg)
     loaded = lake.load("daily_bars", start=date(2024, 6, 1), end=date(2024, 6, 30))
     assert loaded.height == 1
     assert loaded["symbol"].to_list() == ["600519.SH"]
@@ -511,14 +495,16 @@ def test_revision_records_guards_queries_with_lake_read_and_cleans_up(tmp_path, 
         with lake_read(root):
             yield
 
-    monkeypatch.setattr(revision_records, "lake_read", tracked_read)
+    from equitylake_core import catalog_cache
+
+    monkeypatch.setattr(catalog_cache, "lake_read", tracked_read)
     with lake_maintenance(lake_root(cfg)):
         recs = revision_records.records_for(cfg.meta_root)
     assert recs is not None
-    assert recs.pointer("daily_bars") is not None
+    assert recs.current.get("daily_bars") is not None
     assert entered and all(p == lake_root(cfg).resolve() for p in entered)
     revision_records.forget(cfg.meta_root)
-    assert lake_root(cfg).resolve() not in revision_records._readers
+    assert lake_root(cfg).resolve() not in catalog_cache._pool
 
 
 def test_step_compact_folds_whole_dataset_refreshes_into_single_snapshot(tmp_path):

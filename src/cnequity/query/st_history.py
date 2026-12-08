@@ -23,8 +23,7 @@ import polars as pl
 
 from cnequity.config import Config
 from cnequity.domain.canonical import dedupe_by_primary_key
-from cnequity.query.parquet_scan import collect_parquet_root, dataset_has_parquet
-from cnequity.storage.read_context import ReadContext, read_root
+from cnequity.storage.read_context import ReadContext
 
 #: The columns the row digest covers; a table without them cannot be signed.
 ST_HISTORY_DIGEST_COLUMNS = ("symbol", "label", "start_date", "end_date")
@@ -38,12 +37,13 @@ def _config(data_root: Config | str | Path) -> Config:
 
 def _read_curated(config: Config, read_context: ReadContext | None) -> pl.DataFrame | None:
     """Curated interval table, deduped by primary key; ``None`` when it is absent."""
-    root = read_root(config, "st_history", read_context)
-    if not dataset_has_parquet(root, committed=False):
-        return None
+    from cnequity.query.parquet_scan import scan_dataset
+
     try:
-        frame = collect_parquet_root(root, hive=False, committed=False)
+        frame = scan_dataset(config, "st_history", context=read_context, hive=False).collect()
     except (FileNotFoundError, OSError):
+        return None
+    if frame.is_empty():
         return None
     return dedupe_by_primary_key(frame, "st_history")
 

@@ -677,12 +677,12 @@ msgstr "  {value} 个数据集、{value2:,} 行、{value3:.1f} GB（统计于 {v
 msgid "  {value} registered datasets hold no data, as expected for a {profile} lake"
 msgstr "  {value} 个已注册数据集没有数据，符合 {profile} 湖的预期"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid " (%d/%d symbols failed)"
 msgstr "（%d/%d 只证券失败）"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 msgid " (batch failed)"
 msgstr "（整批失败）"
 
@@ -736,7 +736,7 @@ msgstr "，第 {line} 行第 {column} 列"
 msgid " · %s so far"
 msgstr " · 已有 %s"
 
-#: cnequity/orchestrator/worker_pool.py cnequity/progress.py
+#: cnequity/progress.py cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid " · ~%s left"
 msgstr " · 约剩 %s"
@@ -818,17 +818,17 @@ msgstr "%d 字节表格"
 msgid "%s %d/%d %s · %s elapsed%s"
 msgstr "%s %d/%d %s · 已用 %s%s"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "%s %d/%d batches%s · %s rows · %s elapsed%s"
 msgstr "%s %d/%d 批%s · %s 行 · 已用 %s%s"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "%s batch %s failed on serial retry: %s"
 msgstr "%s 批次 %s 串行重试仍失败：%s"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "%s batch %s failed: %s"
 msgstr "%s 批次 %s 失败：%s"
@@ -837,11 +837,6 @@ msgstr "%s 批次 %s 失败：%s"
 #, python-format
 msgid "%s futures file has no contracts"
 msgstr "%s 期货文件无合约"
-
-#: cnequity/file_replace.py
-#, python-format
-msgid "%s is in use by another program and still cannot be replaced after %d attempts. Common causes: Jupyter/DuckDB/polars is reading this data, File Explorer has the folder open, or antivirus/sync software is scanning it. Close the program holding it and run again"
-msgstr "%s 正被其他程序占用，重试 %d 次后仍无法替换。常见原因：Jupyter/DuckDB/polars 正在读取这份数据、资源管理器打开了该目录，或杀毒/同步软件正在扫描。关闭占用的程序后重跑即可"
 
 #: cnequity/diagnostics/report.py
 #, python-format
@@ -858,7 +853,7 @@ msgstr "%s 无公告返回"
 msgid "%s returned no quotes"
 msgstr "%s 无行情返回"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "%s: %d batch(es) in flight; %s last reported progress %s ago (%s)"
 msgstr "%s：%d 个批次在运行；%s 已有 %s 没有报告进度（%s）"
@@ -873,20 +868,10 @@ msgstr "%s 期货 %d 个合约%s"
 msgid "%s: %d in total"
 msgstr "%s 共 %d 条"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "%s: %s symbol(s) over %s..%s → %d batch(es) of up to %d on %d lane(s)"
 msgstr "%s：%s 只证券，区间 %s..%s → %d 批，每批最多 %d 只，%d 路并行"
-
-#: cnequity/domain/http_policy.py
-#, python-format
-msgid "%s: HTTP %s; the shared cooldown has %d seconds left, so no request is sent this time. Wait for a later run; do not switch IPs or delete the cooldown state to probe repeatedly."
-msgstr "%s: HTTP %s；共享冷却剩余 %d 秒，本次不发请求。请等待后续跑；不要换 IP 或删除冷却状态反复探测。"
-
-#: cnequity/domain/http_policy.py
-#, python-format
-msgid "%s: a recovery probe after the cooldown is already running; no request is sent this time."
-msgstr "%s: 冷却后已有一个恢复探测在进行；本次不发请求。"
 
 #: cnequity/cli/_root.py
 #, python-format
@@ -903,12 +888,12 @@ msgstr "%s：已中断"
 msgid "%s: latest %d daily bars"
 msgstr "%s 最近 %d 根日线"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "%s: no batch finished and no worker reported progress for %s; killing the worker pool and retrying %d unfinished batch(es) in-process (stuck: %s). If this recurs, set [orchestrator] tdx_daily_backend = \"thread\"."
 msgstr "%s：已有 %s 没有批次完成，也没有 worker 报告进度；结束 worker 进程池，在当前进程内重跑 %d 个未完成的批次（卡住的批次：%s）。如果反复出现，在 [orchestrator] 里设置 tdx_daily_backend = \"thread\"。"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "%s: thread pool failed (%s); retrying %d batch(es) serially"
 msgstr "%s：线程池出错（%s），改为串行重试 %d 批"
@@ -918,7 +903,7 @@ msgstr "%s：线程池出错（%s），改为串行重试 %d 批"
 msgid "%s: unhandled error"
 msgstr "%s：未处理的错误"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "%s: worker pool broke (likely OOM under load); retrying %d batch(es) serially"
 msgstr "%s：工作进程池崩溃（多半是负载下内存不足），改为串行重试 %d 批"
@@ -3023,10 +3008,6 @@ msgstr "基本面"
 msgid "Futures and options"
 msgstr "期货与期权"
 
-#: cnequity/ops/settings.py
-msgid "Futures minute bars"
-msgstr "期货分钟线"
-
 #: cnequity/diagnostics/source_health.py
 msgid "GFEX website (per-contract daily quotes)"
 msgstr "广期所官网（逐合约日行情）"
@@ -3261,7 +3242,7 @@ msgstr "续跑初始化阶段 %s：%s"
 msgid "Init scope: current trading status and suspensions derived from daily bars; daily bars of symbols delisted inside the window are recovered automatically."
 msgstr "初始化范围：当前交易状态、日线停牌派生；窗口内退市日线自动恢复。"
 
-#: cnequity/orchestrator/engine.py
+#: cnequity/steps/bars/init_recovery.py
 #, python-format
 msgid "Init: recovering %d delisted symbols before daily bars"
 msgstr "初始化：抓日线前先恢复 %d 只退市证券"
@@ -3401,7 +3382,7 @@ msgstr "Instruments（demo 标的范围）"
 msgid "Interrupted"
 msgstr "已中断"
 
-#: cnequity/orchestrator/worker_pool.py
+#: cnequity/steps/bars/worker_pool.py
 #, python-format
 msgid "Interrupted: letting %d %s batch(es) already in flight finish so nothing is half-written; this can take up to one batch's time."
 msgstr "已中断：正在等 %d 个已发出的 %s 批次完成，避免写入一半；最多需要一个批次的时间。"
@@ -3417,11 +3398,6 @@ msgstr "备份名称无效。"
 #: cnequity/ops/catalog.py
 msgid "Invalid directory path."
 msgstr "目录路径无效。"
-
-#: cnequity/cli/backfill_cmds.py
-#, python-brace-format
-msgid "Invalid futures contract {symbol}: {exc}"
-msgstr "非法期货合约 {symbol}: {exc}"
 
 #: cnequity/ops/catalog.py
 msgid "Invalid parameter format."
@@ -3964,10 +3940,6 @@ msgstr "默认关闭。需要你自己的令牌。在这里填写的令牌保存
 #: cnequity/ops/settings.py
 msgid "Off by default. When on, the daily update fetches futures and options."
 msgstr "默认关闭。打开后日更会抓取期货和期权。"
-
-#: cnequity/ops/settings.py
-msgid "Off by default. When on, the daily update fetches futures minute bars."
-msgstr "默认关闭。打开后日更会抓取期货分钟线。"
 
 #: cnequity/ops/settings.py
 msgid "Off by default. When on, the daily update keeps fetching for the current scope."
@@ -4578,11 +4550,6 @@ msgstr "重算派生数据"
 msgid "Rebuild metrics table"
 msgstr "重建度量表"
 
-#: cnequity/cli/schedule_cmds.py
-#, python-brace-format
-msgid "Rebuilt {state} state file(s) that named an earlier revision."
-msgstr "重建了 {state} 个仍指向旧修订的状态文件。"
-
 #: cnequity/ops/catalog.py
 msgid "Recompute backup file digests and check for missing or corrupt files and manifest mismatches."
 msgstr "重新计算备份文件摘要，检查缺失、损坏与清单一致性。"
@@ -4735,17 +4702,24 @@ msgid "Replace complete index snapshots using their actual file dates; retain ol
 msgstr "按文件实际日期替换完整指数快照，保留旧版本。"
 
 #: cnequity/cli/repair_cmds.py
+msgid ""
+"Replace stored THS daily_bars rows that the session's saved Sina quotes contradict.\n"
+"\n"
+"THS can serve a bar that stops mid-session hours after the close. Each contradicted bar is\n"
+"fetched again and replaced only when it now matches Sina's close and volume."
+msgstr ""
+"替换已存的、与当天存下的新浪行情对不上的同花顺 daily_bars 行。\n"
+"\n"
+"同花顺在收盘后几个小时内可能仍给出停在盘中的日线。每一行对不上的日线都会重新获取，\n"
+"只有新取到的收盘价和成交量与新浪一致时才替换。"
+
+#: cnequity/cli/repair_cmds.py
 msgid "Replace verified whole rows and publish a retained revision."
 msgstr "核验后替换整行并发布新版本，保留旧版。"
 
 #: cnequity/cli/repair_cmds.py
 msgid "Replace whole membership history within the reviewed range; retain official dated weights and old revisions."
 msgstr "替换已核验区间的完整成分历史，保留官方带日期权重及旧版本。"
-
-#: cnequity/storage/atomic.py
-#, python-format
-msgid "Replacing %s failed and the original could not be restored; it is kept intact at %s. Close the program holding it, then rename it back to %s to recover"
-msgstr "替换 %s 失败，且未能还原原数据；原数据完整保存在 %s。关闭占用的程序后，把它改名回 %s 即可恢复"
 
 #: cnequity/cli/repair_cmds.py
 msgid "Replay official listing events for an additional date; repeatable and usable before a stock has daily bars."
@@ -4946,15 +4920,6 @@ msgstr "用交易所历史价格、通达信和东财复查价格冲突；只有
 #, python-brace-format
 msgid "Revision retention did not finish: {error}. Published data is unchanged; the next backfill or daily run tries again."
 msgstr "旧版本清理没有完成：{error}。已经发布的数据没有改动，下一次回补或日更会再试。"
-
-#: cnequity/cli/schedule_cmds.py
-msgid "Revision sweep"
-msgstr "清理中断的提交"
-
-#: cnequity/cli/schedule_cmds.py
-#, python-brace-format
-msgid "Revision sweep failed: {exc}"
-msgstr "清理中断的提交失败：{exc}"
 
 #: cnequity/cli/setup_cmds.py
 msgid "Rewrite a full config to extend the built-in defaults, keeping only the settings that differ; lists every setting whose behaviour would change."
@@ -6157,11 +6122,6 @@ msgstr "范围仍在配置文件里：交易所 {exchanges}，{options}，大商
 
 #: cnequity/ops/settings.py
 #, python-brace-format
-msgid "The scope stays in the config file: products {products}, contracts {contracts}, limit {limit}."
-msgstr "范围仍在配置文件里：品种 {products}，合约 {contracts}，上限 {limit}。"
-
-#: cnequity/ops/settings.py
-#, python-brace-format
 msgid "The scope stays in the config file: {scope}, frequencies {freqs}{extra}."
 msgstr "范围仍在配置文件里：{scope}，频率 {freqs}{extra}。"
 
@@ -6576,11 +6536,6 @@ msgstr "用法："
 msgid "Use Streamable HTTP instead, listening on /mcp. For clients that only accept a remote URL (such as ChatGPT), used with a tunnel."
 msgstr "改用 Streamable HTTP，在 /mcp 上监听。给只接远程 URL 的客户端（如 ChatGPT）配合隧道使用。"
 
-#: cnequity/cli/backfill_cmds.py
-#, python-brace-format
-msgid "Use a standard futures contract code: {symbol}"
-msgstr "请使用标准期货合约代码：{symbol}"
-
 #: cnequity/cli/repair_cmds.py
 msgid "Use issuer implementation announcements only (reviewed list, CNINFO, BSE); unmatched events stay gaps and Baostock is not queried."
 msgstr "只用发行人实施公告（已审清单、巨潮、北交所）；匹配不到的事件保留为缺口，不请求 Baostock。"
@@ -6844,8 +6799,8 @@ msgid "With --runs: number of consecutive trading days required (default 20)."
 msgstr "配合 --runs：要求连续多少个交易日（默认 20）。"
 
 #: cnequity/cli/run_cmds.py
-msgid "With --stale-only: refetch only snapshot datasets; historical datasets are filled by date in the next daily update."
-msgstr "配合 --stale-only：只重抓 snapshot 类数据集；历史类留给下一次日更按日期补。"
+msgid "With --stale-only: refetch only snapshot datasets, plus historical datasets of weekly groups that missed their due run; other historical datasets are filled by date in the next daily update."
+msgstr "配合 --stale-only：只重抓 snapshot 类数据集，外加错过了本周应跑日的每周组历史类数据集；其余历史类留给下一次日更按日期补。"
 
 #: cnequity/cli/consume_cmds.py
 #, python-brace-format
@@ -7249,10 +7204,6 @@ msgstr "基金上市日期"
 msgid "futures_continuous must be recomputed in full and does not support --start / --end"
 msgstr "futures_continuous 必须全量重算，不支持 --start / --end"
 
-#: cnequity/orchestrator/backfill_request.py
-msgid "futures_minute_bars can only collect a recent window and cannot request history by --start / --end"
-msgstr "futures_minute_bars 只能采集近期窗口，不能按 --start / --end 请求历史"
-
 #: cnequity/cli/quality_cmds.py
 msgid "gaps inside the range"
 msgstr "区间内缺口"
@@ -7353,10 +7304,6 @@ msgstr "由 CNE_CONFIG 指定"
 msgid "no audit records, quality cannot be proven (add --full to audit now)"
 msgstr "没有审计记录，质量证明不了（加 --full 立即审计）"
 
-#: cnequity/ops/settings.py
-msgid "no contracts listed"
-msgstr "未列合约"
-
 #: cnequity/cli/backfill_cmds.py
 msgid "no daily bars"
 msgstr "无日线"
@@ -7368,10 +7315,6 @@ msgstr "未指定频率"
 #: cnequity/research/packs.py
 msgid "no historical ST receipt covering the whole universe"
 msgstr "没有覆盖整个股票池的历史 ST 收据"
-
-#: cnequity/ops/settings.py
-msgid "no products listed"
-msgstr "未列品种"
 
 #: cnequity/diagnostics/preflight.py
 #, python-format

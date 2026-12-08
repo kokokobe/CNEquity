@@ -1,9 +1,9 @@
 """Where a lake's disk space goes, and how much deleting each part would free.
 
-File sizes overstate what a deletion frees. A lake snapshot and a rehearsal
-copy are clones of the lake's files (``file_copy`` uses APFS ``clonefile``, or
-a ``FICLONE`` reflink on Linux file systems that support it)
-and share their blocks; a hard-linked file frees nothing until its last link
+File sizes overstate what a deletion frees. Older lake snapshots and
+rehearsal copies are clones of the lake's files (APFS ``clonefile``, or a
+``FICLONE`` reflink on Linux file systems that support it) and share their
+blocks; a hard-linked file frees nothing until its last link
 goes. Adding up ``st_size`` (what ``du`` does, near enough) reported 99 GB for
 two rehearsal copies that freed under 7 GB.
 
@@ -190,12 +190,13 @@ def _lake_file_states(config) -> tuple[dict[str, str], dict[str, Any]] | None:
     ``None`` without a catalog whose layout this code reads.
     """
     from cnequity.storage.catalog_bridge import FILE_GRACE_HOURS, lake_root
-    from equitylake_core.catalog import CATALOG_FILE, KNOWN_METADATA_FORMATS, METADATA, Catalog
+    from equitylake_core.catalog import CATALOG_FILE, KNOWN_METADATA_FORMATS, METADATA
+    from equitylake_core.catalog_cache import reading
 
     root = lake_root(config)
     if not (root / CATALOG_FILE).is_file():
         return None
-    with Catalog(root, read_only=True) as catalog:
+    with reading(root) as catalog:
         if catalog.metadata_format() not in KNOWN_METADATA_FORMATS:
             return None
         data_path = str(

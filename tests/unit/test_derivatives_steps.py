@@ -15,7 +15,6 @@ from cnequity.config import Config
 from cnequity.datasets.derivatives.cffex import parse_daily_csv
 from cnequity.derive.derivative_contracts import build_futures_contracts, build_option_contracts
 from cnequity.domain.datasets import is_dataset_enabled
-from cnequity.query.parquet_scan import root_parquet_files
 from cnequity.run_scope import set_backfill, set_run_flags
 from cnequity.sources.futures_exchange import ExchangeDay, FuturesDayUnavailable
 from cnequity.steps import derivatives
@@ -431,7 +430,6 @@ def test_quarantined_ine_row_remains_owed_after_accepted_rows_publish(cfg):
 
 def test_pre_ine_route_receipt_requires_refresh_only_for_2018_shf_futures(cfg):
     from cnequity.domain.schemas import with_provenance
-    from cnequity.storage.atomic import write_json_atomic
     from cnequity.storage.derivative_evidence import (
         PRE_2004_ARCHIVE_PARSER,
         PRE_INE_2018_ROUTE_PARSER,
@@ -440,6 +438,7 @@ def test_pre_ine_route_receipt_requires_refresh_only_for_2018_shf_futures(cfg):
         record_session,
         session_matches,
     )
+    from equitylake_core.files import write_json_atomic
 
     for day, exchange, valid in [
         (date(2018, 3, 26), "SHF", False),
@@ -501,13 +500,12 @@ def test_new_partial_reference_does_not_erase_historical_exact_dates():
 def test_cli_backfill_publishes_contracts_and_derivatives_even_on_weekend(cfg, reader, monkeypatch):
     from click.testing import CliRunner
 
-    import cnequity.orchestrator.engine as engine
     from cnequity.cli import backfill_cmds
     from cnequity.cli.main import cli
-    from cnequity.storage.read_context import read_root
+    from cnequity.query.parquet_scan import dataset_files
 
     monkeypatch.setattr(backfill_cmds, "_cfg", lambda _: cfg)
-    monkeypatch.setattr(engine, "shanghai_today", lambda: date(2026, 9, 27))
+    monkeypatch.setattr("cnequity.query.calendar.shanghai_today", lambda: date(2026, 9, 27))
     result = CliRunner().invoke(
         cli,
         [
@@ -523,8 +521,8 @@ def test_cli_backfill_publishes_contracts_and_derivatives_even_on_weekend(cfg, r
     )
     assert result.exit_code == 0, result.output
     assert '"followup"' in result.output
-    assert root_parquet_files(read_root(cfg, "futures_contracts"))
-    assert root_parquet_files(read_root(cfg, "futures_continuous"))
+    assert dataset_files(cfg, "futures_contracts")
+    assert dataset_files(cfg, "futures_continuous")
 
 
 def test_exchange_scope_also_limits_reference_requests(cfg, reader, monkeypatch):

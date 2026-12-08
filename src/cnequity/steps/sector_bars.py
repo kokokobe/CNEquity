@@ -16,9 +16,10 @@ from datetime import date, timedelta
 from cnequity.config import Config
 from cnequity.orchestrator.outcomes import SourceUnavailableError
 from cnequity.orchestrator.registry import register_step
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.run_scope import backfill_of, run_flags_of
 from cnequity.steps.http_common import write_fetched
-from cnequity.storage.atomic import replace_with_retry
+from equitylake_core.files import replace_with_retry
 
 # Board kline history depth for `cne backfill sector_bars` (~1y+ slack).
 _SECTOR_BARS_BACKFILL_DAYS = 400
@@ -344,9 +345,7 @@ def resource_sector_bars_ths_official(
         fetch_sector_bars,
         fetch_sector_catalog,
     )
-    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
     from cnequity.domain.market_time import shanghai_today
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
     from cnequity.sources.ths_official import SOURCE as THS_SOURCE
     from cnequity.sources.ths_official import client_from_config
     from cnequity.steps.http_common import write_fetched
@@ -367,11 +366,10 @@ def resource_sector_bars_ths_official(
         # Only boards the lake already tracks. The upstream lists 710 and the
         # lake carries 432; adopting the rest would widen the dataset on the
         # quiet, which is a separate decision from re-sourcing what it has.
-        root = config.curated_root / "sector_bars"
-        if dataset_has_parquet(root):
+        if has_dataset(config, "sector_bars"):
             known = (
-                dedupe_lazy_by_primary_key(
-                    scan_parquet_root(root, partition_col="trade_date"), "sector_bars"
+                scan_dataset(
+                    config, "sector_bars", partition_col="trade_date", canonical="sector_bars"
                 )
                 .select("sector_code")
                 .unique()

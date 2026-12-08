@@ -184,10 +184,9 @@ def _read(
 
 def _lake_has_data(config: Config) -> bool:
     """Whether any dataset has published rows."""
-    from cnequity.query.parquet_scan import dataset_has_parquet
-    from cnequity.storage.locator import logical_root
+    from cnequity.query.parquet_scan import has_dataset
 
-    return any(dataset_has_parquet(logical_root(config, spec)) for spec in DATASETS.values())
+    return any(has_dataset(config, name) for name in DATASETS)
 
 
 def _live_only(config: Config, tool: str, reason: str) -> None:
@@ -689,12 +688,11 @@ def _configure_sql_connection(con: Any, config: Config) -> None:
     ``read_only=True`` protects the DuckDB catalog, not the host filesystem:
     DuckDB SELECT table functions can still read local files or fetch remote
     resources.  The views created by :func:`views_connection` read only the
-    directories :func:`view_read_roots` names — committed generations under
-    ``meta/revisions/data``, plus the logical root of a dataset that has no
-    pointer yet — so make those the sole allowed directories and disable all
-    other external access before locking the settings. Nothing else under
-    ``meta`` is reachable, and neither is the mutable ``curated/`` candidate
-    tree of a dataset that already publishes generations.
+    directories :func:`view_read_roots` names — a lake's catalog data
+    directory, or each dataset's folder when there is no catalog — so make
+    those the sole allowed directories and disable all other external access
+    before locking the settings. Nothing under ``meta`` is reachable, and on a
+    lake neither are its ``curated/`` and ``derived/`` folders.
     """
     from cnequity.query.views import view_read_roots
 

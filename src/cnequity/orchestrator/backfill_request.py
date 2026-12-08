@@ -25,7 +25,7 @@ from cnequity.i18n import _
 
 #: Fetched from exchange files with the derivatives switches turned on.
 DERIVATIVE_DATASETS = frozenset(
-    {"futures_bars", "option_bars", "futures_contracts", "option_contracts", "futures_minute_bars"}
+    {"futures_bars", "option_bars", "futures_contracts", "option_contracts"}
 )
 
 
@@ -70,6 +70,7 @@ REPAIRS: dict[str, RepairMode] = {
     # BigQMT 桥修复模式：补 Sina 行的成交额 / 补缺失的北交所日线。
     "qmt-amount": RepairMode("daily_bars", "qmt-amount-repair", {"qmt_amount_repair": True}),
     "qmt-bars": RepairMode("daily_bars", "qmt-bars-repair", {"qmt_bars_repair": True}),
+    "ths-bars": RepairMode("daily_bars", "ths-bar-repair", {"ths_bar_repair": True}),
     "valuation-outage": RepairMode(
         "valuation_metrics", "fill-em-outage", {"valuation_fill_em_outage": True}
     ),
@@ -112,6 +113,12 @@ def _listed(names: list[str]) -> str:
 
 def validate(request: BackfillRequest) -> None:
     """Raise :class:`BackfillRequestError` when the request cannot run."""
+    from cnequity.domain.datasets import RETIRED_STEPS
+
+    if request.dataset in RETIRED_STEPS:
+        raise BackfillRequestError(
+            f"{request.dataset} is no longer fetched: {RETIRED_STEPS[request.dataset]}"
+        )
     spec = _spec(request)
     if request.repair is not None:
         mode = REPAIRS[request.repair]
@@ -164,13 +171,7 @@ def validate(request: BackfillRequest) -> None:
                     "Derivatives debts are retried persistently by the daily update; give --start / --end to repair a historical range"
                 )
             )
-        if request.dataset == "futures_minute_bars" and (request.start or request.end):
-            raise BackfillRequestError(
-                _(
-                    "futures_minute_bars can only collect a recent window and cannot request history by --start / --end"
-                )
-            )
-        if request.symbols is not None and request.dataset != "futures_minute_bars":
+        if request.symbols is not None:
             raise BackfillRequestError(
                 _(
                     "Derivatives daily bars are fetched from exchange files; use --exchange, --symbols is not supported"

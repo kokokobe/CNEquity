@@ -12,7 +12,6 @@ from cnequity.domain.symbols import (
     split_by_quote_source,
 )
 from cnequity.orchestrator.registry import register_step
-from cnequity.orchestrator.worker_pool import fetch_daily_bars_parallel
 from cnequity.quality.audit import persist_step_findings
 from cnequity.run_scope import backfill_of, run_flags_of
 from cnequity.steps.bars import (
@@ -21,10 +20,13 @@ from cnequity.steps.bars import (
     bar_scope,
     finish,
     qmt,
+    gapfill,
     sina_bars,
     tip_fetch,
     turnover,
 )
+from cnequity.steps.bars.init_recovery import recover_init_delisted_bars
+from cnequity.steps.bars.worker_pool import fetch_daily_bars_parallel
 from cnequity.steps.common import (
     DailyBarOwnership,
     classify_daily_bar_ownership,
@@ -44,6 +46,7 @@ from cnequity.storage.fund_no_print import approved_no_print_keys
     group="core",
     depends_on=["instruments", "corporate_actions"],
     requires_workers=True,
+    init_prelude=recover_init_delisted_bars,
 )
 def step_daily_bars(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     issues: list[dict] = []
@@ -72,6 +75,7 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
         bar_scope._reject_unfinished_daily_bar_window(config, end)
         spans = bar_scope._instrument_spans(config)
         bar_universe = bar_scope._placeholder_bar_universe(config, spans)
+        probe_funds = bar_scope._probe_undated_funds(config, spans, bar_universe)
         metadata = instrument_metadata(config)
         evidence = load_negative_evidence(config, "daily_bars", metadata=metadata)
         remaining: list[tuple[str, list[str], date, date]] = []
@@ -124,6 +128,7 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
                 spec_start,
                 spec_end,
                 bar_universe=bar_universe,
+                probe_undated_funds=probe_funds,
                 trading_status=status,
                 trading_sessions=sessions,
                 negative_evidence=evidence,
@@ -287,6 +292,11 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
             config, start, end, run_id, backfill_of(config).symbol_list()
         )
 
+    if run_flags_of(config).ths_bar_repair:
+        return gapfill.repair_unfinished_ths_bars(
+            config, start, end, run_id, backfill_of(config).symbol_list()
+        )
+
     if run_flags_of(config).bse_tip_repair:
         if start != end:
             raise RuntimeError("BSE tip repair requires a one-session daily_bars window")
@@ -346,12 +356,14 @@ def _step_daily_bars(config: Config, trade_date: date, run_id: str, context: dic
         symbols = list(dict.fromkeys([*symbols, *(row["symbol"] for row in discovered)]))
     redo = backfill_of(config).redo if backfill_of(config).active else "gaps"
     metadata = instrument_metadata(config)
+    bar_universe = bar_scope._placeholder_bar_universe(config, spans)
     ownership = classify_daily_bar_ownership(
         symbols,
         spans,
         start,
         end,
-        bar_universe=bar_scope._placeholder_bar_universe(config, spans),
+        bar_universe=bar_universe,
+        probe_undated_funds=bar_scope._probe_undated_funds(config, spans, bar_universe),
         trading_status=load_curated_trading_status(
             config,
             start=start,

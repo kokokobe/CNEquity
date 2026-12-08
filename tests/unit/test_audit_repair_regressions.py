@@ -67,9 +67,9 @@ def test_scoped_full_audit_reads_changed_partitions_but_checks_foreign_keys_glob
     ).write_parquet(other)
 
     findings = audit_curated_dataset(
+        config,
         "regulatory_events",
         "event_date",
-        root,
         date(2026, 1, 2),
         full=True,
         partitions=frozenset({"event_date=2026"}),
@@ -85,7 +85,7 @@ def test_lake_findings_scope_skips_datasets_outside_it(tmp_path, monkeypatch):
 
     seen = []
 
-    def record(dataset, *args, partitions=None, **kwargs):
+    def record(config, dataset, *args, partitions=None, **kwargs):
         seen.append((dataset, partitions))
         return []
 
@@ -119,7 +119,7 @@ def test_source_label_check_reads_only_scoped_datasets(tmp_path, monkeypatch):
     import cnequity.quality.cross_checks as checks
 
     seen = []
-    monkeypatch.setattr(checks, "dataset_has_parquet", lambda root: seen.append(root.name))
+    monkeypatch.setattr(checks, "has_dataset", lambda config, dataset, **kw: seen.append(dataset))
     checks.undeclared_source_findings(Config(data_root=tmp_path), {"daily_bars"})
     assert seen == ["daily_bars"]
 

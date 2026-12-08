@@ -8,17 +8,13 @@ import polars as pl
 import pytest
 
 from cnequity.config.loader import Config
-from cnequity.storage.catalog_bridge import (
-    REVISIONS_TABLE,
-    catalog_is_current,
-    lake_root,
-    retained_snapshots,
-    revision_snapshot,
-)
+from cnequity.meta_layout import lake_dir
+from cnequity.storage.catalog_bridge import catalog_is_current, lake_root, plan_retention
 from cnequity.storage.lake_write import DatasetPublish, LakeWrite
 from cnequity.storage.revisions import RevisionStore
-from equitylake_core.catalog import Catalog
+from equitylake_core.catalog import REVISIONS_TABLE, Catalog
 from equitylake_core.extensions import ExtensionUnavailableError
+from equitylake_core.records import revision_snapshot
 from equitylake_core.write import Write, WriteRejected
 
 FETCHED = datetime(2024, 3, 1, tzinfo=timezone.utc)
@@ -155,7 +151,7 @@ def test_a_changed_partition_publishes_into_the_catalog_and_nothing_else_moves(c
         snapshot = lake.snapshot()
         assert revision_snapshot(lake, "daily_bars", receipt.revision_id) == (snapshot, True)
         assert lake.data_files("daily_bars", snapshot) is not None
-        assert snapshot in retained_snapshots(lake, keep=1, held=set())
+        assert snapshot in plan_retention(lake, keep=1, held=set()).keep
 
 
 def test_a_refused_check_publishes_nothing_and_keeps_the_checkout(cfg):
@@ -266,12 +262,12 @@ def test_a_write_planned_before_another_publish_is_refused_though_its_checkout_i
 
 
 def test_a_scope_may_publish_a_dataset_twice_and_takes_no_lock_while_it_reads(cfg):
-    from cnequity.file_lock import lake_mutation_lock
     from cnequity.storage.lake_write import planned_on
+    from equitylake_core.lock import lake_mutation_lock
 
     with planned_on(cfg):
         # Nothing holds the lake lock while the writer reads and computes.
-        with lake_mutation_lock(cfg.meta_root, blocking=False):
+        with lake_mutation_lock(lake_dir(cfg.meta_root), blocking=False):
             pass
         for run_id, close in (("one", 1.0), ("two", 2.0)):
             with LakeWrite(cfg, run_id) as write:
@@ -326,9 +322,6 @@ def test_a_publish_does_not_recreate_a_removed_state_directory(cfg):
         _replace(january, _bars(date(2024, 1, 2), {"600000.SH": 10.5}))
         write.publish({"daily_bars": PUBLISH})
 
-    assert not state.exists()
-    store = RevisionStore(cfg.meta_root, cfg.curated_root)
-    assert store.sweep(apply=True)["state_synced"] == []
     assert not state.exists()
 
 

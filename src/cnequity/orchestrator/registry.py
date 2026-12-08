@@ -4,9 +4,11 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
+from typing import Any
 
 from cnequity.config import Config
 from cnequity.domain.datasets import DATASETS
+from equitylake_core.market import Calendar
 
 StepFn = Callable[[Config, date, str, dict], dict]
 
@@ -39,6 +41,13 @@ class StepEntry:
     # generation for derived ones). Empty for steps that only check or
     # publish, such as ``compact`` and ``audit``.
     outputs: tuple[str, ...] = ()
+    # A retry of this step's failed batches reruns only the symbols those
+    # batches held (``context["_retry_symbols"]``) instead of its whole scope.
+    retries_by_symbol: bool = False
+    # Called as ``init_prelude(engine, run_id, trade_date, context)`` before
+    # the step runs in a first build (``init``), to settle what the step
+    # itself must not have to (for daily bars, delisted-symbol recovery).
+    init_prelude: Callable[[Any, str, date, dict], Any] | None = None
 
 
 STEP_REGISTRY: OrderedDict[str, StepEntry] = OrderedDict()
@@ -58,6 +67,8 @@ def register_step(
     requires_workers: bool = False,
     input_datasets: tuple[str, ...] = (),
     outputs: tuple[str, ...] | None = None,
+    retries_by_symbol: bool = False,
+    init_prelude: Callable[[Any, str, date, dict], Any] | None = None,
 ) -> Callable[[StepFn], StepFn]:
     """Register a step under *name*.
 
@@ -90,10 +101,30 @@ def register_step(
             requires_workers=requires_workers,
             input_datasets=input_datasets,
             outputs=resolved_outputs,
+            retries_by_symbol=retries_by_symbol,
+            init_prelude=init_prelude,
         )
         return fn
 
     return decorator
+
+
+_calendar_factory: Callable[[Config], Calendar] | None = None
+
+
+def register_calendar(factory: Callable[[Config], Calendar]) -> None:
+    """Set the market calendar the job engine uses when it is given none.
+
+    The market registers it beside its steps (importing ``cnequity.steps``).
+    """
+    global _calendar_factory
+    _calendar_factory = factory
+
+
+def market_calendar(config: Config) -> Calendar:
+    if _calendar_factory is None:
+        raise RuntimeError("no market calendar registered; import the market's steps first")
+    return _calendar_factory(config)
 
 
 def get_step(name: str) -> StepEntry:

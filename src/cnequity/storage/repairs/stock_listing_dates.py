@@ -10,26 +10,26 @@ import polars as pl
 
 from cnequity.datasets.instruments.cninfo_listings import IPO_CALENDAR_URL, parse_listing_calendar
 from cnequity.datasets.instruments.list_dates import _fill_list_dates
-from cnequity.domain.http_policy import record_http_response
-from cnequity.domain.rate_limit import source_request
-from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-from cnequity.storage.atomic import write_json_atomic
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.storage.lake_write import planned_on
 from cnequity.storage.raw_archive import RawPayloadArchive
 from cnequity.storage.read_context import ReadContext
 from cnequity.storage.repairs.publish import publish_staged
 from cnequity.storage.revisions import RevisionStore
+from equitylake_core.files import write_json_atomic
+from equitylake_core.http_policy import record_http_response
+from equitylake_core.rate_limit import source_request
 
 
-def _unknown_traded(context):
-    catalog = scan_parquet_root(context.roots["instruments"], committed=False).collect()
+def _unknown_traded(config, context):
+    catalog = scan_dataset(config, "instruments", context=context).collect()
     missing = catalog.filter(
         pl.col("asset_type").is_in(["stock", "cdr"]) & pl.col("list_date").is_null()
     )
-    if not dataset_has_parquet(context.roots["daily_bars"], committed=False):
+    if not has_dataset(config, "daily_bars", context=context):
         return missing, {}
     traded = (
-        scan_parquet_root(context.roots["daily_bars"], committed=False)
+        scan_dataset(config, "daily_bars", context=context)
         .filter(pl.col("symbol").is_in(missing["symbol"].to_list()) & (pl.col("volume") > 0))
         .group_by("symbol")
         .agg(pl.col("trade_date").min())
@@ -51,9 +51,9 @@ def repair_stock_listing_dates(
     if refresh_sources and not config.sources.get("cninfo", False):
         raise ValueError("cninfo source disabled")
     context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
-    if not dataset_has_parquet(context.roots["instruments"], committed=False):
+    if not has_dataset(config, "instruments", context=context):
         return {"applied": False, "rows": 0, "failures": []}
-    _, first = _unknown_traded(context)
+    _, first = _unknown_traded(config, context)
     days = (
         sorted(requested) + sorted(set(first.values()) - requested)[: max_sessions - len(requested)]
     )
@@ -101,7 +101,7 @@ def repair_stock_listing_dates(
     # the independently dated 'listed' event supplies the fact.
     with planned_on(config) if apply else nullcontext():
         context = ReadContext.capture(config, ("instruments", "daily_bars"), {})
-        missing, first = _unknown_traded(context)
+        missing, first = _unknown_traded(config, context)
         missing_symbols = set(missing["symbol"].to_list())
         fills = {
             symbol: day
@@ -144,7 +144,6 @@ def repair_stock_listing_dates(
             "instruments",
             rows,
             run_id=run_id,
-            base_root=context.roots["instruments"],
             metadata={
                 "reason": "confirmed_ipo_listing_dates",
                 **report,

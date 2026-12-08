@@ -5,8 +5,8 @@ ten repairs imported. Because ``RevisionStore.commit`` read a change made only
 of deleted partitions as "unchanged", it also rewrote an untouched partition to
 force the publish; ``commit`` now takes the deleted partitions directly.
 
-A repair reads the published rows where they are (``repair_root``), and the
-publish reads one partition at a time from the lake catalog and checks out
+A repair reads the published rows by name (``query.parquet_scan.scan_dataset``),
+and the publish reads one partition at a time from the lake catalog and checks out
 only the partitions it changes.
 """
 
@@ -26,33 +26,16 @@ from cnequity.storage.revisions import RevisionStore
 logger = logging.getLogger(__name__)
 
 
-def repair_root(
-    config: Config, store: RevisionStore, dataset: str, *, register: bool
-) -> Path | None:
-    """The root a repair scans for *dataset*'s published rows, or ``None`` without data.
-
-    Scan it with ``scan_parquet_root``: it may name a revision that has no
-    directory, so it must not be walked.
-    """
-    from cnequity.query.parquet_scan import dataset_has_parquet
-    from cnequity.storage.read_context import read_root
-
-    root = Path(read_root(config, dataset))
-    return root if dataset_has_parquet(root, committed=False) else None
-
-
 def scan_published(config: Config, dataset: str, **filters) -> pl.LazyFrame | None:
     """A scan of *dataset*'s published rows wherever they live, or ``None`` without data.
 
-    *filters* are ``scan_parquet_root``'s (``partition_col``, ``symbols``, ...).
+    *filters* are ``scan_dataset``'s (``partition_col``, ``symbols``, ...).
     """
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
-    from cnequity.storage.read_context import read_root
+    from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
-    root = Path(read_root(config, dataset))
-    if not dataset_has_parquet(root, committed=False):
+    if not has_dataset(config, dataset):
         return None
-    return scan_parquet_root(root, committed=False, **filters)
+    return scan_dataset(config, dataset, **filters)
 
 
 class PartitionRewrite:
@@ -224,7 +207,6 @@ def publish_staged(
     rows: pl.DataFrame,
     *,
     run_id: str,
-    base_root: Path,
     metadata: dict,
     batch: str = "repair-0",
     partition_col: str | None = "trade_date",
@@ -240,8 +222,7 @@ def publish_staged(
     nothing.
 
     Only the partitions the rows fall into are checked out of the lake
-    catalog. *base_root* is the committed root the repair planned from; the
-    merge reads the checkout instead.
+    catalog, and the merge reads that checkout.
     """
     from tempfile import TemporaryDirectory
 
@@ -251,6 +232,7 @@ def publish_staged(
     from cnequity.storage.lake_record import require_writable_lake
     from cnequity.storage.lake_write import DatasetPublish, LakeWrite
     from cnequity.storage.parquet import StagingWriter, compact_dataset
+    from cnequity.storage.staged_rows import staged_rows_for
 
     require_writable_lake(config)
     contract = dataset_contract(dataset)
@@ -274,6 +256,7 @@ def publish_staged(
                 changed_files=changed,
                 base_root=checkout.root,
                 out_root=checkout.layer_root,
+                staged_rows=staged_rows_for(dataset),
             )
             files = [path for found in checkout.changed().values() for path in found]
             if not files:

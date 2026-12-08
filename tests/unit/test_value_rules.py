@@ -77,7 +77,6 @@ def test_bar_kind_is_one_of_the_two_rule_sets():
     assert {name for name, kind in kinds.items() if kind == "derivative"} == {
         "futures_bars",
         "option_bars",
-        "futures_minute_bars",
         "futures_continuous",
     }
 
@@ -214,13 +213,7 @@ def test_the_audit_names_stored_placeholders_instead_of_failing(tmp_path):
     from cnequity.quality.dataset_checks import audit_curated_dataset
 
     cfg, store = _bond_lake(tmp_path)
-    findings = audit_curated_dataset(
-        "convertible_bond_bars",
-        "trade_date",
-        store.current_root("convertible_bond_bars"),
-        DAY,
-        full=True,
-    )
+    findings = audit_curated_dataset(cfg, "convertible_bond_bars", "trade_date", DAY, full=True)
     by_check = {f["check"]: f for f in findings}
     assert "schema_contract" not in by_check
     assert by_check["stored_value_placeholders"]["fields"]["open"] == 1

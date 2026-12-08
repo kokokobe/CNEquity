@@ -8,6 +8,7 @@ from datetime import date
 import polars as pl
 
 from cnequity.domain.action_sessions import effective_session
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 
 SOURCE = "derived_fund_actions"
 
@@ -147,10 +148,7 @@ def apply_fund_share_factors(
 ) -> tuple[pl.DataFrame, list[dict]]:
     """Rebuild each touched fund from full raw history before selecting its slice."""
     from cnequity.derive.adj_factors import _action_terms
-    from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
     from cnequity.storage.instrument_catalog import load_curated_instruments
-    from cnequity.storage.read_context import read_root
 
     if out.is_empty():
         return out, []
@@ -179,25 +177,28 @@ def apply_fund_share_factors(
     symbols = sorted(set(symbols) & set(action_symbols))
     if not symbols:
         return out, []
-    root = read_root(config, "daily_bars", read_context)
     bars = (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                root, partition_col="trade_date", symbols=symbols, traded_only=True, committed=False
-            ),
+        scan_dataset(
+            config,
             "daily_bars",
+            context=read_context,
+            partition_col="trade_date",
+            symbols=symbols,
+            traded_only=True,
+            canonical="daily_bars",
         )
         .select("symbol", "trade_date", "close")
         .collect()
     )
     if bars.is_empty():
         return out, []
-    stored_root = read_root(config, "adj_factors", read_context)
     stored = (
-        scan_parquet_root(stored_root, partition_col="trade_date", symbols=symbols, committed=False)
+        scan_dataset(
+            config, "adj_factors", context=read_context, partition_col="trade_date", symbols=symbols
+        )
         .filter(pl.col("adjust_type") == "hfq")
         .collect()
-        if dataset_has_parquet(stored_root, committed=False)
+        if has_dataset(config, "adj_factors", context=read_context)
         else pl.DataFrame()
     )
     corrected = []

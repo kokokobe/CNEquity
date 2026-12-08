@@ -44,6 +44,7 @@ from cnequity.quality.failover import (
     snapshot_corporate_actions_backup,
     snapshot_corporate_actions_tdx_backup,
 )
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.run_scope import backfill_of, run_flags_of, set_backfill
 from cnequity.steps.common import (
     fetch_incremental_daily,
@@ -515,14 +516,12 @@ def _heal_unrecorded_ex_events(config: Config, trade_date: date, run_id: str, ra
 
 def _previous_closes(config: Config, trade_date: date, symbols: list[str]) -> dict[str, float]:
     """Each symbol's last stored close before *trade_date*."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "daily_bars"
-    if not symbols or not dataset_has_parquet(root):
+    if not symbols or not has_dataset(config, "daily_bars"):
         return {}
     start = trade_date - timedelta(days=21)
     frame = (
-        scan_parquet_root(root, partition_col="trade_date", start=start, end=trade_date)
+        scan_dataset(config, "daily_bars", partition_col="trade_date", start=start, end=trade_date)
         .filter(
             (pl.col("trade_date") < trade_date)
             & pl.col("symbol").is_in(symbols)
@@ -538,13 +537,11 @@ def _previous_closes(config: Config, trade_date: date, symbols: list[str]) -> di
 
 def _stored_vendor_shares(config: Config, since: date, until: date) -> pl.DataFrame:
     """Stored 送/转 rows from sources other than TDX, ex-dated in the window."""
-    from cnequity.query.parquet_scan import dataset_has_parquet, scan_parquet_root
 
-    root = config.curated_root / "corporate_actions"
-    if not dataset_has_parquet(root):
+    if not has_dataset(config, "corporate_actions"):
         return pl.DataFrame()
     return (
-        scan_parquet_root(root, partition_col="ex_date", start=since, end=until)
+        scan_dataset(config, "corporate_actions", partition_col="ex_date", start=since, end=until)
         .filter(
             pl.col("ex_date").is_between(since, until)
             & pl.col("action_type").is_in(["bonus", "transfer"])
@@ -962,7 +959,9 @@ def _xdxr_lanes(config: Config, chunks: int) -> int:
 _XDXR_MAX_LANES = 4
 
 
-@register_step("corporate_actions", group="core", depends_on=["instruments"])
+@register_step(
+    "corporate_actions", group="core", depends_on=["instruments"], retries_by_symbol=True
+)
 def step_corporate_actions(config: Config, trade_date: date, run_id: str, context: dict) -> dict:
     if run_flags_of(config).ca_payment_repair:
         from cnequity.steps.payment_dates import repair_payment_dates

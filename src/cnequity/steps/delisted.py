@@ -37,10 +37,6 @@ import httpx
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.canonical import dedupe_lazy_by_primary_key
-from cnequity.domain.rate_limit import (
-    sina_retry,
-)
 from cnequity.domain.symbols import is_cdr_symbol, issued_code_space, parse_symbol
 from cnequity.meta_layout import CHECKPOINTS, SOURCE_CACHE  # noqa: E402
 from cnequity.quality.delisted_coverage import (
@@ -85,15 +81,17 @@ from cnequity.quality.delisted_coverage import (
 from cnequity.quality.delisted_coverage import (
     renamed_symbols as renamed_symbols,
 )
+from cnequity.query.parquet_scan import has_dataset, scan_dataset
 from cnequity.query.universe import coverage_end_date
+from cnequity.sources.sina import sina_retry
 from cnequity.steps.common import (
     instrument_metadata,
     is_trading_day,
     load_curated_instruments,
     load_symbols,
 )
-from cnequity.storage.atomic import replace_with_retry
 from cnequity.storage.read_context import ReadContext
+from equitylake_core.files import replace_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -611,9 +609,7 @@ def _zero_volume_prefixes(
     explicit zero-volume row for every exchange session in the prefix. A
     zero-only pre-IPO quote or a missing session cannot satisfy this proof.
     """
-    from cnequity.query.parquet_scan import scan_parquet_root
     from cnequity.steps.common import list_trading_dates
-    from cnequity.storage.read_context import read_root
 
     listings = _known_listing_dates(config)
     candidates = {
@@ -626,14 +622,13 @@ def _zero_volume_prefixes(
     }
     if not candidates:
         return set()
-    rows = scan_parquet_root(
-        read_root(config, "daily_bars"),
+    rows = scan_dataset(
+        config,
+        "daily_bars",
         partition_col="trade_date",
         start=min(lo for lo, _ in candidates.values()),
         end=max(spans[symbol][0] for symbol in candidates),
         symbols=sorted(candidates),
-        dataset="daily_bars",
-        committed=False,
     )
     if "volume" not in rows.collect_schema():
         return set()
@@ -1043,16 +1038,15 @@ def repair_delisted_instruments(
     # carry no delist_date (or no instruments row at all). Same structural
     # tell the survivorship audit uses.
     retired_orphans: list[str] = []
-    from cnequity.query.parquet_scan import dataset_has_parquet
 
-    bars_root = config.curated_root / "daily_bars"
-    lake_last = coverage_end_date(config, "daily_bars") if dataset_has_parquet(bars_root) else None
+    lake_last = (
+        coverage_end_date(config, "daily_bars") if has_dataset(config, "daily_bars") else None
+    )
     if lake_last is not None:
         cutoff = lake_last - timedelta(days=RETIRED_GAP_DAYS)
-        from cnequity.query.parquet_scan import scan_parquet_root
 
-        bars = scan_parquet_root(
-            bars_root, partition_col="trade_date", hive=False, traded_only=True
+        bars = scan_dataset(
+            config, "daily_bars", partition_col="trade_date", hive=False, traded_only=True
         )
         last_bars = (
             bars.group_by("symbol")
@@ -1081,9 +1075,12 @@ def repair_delisted_instruments(
                 "symbol", "last_bar"
             )
             tail_counts = (
-                dedupe_lazy_by_primary_key(
-                    scan_parquet_root(bars_root, partition_col="trade_date", hive=False),
+                scan_dataset(
+                    config,
                     "daily_bars",
+                    partition_col="trade_date",
+                    hive=False,
+                    canonical="daily_bars",
                 )
                 .filter(pl.col("symbol").is_in(candidates))
                 .join(last_bar_by_symbol.lazy(), on="symbol", how="inner")

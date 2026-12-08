@@ -436,15 +436,20 @@ def _derive_option_greeks(
     frame = validate_dataframe(
         with_provenance(frame, source="derived", data_version="v1"), "option_greeks"
     )
-    from cnequity.storage.atomic import write_json_atomic
     from cnequity.storage.published import frame_day_digests
+    from equitylake_core.files import write_json_atomic
 
     for (day,), group in frame.partition_by("trade_date", as_dict=True).items():
-        output.write(f"trade_date={day.isoformat()}", group, "part-000.parquet")
+        label = f"trade_date={day.isoformat()}"
+        # An unchanged partition keeps its published rows and their fetched_at;
+        # a receipt of the new frame then never matched the lake, so every
+        # session read as stale and the whole history was recomputed daily.
+        applied = output.write(label, group, "part-000.parquet")
+        stored = group if applied else output.rows(label)
         write_json_atomic(
             _receipt(config, day),
             _receipt_for(
-                dependencies, digests, day, frame_day_digests(group, "option_greeks").get(day)
+                dependencies, digests, day, frame_day_digests(stored, "option_greeks").get(day)
             ),
         )
     counts = frame["status"].value_counts().sort("status")

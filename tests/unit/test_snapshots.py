@@ -10,6 +10,7 @@ from tests.catalog_seed import publish_rows
 from tests.unit.test_lake_write import _bars
 
 from cnequity.config import Config
+from cnequity.meta_layout import lake_dir
 from cnequity.quality.verify import covered_through
 from cnequity.storage.snapshots import FORMAT_VERSION, SnapshotStore
 from cnequity.storage.state import StateStore
@@ -322,10 +323,9 @@ def test_a_snapshot_takes_the_revision_from_the_catalog_not_a_stale_state_copy(t
     cfg = Config(data_root=tmp_path / "lake")
     revision = _write_bars(cfg)
     state = StateStore(cfg.meta_root)
-    payload = state.get_payload("daily_bars")
     # A copy an older release left in the state file, one revision off.
-    payload["revision"] = revision.revision + 1
-    state._write_payload(state._path("daily_bars"), payload)
+    with state.transaction("daily_bars") as payload:
+        payload["revision"] = revision.revision + 1
 
     store = SnapshotStore(cfg, tmp_path / "snapshots")
     store.create("catalog", ["daily_bars"])
@@ -382,8 +382,8 @@ def test_snapshot_copies_files_without_holding_the_lake_lock(tmp_path, monkeypat
     """A slow copy (a raw archive on a network drive) must not make every run wait."""
     import threading
 
-    from cnequity.file_lock import lake_mutation_lock
     from cnequity.storage import snapshots
+    from equitylake_core.lock import lake_mutation_lock
 
     cfg = Config(data_root=tmp_path / "lake")
     _write_bars(cfg)
@@ -392,7 +392,7 @@ def test_snapshot_copies_files_without_holding_the_lake_lock(tmp_path, monkeypat
     copy2 = shutil.copy2
 
     def take_the_lock(source):
-        with lake_mutation_lock(cfg.meta_root, blocking=False):
+        with lake_mutation_lock(lake_dir(cfg.meta_root), blocking=False):
             copied.append(source)
 
     def copy_while_another_run_takes_the_lock(source, target):

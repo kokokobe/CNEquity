@@ -12,13 +12,16 @@ a registered step.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from cnequity.domain import evidence_rules
+from cnequity.domain.central_banks import CENTRAL_BANK_RATES_VIEW
+from cnequity.domain.flash_news import FLASH_FROM_NEWS
 from cnequity.domain.holidays_cn import exchange_may_open
-from cnequity.domain.partitions import Granularity, partition_value
+from cnequity.domain.membership import index_members_as_of
 
 # Re-export the storage contract from the registry module for callers that
 # already use ``domain.datasets`` as their metadata entry point.
@@ -32,6 +35,11 @@ from cnequity.domain.pit import (  # noqa: F401
 )
 from cnequity.domain.value_rules import NO_RULES, ValueRules
 from cnequity.i18n import N_
+from equitylake_core.partitions import Granularity, partition_value
+from equitylake_core.spec import CarriedEvidence, EvidenceRule, ExtraView, ReadAlso
+
+if TYPE_CHECKING:
+    import polars as pl
 
 FetchSemantics = Literal["by_date", "snapshot"]
 HistoryMode = Literal["by_date", "snapshot_with_backfill", "snapshot_only"]
@@ -131,7 +139,7 @@ class DatasetSpec:
         whatever it holds, so a dataset with a handful of rows a day spends
         almost all its bytes and all its file opens on metadata. Rough bands
         used here: ≥1000 rows/day → ``day``, 50–1000 → ``month``, <50 → ``year``.
-        Only ``day`` values can be hive-parsed (see domain/partitions.py).
+        Only ``day`` values can be hive-parsed (see ``equitylake_core.partitions``).
     date_col:
         Column used for query date-range filters; defaults to ``partition_col``.
     fetch_semantics:
@@ -207,7 +215,7 @@ class DatasetSpec:
         Set it to the last session with real values, not the first without.
         ``northbound_flows`` is 2024-08-16: the exchanges stopped publishing
         daily northbound net flow after that, and every row from 2024-08-19 on
-        carries a null amount (see datasets/northbound_flows/eastmoney.py).
+        carries a null amount. Its step has since been removed; the history stays.
     """
 
     name: str
@@ -454,6 +462,18 @@ class DatasetSpec:
     universe_filter: bool = False
     # ``adjust="total_return"`` also reinvests fund distributions.
     total_return: bool = False
+    # Why ``adjust=`` is refused outright rather than ignored.
+    adjust_refusal: str | None = None
+    # The query date column holds report-period labels (``2024Q1``), so
+    # ``start``/``end`` select the quarters they fall in.
+    quarter_label_dates: bool = False
+    # Another dataset whose rows a read of this one includes.
+    read_also: ReadAlso | None = None
+    # ``as_of=`` on a dataset that is not point-in-time: which rows held then.
+    as_of_rows: Callable[[pl.DataFrame, date], pl.DataFrame] | None = None
+    # Coverage starts and ends at rows that are a print (the ``traded_only``
+    # scan): an edge session can hold nothing but zero-volume placeholders.
+    coverage_traded_only: bool = False
     # The catalog reports coverage only up to the last session before the first
     # missing one. For derived dense series, where a hole means the derive has
     # not caught up; not for fetched bars, whose history has real closures.
@@ -488,6 +508,31 @@ class DatasetSpec:
     # Rows keep arriving through the day (a feed published as it happens), so
     # a day that has not ended is owed even though it already holds rows.
     cells_open_day: bool = False
+    # Receipt metadata a new revision inherits from the previous one when its
+    # writer does not restate it: facts about the dataset, not about one run.
+    carried_receipt_metadata: tuple[str, ...] = ()
+    # Folders under ``meta/`` a snapshot of this dataset carries with it: a
+    # source's own state that is not stored rows but would cost a refetch to
+    # lose. Their top-level parquet files are copied.
+    snapshot_meta_dirs: tuple[str, ...] = ()
+    # Which of several observations of one key wins, and what else a merge
+    # keeps (``domain/canonical``, the storage merge, the DuckDB views).
+    #
+    # The versioned name of the rule, recorded with every compaction. Change
+    # the version when changing precedence, not for a new observation.
+    canonical_policy: str = "observation_recency_v1"
+    # An authority ordering that outranks recency (a later fetch is normally
+    # a correction; where it can be a worse answer, this says which wins).
+    evidence_rule: EvidenceRule | None = None
+    # Evidence the winning row inherits from an earlier one of the same terms.
+    carried_evidence: CarriedEvidence | None = None
+    # Columns whose equal values must share a file for the merge to be right;
+    # empty means the primary key. Wider when rows of different keys are
+    # judged together (one source's book, one corporate event).
+    merge_group: tuple[str, ...] = ()
+    # Sources whose rows, where any exists in a ``merge_group``, replace
+    # rather than merge with every other source's rows in that group.
+    authoritative_sources: tuple[str, ...] = ()
 
     @property
     def pit(self) -> bool:
@@ -667,6 +712,7 @@ _SPECS = [
     # path to a survivorship-free universe.
     DatasetSpec(
         "instruments",
+        canonical_policy="instrument_identity_merge_v1",
         support="core",
         primary_source="tdx_protocol",
         backup_source="baostock",
@@ -1268,6 +1314,8 @@ _SPECS = [
     ),
     DatasetSpec(
         "trading_status",
+        canonical_policy="trading_status_evidence_v1",
+        evidence_rule=evidence_rules.TRADING_STATUS_EVIDENCE,
         support="core",
         value_rules=ValueRules(non_null=("is_trading", "status")),
         backfill_symbols_in_window=True,
@@ -1301,6 +1349,8 @@ _SPECS = [
     # L1 bars
     DatasetSpec(
         "daily_bars",
+        canonical_policy="positive_turnover_quantity_v1",
+        evidence_rule=evidence_rules.BAR_QUANTITY_EVIDENCE,
         cells_by="symbol",
         cells_count="volume > 0 OR volume IS NULL",
         # No stock bar has been seen arriving days late (2026-09..11), but the
@@ -1308,6 +1358,7 @@ _SPECS = [
         cells_settle_days=3,
         adjustable=True,
         universe_filter=True,
+        coverage_traded_only=True,
         total_return=True,
         # data_version v2: `volume` is 股 for every source. v1 rows are 手 from
         # tdx_protocol and sina, 股 from ths and baostock — see
@@ -1347,6 +1398,9 @@ _SPECS = [
     ),
     DatasetSpec(
         "index_bars",
+        adjust_refusal=(
+            "adjustment applies to per-share prices only; index_bars levels are not adjustable"
+        ),
         support="core",
         value_rules=ValueRules(non_null=_BAR, bar_kind="market"),
         unit_contract={
@@ -1605,30 +1659,6 @@ _SPECS = [
         reconciliation_lookback_days=3,
         reconciliation_lookback_mode="trading_day",
     ),
-    # One-minute bars for a watchlist of contracts. Sina serves only its
-    # latest 1023 bars per contract (about two sessions for a night-trading
-    # product), so this grows forward from the day it is enabled and must run
-    # every session. `row_grain` only: `intraday_frequency` would pull in the
-    # A-share TDX minute machinery, whose session windows and
-    # trade_date == bar_time.date() do not hold for night sessions.
-    DatasetSpec(
-        "futures_minute_bars",
-        enable_switch="futures_minute",
-        support="optional",
-        value_rules=ValueRules(bar_kind="derivative"),
-        unit_contract={
-            "price": "source_native",
-            "volume": "contract_single_sided",
-            "open_interest": "contract_single_sided",
-        },
-        primary_source="sina",
-        tier="L9",
-        partition_col="trade_date",
-        partition_granularity="day",
-        required=False,
-        history_horizon_days=2,
-        row_grain="1m",
-    ),
     DatasetSpec(
         "option_bars",
         enable_switch="futures_options",
@@ -1673,6 +1703,11 @@ _SPECS = [
     # L2 corporate events
     DatasetSpec(
         "corporate_actions",
+        canonical_policy="corporate_action_evidence_v1",
+        evidence_rule=evidence_rules.CORPORATE_ACTION_EVIDENCE,
+        carried_evidence=evidence_rules.PAYMENT_EVIDENCE,
+        # A combined 送转 row is judged against the split rows of the same event.
+        merge_group=("symbol", "ex_date"),
         support="core",
         unit_contract={
             "cash_dividend": "CNY/share",
@@ -1742,6 +1777,9 @@ _SPECS = [
     # L3 fundamentals
     DatasetSpec(
         "financial_statement_items",
+        quarter_label_dates=True,
+        canonical_policy="issuer_original_evidence_v1",
+        evidence_rule=evidence_rules.ISSUER_ORIGINAL_EVIDENCE,
         support="core",
         unit_contract={"item_value": "source_native"},
         # v2: `consolidation`, `vintage_kind`, `evidence` (null on older rows);
@@ -2089,6 +2127,13 @@ _SPECS = [
     ),
     DatasetSpec(
         "index_constituents",
+        as_of_rows=index_members_as_of,
+        canonical_policy="dated_index_weight_evidence_v1",
+        evidence_rule=evidence_rules.INDEX_WEIGHT_EVIDENCE,
+        # An official book replaces, rather than merges with, a vendor's on the
+        # same index-date.
+        merge_group=("index_symbol", "as_of_date"),
+        authoritative_sources=evidence_rules.OFFICIAL_INDEX_SOURCES,
         cells="latest",
         support="core",
         value_rules=ValueRules(
@@ -2275,6 +2320,7 @@ _SPECS = [
     ),
     DatasetSpec(
         "flash_news_wire",
+        read_also=FLASH_FROM_NEWS,
         support="best_effort",
         primary_source="eastmoney",
         tier="L7",
@@ -2401,6 +2447,11 @@ _SPECS = [
         # BJ stocks and LOF/ETF share actions have no vendor factor; the daily
         # derivation computes them from corporate actions.
         supplementary_sources=("derived",),
+        # The reviewed source overrides and event proofs describe the dataset,
+        # not one derive run.
+        carried_receipt_metadata=("factor_source_overrides", "factor_event_proofs"),
+        # Sina's sparse factor series per security, read by every derive.
+        snapshot_meta_dirs=("adj_factors_cache",),
         tier="L1",
         layer="derived",
         partition_col="trade_date",
@@ -2543,12 +2594,24 @@ if _unsupported := [
 
 DATASETS: dict[str, DatasetSpec] = {spec.name: spec for spec in _SPECS}
 
+#: DuckDB views that are no one dataset's (``query.views``).
+EXTRA_VIEWS: tuple[ExtraView, ...] = (CENTRAL_BANK_RATES_VIEW,)
+
 
 def get_dataset(name: str) -> DatasetSpec:
     try:
         return DATASETS[name]
     except KeyError:
         raise KeyError(f"unknown dataset {name!r}") from None
+
+
+#: Steps removed from the package (2026-12), with why. A config copied from an
+#: older example still lists them; it loads, and is told to drop them.
+RETIRED_STEPS = {
+    "northbound_flows": "the exchanges stopped publishing daily northbound net flow "
+    "after 2024-08-16; the stored history stays queryable",
+    "futures_minute_bars": "Sina keeps only about two sessions of futures minute bars",
+}
 
 
 def curated_dataset_names() -> frozenset[str]:
@@ -2799,6 +2862,11 @@ def stale_between(dataset: str, mark, anchor, config=None) -> bool:
     if spec is not None and spec.source_retired_date is not None:
         if mark >= spec.source_retired_date:
             return False
+    # `[datasets.history_until]`: this lake's source for it is gone, and later
+    # days are not owed until a new one is set up.
+    until = (getattr(config, "history_until", None) or {}).get(dataset)
+    if until is not None and mark >= until:
+        return False
     tolerance = spec.max_staleness_days if spec else 1
     if (
         config is not None
@@ -2850,9 +2918,6 @@ _SWITCHES = {
     "futures": lambda c: bool(getattr(c, "futures_enabled", False)),
     "futures_options": lambda c: bool(
         getattr(c, "futures_enabled", False) and getattr(c, "futures_options", True)
-    ),
-    "futures_minute": lambda c: bool(
-        getattr(c, "futures_enabled", False) and getattr(c, "futures_minute_enabled", False)
     ),
     "trade_ticks": lambda c: bool(getattr(c, "trade_ticks_enabled", False)),
     "minute_bars_1m": _minute_frequency("1m"),

@@ -27,9 +27,9 @@ import polars as pl
 
 from cnequity.config import Config
 from cnequity.domain.action_sessions import effective_session
-from cnequity.domain.canonical import dedupe_by_primary_key, dedupe_lazy_by_primary_key
+from cnequity.domain.canonical import dedupe_by_primary_key
 from cnequity.domain.schemas import sanitize_dataset_rows, validate_dataframe, with_provenance
-from cnequity.query.parquet_scan import scan_parquet_root
+from cnequity.query.parquet_scan import scan_dataset
 from cnequity.storage.lake_write import planned_on
 from cnequity.storage.repairs.publish import PartitionRewrite, scan_published
 from cnequity.storage.revisions import RevisionStore
@@ -92,11 +92,12 @@ def _terms(actions: pl.DataFrame) -> pl.DataFrame:
 
 def _prev_closes(config: Config, symbols: list[str]) -> pl.DataFrame:
     return (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(
-                config.curated_root / "daily_bars", partition_col="trade_date", traded_only=True
-            ),
+        scan_dataset(
+            config,
             "daily_bars",
+            partition_col="trade_date",
+            traded_only=True,
+            canonical="daily_bars",
         )
         .filter(pl.col("symbol").is_in(symbols))
         .select("symbol", "trade_date", "close")
@@ -113,10 +114,7 @@ def _prev_closes(config: Config, symbols: list[str]) -> pl.DataFrame:
 def _factor_sessions(config: Config, symbols: list[str]) -> pl.DataFrame:
     """Sina hfq factor per traded session: the sessions a factor can step on."""
     return (
-        dedupe_lazy_by_primary_key(
-            scan_parquet_root(config.derived_root / "adj_factors", partition_col="trade_date"),
-            "adj_factors",
-        )
+        scan_dataset(config, "adj_factors", partition_col="trade_date", canonical="adj_factors")
         .filter((pl.col("adjust_type") == "hfq") & pl.col("symbol").is_in(symbols))
         .select("symbol", "trade_date", "factor")
         .collect()
@@ -344,7 +342,7 @@ def repair_corporate_action_gaps(
 
 def _plan(config: Config, evidence: Path) -> dict:
     store = RevisionStore(config.meta_root, config.curated_root, config.derived_root)
-    scan = scan_published(config, _DATASET) if store.current_root(_DATASET) else None
+    scan = scan_published(config, _DATASET) if store.revision_id(_DATASET) else None
     if scan is None:
         raise RuntimeError(f"{_DATASET}: no committed generation to repair")
     missing = _missing_steps(evidence)

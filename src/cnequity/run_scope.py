@@ -193,6 +193,7 @@ class RunFlags:
     #: BigQMT 桥修复模式：补 Sina 行的成交额 / 补缺失的北交所日线。
     qmt_amount_repair: bool = False
     qmt_bars_repair: bool = False
+    ths_bar_repair: bool = False
     #: ``cne backfill sector_bars --force``: reset the checkpoint once.
     sector_bars_force: bool = False
     valuation_fill_em_outage: bool = False
@@ -218,6 +219,7 @@ LEGACY_RUN_FLAG_ATTRS: dict[str, str] = {
     "_qmt_bars_repair": "qmt_bars_repair",
     "_turnover_repair": "turnover_repair",
     "_turnover_peer_review": "turnover_peer_review",
+    "_ths_bar_repair": "ths_bar_repair",
     "_sector_bars_force": "sector_bars_force",
     "_valuation_fill_em_outage": "valuation_fill_em_outage",
     "_derivatives_refresh": "derivatives_refresh",

@@ -194,10 +194,10 @@ def _notify(title: str, message: str) -> None:
 def _run_due_full_audit(cfg, config_path: str, today) -> int | None:
     """Record a completed audit, including one that returned quality findings."""
     from cnequity.cli.quality_cmds import audit
-    from cnequity.file_lock import exclusive_lock
     from cnequity.meta_layout import SCHEDULER
     from cnequity.ops.records import atomic_write
     from cnequity.orchestrator.run_window import FULL_AUDIT_JOB, marker_path, pending_full_audit
+    from equitylake_core.lock import exclusive_lock
 
     if pending_full_audit(cfg, today) is None:
         return None
@@ -291,24 +291,6 @@ def maintain(config_path: str, groups: str | None, notify: bool, full_audit_only
             argv += ["--vantage", effective_vantage(cfg)]
         if _maintenance_check(label, _cne(*argv, "--config", path)):
             (problems if gating else notes).append(_(label))
-
-    click.echo(f"--- {_('Revision sweep')} ---", err=True)
-    try:
-        from cnequity.storage.revisions import RevisionStore
-
-        with step_scope(Message(N_("Revision sweep"))):
-            swept = RevisionStore(cfg.meta_root, cfg.curated_root, cfg.derived_root).sweep(
-                apply=True
-            )
-        click.echo(
-            _("Rebuilt {state} state file(s) that named an earlier revision.").format(
-                state=len(swept["state_synced"])
-            ),
-            err=True,
-        )
-    except Exception as exc:  # noqa: BLE001 - reported; the lake reads stay correct
-        click.echo(_("Revision sweep failed: {exc}").format(exc=exc), err=True)
-        notes.append(_("Revision sweep"))
 
     # A lake that has not been upgraded onto its catalog has none to keep.
     from cnequity.storage.catalog_bridge import lake_root

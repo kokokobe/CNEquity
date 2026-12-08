@@ -123,7 +123,7 @@ def test_serves_data_requires_every_requested_market(monkeypatch):
 
     class _ShOnly:
         def bars(self, *args, **kwargs):
-            return [{"close": 1.0}] if kwargs.get("market") == 1 else []
+            return [{"close": 1.0}] * 800 if kwargs.get("market") == 1 else []
 
         def close(self):
             pass
@@ -143,7 +143,7 @@ def test_serves_data_probes_a_listed_code_per_market(monkeypatch):
     class _Live:
         def bars(self, code, **kwargs):
             seen.append((code, kwargs.get("market")))
-            return [{"close": 1.0}]
+            return [{"close": 1.0}] * 800
 
         def close(self):
             pass
@@ -209,22 +209,28 @@ def test_server_cache_is_keyed_by_market_set(monkeypatch):
 
 
 def test_fetch_daily_bars_derives_markets_from_symbols(monkeypatch):
+    from cnequity.datasets.daily_bars import tdx as daily
+
     seen: dict[str, tuple[int, ...]] = {}
 
-    def fake_client(config, markets=(1, 0)):
+    def fake_connect(config=None, markets=(1, 0)):
         seen["markets"] = tuple(markets)
         raise RuntimeError("sentinel")
 
-    monkeypatch.setattr(tdx, "_quotes_client", fake_client)
-    with pytest.raises(tdx.TdxSourceError):
-        tdx.fetch_daily_bars(["000004.SZ", "920001.BJ"], date(2026, 1, 5), date(2026, 1, 6))
+    monkeypatch.setattr(
+        "cnequity.sources.tdx_protocol.client._connect_with_retry", fake_connect
+    )
+    with pytest.raises(Exception):
+        daily.fetch_daily_bars(["000004.SZ", "920001.BJ"], date(2026, 1, 5), date(2026, 1, 6))
     assert seen["markets"] == (0, 2)
 
 
-def test_serves_data_true_when_bars_return(monkeypatch):
+def test_serves_data_true_when_a_full_page_returns(monkeypatch):
+    asked = {}
     class _Client:
         def bars(self, *args, **kwargs):
-            return [{"close": 1.0}]
+            asked.update(kwargs)
+            return [{"close": 1.0}] * kwargs["offset"]
 
         def close(self):
             self.closed = True
@@ -234,6 +240,24 @@ def test_serves_data_true_when_bars_return(monkeypatch):
         staticmethod(lambda **kwargs: _Client()),
     )
     assert tdx._serves_data("1.2.3.4", 7709, timeout=5) is True
+    assert asked["offset"] == tdx._TDX_PROBE_BARS == 800
+
+
+def test_serves_data_false_when_the_page_comes_back_short(monkeypatch):
+    """Seen live: one bar answered, every 800-bar page empty but for its count."""
+
+    class _Short:
+        def bars(self, *args, **kwargs):
+            return [{"close": 1.0}] if kwargs["offset"] == 1 else []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "cnequity.sources.tdx_protocol.quotes.Quotes.factory",
+        staticmethod(lambda **kwargs: _Short()),
+    )
+    assert tdx._serves_data("1.2.3.4", 7709, timeout=5) is False
 
 
 def test_serves_data_false_on_empty_or_error(monkeypatch):

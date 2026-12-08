@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from cnequity.i18n import N_, _, localize
-from cnequity.storage.atomic import write_json_atomic
+from equitylake_core.files import write_json_atomic
 
 PACK_ORDER = ("market", "fundamentals", "universe")
 
@@ -199,7 +199,7 @@ def assess(config, names: Sequence[str] | None = None) -> list[dict[str, Any]]:
         catalog = _catalog(config)
     except (OSError, ValueError):
         catalog = {}
-    from cnequity.research.preview import preview_symbols
+    from cnequity.storage.bar_preview import preview_symbols
 
     preview = preview_symbols(config)
     reports: list[dict[str, Any]] = []
