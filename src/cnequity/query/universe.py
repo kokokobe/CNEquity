@@ -295,10 +295,13 @@ def apply_universe_filter(
     # older context (trading_status pinned, st_history not) reads current.
     st_context = (
         read_context
-        if read_context is not None and "st_history" in read_context.roots
+        if read_context is not None
+        and read_context.revisions.get("st_history") is not None
         else None
     )
-    status = apply_st_history(status, config, read_context=st_context)
+    # ``apply_st_history`` merges rows, so the scan becomes a frame here; the
+    # strict join below then compares two materialised frames.
+    status = apply_st_history(status.collect(), config, read_context=st_context)
 
     if strict and not df.is_empty():
         requested = df.select(["symbol", date_col]).unique()

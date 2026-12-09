@@ -16,22 +16,38 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from datetime import date, datetime, timezone
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import polars as pl
 
 from cnequity.config import Config
-from cnequity.domain.contracts import contract_fingerprint, dataset_contract
 from cnequity.domain.schemas import with_provenance
 from cnequity.domain.trading_status import DELISTED_SOURCE, STATUS_DELISTED
-from cnequity.file_lock import lake_mutation_lock
-from cnequity.quality.publication import check_repair_publication
-from cnequity.query.parquet_scan import scan_parquet_root
-from cnequity.storage.parquet import StagingWriter, compact_dataset
+from cnequity.meta_layout import lake_dir
+from cnequity.query.parquet_scan import scan_dataset
 from cnequity.storage.read_context import ReadContext
+from cnequity.storage.repairs.publish import publish_staged
 from cnequity.storage.revisions import RevisionStore
+from equitylake_core.lock import lake_mutation_lock
+
+
+def _keys(config: Config, dataset: str, context: ReadContext) -> set[tuple[str, date]]:
+    """``(symbol, trade_date)`` pairs already published for *dataset*."""
+    try:
+        frame = (
+            scan_dataset(config, dataset, context=context)
+            .select("symbol", "trade_date")
+            .collect()
+        )
+    except FileNotFoundError:
+        return set()
+    return set(
+        zip(
+            frame.get_column("symbol").to_list(),
+            frame.get_column("trade_date").to_list(),
+            strict=False,
+        )
+    )
 
 
 def repair_delisted_day_status(
@@ -40,17 +56,15 @@ def repair_delisted_day_status(
     """Preview without writes, or publish additive rows under the mutation lock."""
     if end < start:
         raise ValueError("end must not be before start")
-    with lake_mutation_lock(config.meta_root) if apply else nullcontext():
+    with lake_mutation_lock(lake_dir(config.meta_root)) if apply else nullcontext():
         store = RevisionStore(
             config.meta_root, config.curated_root, config.derived_root, create=apply
         )
-        if apply:
-            for dataset in ("daily_bars", "instruments", "trading_status"):
-                store.ensure_current(dataset)
-        context = ReadContext.capture(config, ("daily_bars", "instruments", "trading_status"), {})
-        inst_root = context.roots["instruments"]
+        context = ReadContext.capture(
+            config, ("daily_bars", "instruments", "trading_status"), {}
+        )
         delisted = (
-            scan_parquet_root(inst_root)
+            scan_dataset(config, "instruments", context=context)
             .filter(
                 pl.col("delist_date").is_not_null()
                 & (pl.col("delist_date") >= pl.lit(start))
@@ -64,33 +78,8 @@ def repair_delisted_day_status(
             report["note"] = "no recorded delist dates in range"
             return report
 
-        bars_root = context.roots["daily_bars"]
-        bar_keys = set()
-        if any(Path(bars_root).rglob("*.parquet")):
-            bars = (
-                scan_parquet_root(bars_root, partition_col="trade_date")
-                .select("symbol", "trade_date")
-                .collect()
-            )
-            bar_keys = set(
-                zip(bars.get_column("symbol").to_list(), bars.get_column("trade_date").to_list(), strict=False)
-            )
-
-        status_base = context.roots["trading_status"]
-        status_keys = set()
-        if any(Path(status_base).rglob("*.parquet")):
-            status = (
-                scan_parquet_root(status_base, partition_col="trade_date")
-                .select("symbol", "trade_date")
-                .collect()
-            )
-            status_keys = set(
-                zip(
-                    status.get_column("symbol").to_list(),
-                    status.get_column("trade_date").to_list(),
-                    strict=False,
-                )
-            )
+        bar_keys = _keys(config, "daily_bars", context)
+        status_keys = _keys(config, "trading_status", context)
 
         candidates = delisted.filter(
             ~pl.struct("symbol", "delist_date").map_elements(
@@ -120,37 +109,21 @@ def repair_delisted_day_status(
             data_version="v1",
         )
         run_id = f"delisted-day-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}"
-        store.materialize_current("trading_status")
-        changed: list[Path] = []
-        with TemporaryDirectory(prefix="cne-delisted-day-") as directory:
-            staging = Path(directory)
-            StagingWriter(staging).write_batch("trading_status", run_id, "repair-0", rows)
-            compact_dataset(
-                staging,
-                config.curated_root,
-                "trading_status",
-                run_id,
-                changed_files=changed,
-                base_root=context.roots["trading_status"],
-            )
-        publication = check_repair_publication(config, "trading_status", run_id, changed)
-        contract = dataset_contract("trading_status")
-        revision = store.commit(
+        published = publish_staged(
+            config,
+            store,
             "trading_status",
+            rows,
             run_id=run_id,
-            changed_files=changed,
-            schema_version=int(contract["schema_version"]),
-            contract_fingerprint=contract_fingerprint(contract),
-            metadata={
-                "reason": "delisted_day_status",
-                "rows_added": candidates.height,
-                "input_roots": {name: str(root) for name, root in context.roots.items()},
-                "publication_audit": publication["report_path"],
-            },
+            metadata={"reason": "delisted_day_status", "rows_added": candidates.height},
+            partition_col="trade_date",
         )
-        if revision is None:
-            raise RuntimeError("delisted_day_status produced no revision")
+        if published is None:
+            report["note"] = "no partition changed"
+            return report
         report.update(
-            applied=True, revision=revision.revision, publication_audit=publication["report_path"]
+            applied=True,
+            revision=published["revision"],
+            publication_audit=published["publication_audit"],
         )
         return report
