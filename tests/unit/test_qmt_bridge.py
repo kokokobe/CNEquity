@@ -22,7 +22,7 @@ from cnequity.sources.qmt_bridge import (
 )
 from cnequity.config import Config
 from cnequity.domain.schemas import data_version_for, with_provenance
-from cnequity.orchestrator.worker_pool import _fetch_daily_bars_with_priority
+from cnequity.steps.bars.worker_pool import _fetch_daily_bars_with_priority
 from cnequity.run_scope import set_backfill
 from cnequity.steps import events, reference
 
@@ -370,8 +370,8 @@ def test_priority_adapter_falls_back_to_tdx(monkeypatch):
             }
         )
 
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars_qmt", _raise)
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _tdx)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars_qmt", _raise)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _tdx)
     frame, source = _fetch_daily_bars_with_priority(
         ["600000.SH"],
         date(2024, 6, 28),
@@ -427,10 +427,10 @@ def test_priority_adapter_keeps_mixed_source_provenance(monkeypatch):
         )
 
     monkeypatch.setattr(
-        "cnequity.orchestrator.worker_pool.fetch_daily_bars_qmt",
+        "cnequity.steps.bars.worker_pool.fetch_daily_bars_qmt",
         lambda *args, **kwargs: qmt_frame,
     )
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _tdx)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _tdx)
     frame, source = _fetch_daily_bars_with_priority(
         [qmt_symbol, tdx_symbol],
         trade_date,
@@ -487,14 +487,14 @@ def test_priority_adapter_fills_symbol_date_gaps(monkeypatch):
         )
 
     monkeypatch.setattr(
-        "cnequity.orchestrator.worker_pool.list_trading_dates",
+        "cnequity.steps.bars.worker_pool.list_trading_dates",
         lambda config, start, end: [session_one, session_two],
     )
     monkeypatch.setattr(
-        "cnequity.orchestrator.worker_pool.fetch_daily_bars_qmt",
+        "cnequity.steps.bars.worker_pool.fetch_daily_bars_qmt",
         lambda *args, **kwargs: qmt_frame,
     )
-    monkeypatch.setattr("cnequity.orchestrator.worker_pool.fetch_daily_bars", _tdx)
+    monkeypatch.setattr("cnequity.steps.bars.worker_pool.fetch_daily_bars", _tdx)
     frame, source = _fetch_daily_bars_with_priority(
         [qmt_symbol, tdx_symbol],
         session_one,

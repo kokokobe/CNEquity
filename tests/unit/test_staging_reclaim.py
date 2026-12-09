@@ -9,7 +9,7 @@ without a lake.
 from __future__ import annotations
 
 
-from cnequity.file_lock import exclusive_lock
+from equitylake_core.lock import exclusive_lock
 from cnequity.storage.staging_cleanup import active_lock_runs, ready_from_state
 from cnequity.storage.staging_reclaim import iter_staging_runs
 
